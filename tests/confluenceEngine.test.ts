@@ -254,6 +254,8 @@ function createBaseCandles(count = 60, basePrice = 4000): CandleLike[] {
   const candles = createBaseCandles(50, 4000);
   candles[8].low = 3990;
   candles[18].low = 3990.2;
+  candles[25].low = 3986;
+  candles[25].close = 3999;
 
   // Bars 34 to 49 run up without ever entering entry zone [3998..4002]
   for (let i = 34; i < 50; i++) {

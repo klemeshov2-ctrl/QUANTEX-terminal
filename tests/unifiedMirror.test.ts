@@ -453,12 +453,24 @@ async function runTests() {
     const sig2 = buildPlanStateSignature({ ticker: "XAUUSD", spot: 4015, direction: "LONG", permissionState: "TRADEABLE", callWall: 4050, putWall: 3950, gammaFlip: 4000, isDangerWindow: false });
     assert.notStrictEqual(sig1, sig2, "Сдвиг цены >0.2% должен менять stateSignature");
 
-    console.log("✅ Блок 1–2 HTTP-ворота (401/403/200), 30-мин кэш, forceRecalculate, chat bypass и UFE endpoint OK");
+    // Verify DeepSeek 402 circuit breaker & Gemini model normalization
+    const { isDeepSeekBlocked, markDeepSeekBlocked, resetDeepSeekBlock, normalizeGeminiModel } = serverModule;
+    const testDsKey = "sk-test-402-balance-key";
+    assert.strictEqual(isDeepSeekBlocked(testDsKey), false);
+    markDeepSeekBlocked(testDsKey, 402, "Insufficient Balance");
+    assert.strictEqual(isDeepSeekBlocked(testDsKey), true, "HTTP 402 must trip DeepSeek circuit breaker");
+    resetDeepSeekBlock(testDsKey);
+    assert.strictEqual(isDeepSeekBlocked(testDsKey), false, "Valid key test must clear DeepSeek circuit breaker");
+    assert.strictEqual(normalizeGeminiModel(undefined), "gemini-4-hydrogen");
+    assert.strictEqual(normalizeGeminiModel("gemini-2.0-flash"), "gemini-4-hydrogen");
+
+    console.log("✅ Блок 1–2 HTTP-ворота (401/403/200), 30-мин кэш, forceRecalculate, chat bypass, DeepSeek 402 circuit breaker и UFE endpoint OK");
   } finally {
     await new Promise<void>(resolve => srv.close(() => resolve()));
   }
 
   console.log("=== [QUANTEX] ВСЕ ТЕСТЫ unifiedMirror.test.ts ПРОЙДЕНЫ УСПЕШНО! ===");
+  process.exit(0);
 }
 
 runTests().catch(err => {

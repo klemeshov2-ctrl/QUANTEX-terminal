@@ -22,6 +22,19 @@ export interface CandleLike {
   volume: number;
 }
 
+export function toMs(t: number): number {
+  if (!isFinite(t) || t <= 0) return 0;
+  return t < 1e11 ? t * 1000 : t;
+}
+
+function getMskDayKey(t: number): string {
+  const d = new Date(toMs(t) + 3 * 3600 * 1000);
+  const y = d.getUTCFullYear();
+  const m = (d.getUTCMonth() + 1).toString().padStart(2, "0");
+  const day = d.getUTCDate().toString().padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
 export interface VolumeProfileResult {
   poc: number;
   vah: number;
@@ -320,46 +333,57 @@ export function detectLiquidityPools(
     }
   }
 
-  // Previous Day High/Low (PDH / PDL) based on UTC/MSK day boundary
-  const lastTime = candles[candles.length - 1].time;
-  const curDayStart = new Date(lastTime).setUTCHours(0, 0, 0, 0);
-  const prevDayCandles = candles.filter(c => c.time < curDayStart && c.time >= curDayStart - 86400000);
-  if (prevDayCandles.length > 5) {
-    let pdh = -Infinity;
-    let pdl = Infinity;
-    let pdhTime = 0;
-    let pdlTime = 0;
-    for (const c of prevDayCandles) {
-      if (c.high > pdh) { pdh = c.high; pdhTime = c.time; }
-      if (c.low < pdl) { pdl = c.low; pdlTime = c.time; }
-    }
+  // Previous Day High/Low (PDH / PDL) based on MSK (UTC+3) calendar day boundary
+  const daysMap = new Map<string, CandleLike[]>();
+  for (const c of candles) {
+    if (toMs(c.time) <= 0) continue;
+    const dk = getMskDayKey(c.time);
+    const arr = daysMap.get(dk);
+    if (arr) arr.push(c);
+    else daysMap.set(dk, [c]);
+  }
+  const sortedDays = Array.from(daysMap.keys()).sort();
+  if (sortedDays.length >= 2) {
+    const curDayCandles = daysMap.get(sortedDays[sortedDays.length - 1])!;
+    const prevDayCandles = daysMap.get(sortedDays[sortedDays.length - 2])!;
 
-    let pdhSwept = false;
-    let pdlSwept = false;
-    for (const c of candles) {
-      if (c.time >= curDayStart) {
+    if (prevDayCandles.length >= 1) {
+      let pdh = -Infinity;
+      let pdl = Infinity;
+      let pdhTime = 0;
+      let pdlTime = 0;
+      for (const c of prevDayCandles) {
+        if (c.high > pdh) { pdh = c.high; pdhTime = c.time; }
+        if (c.low < pdl) { pdl = c.low; pdlTime = c.time; }
+      }
+
+      let pdhSwept = false;
+      let pdlSwept = false;
+      for (const c of curDayCandles) {
         if (c.high > pdh) pdhSwept = true;
         if (c.low < pdl) pdlSwept = true;
       }
+
+      if (isFinite(pdh) && isFinite(pdl)) {
+        pools.push({
+          id: "PDH_POOL",
+          type: "PDH",
+          price: pdh,
+          swept: pdhSwept,
+          formedTime: pdhTime,
+          label: pdhSwept ? `PDH (${pdh.toFixed(2)}) СНЯТ` : `PDH (${pdh.toFixed(2)})`
+        });
+
+        pools.push({
+          id: "PDL_POOL",
+          type: "PDL",
+          price: pdl,
+          swept: pdlSwept,
+          formedTime: pdlTime,
+          label: pdlSwept ? `PDL (${pdl.toFixed(2)}) СНЯТ` : `PDL (${pdl.toFixed(2)})`
+        });
+      }
     }
-
-    pools.push({
-      id: "PDH_POOL",
-      type: "PDH",
-      price: pdh,
-      swept: pdhSwept,
-      formedTime: pdhTime,
-      label: pdhSwept ? `PDH (${pdh.toFixed(2)}) СНЯТ` : `PDH (${pdh.toFixed(2)})`
-    });
-
-    pools.push({
-      id: "PDL_POOL",
-      type: "PDL",
-      price: pdl,
-      swept: pdlSwept,
-      formedTime: pdlTime,
-      label: pdlSwept ? `PDL (${pdl.toFixed(2)}) СНЯТ` : `PDL (${pdl.toFixed(2)})`
-    });
   }
 
   return pools;
@@ -714,7 +738,7 @@ export function sixLayers(
   // L6: Session Timing & Killzones (Weight 0.12)
   // -----------------------------------------------------------
   {
-    const date = new Date(lastBar ? lastBar.time : Date.now());
+    const date = new Date(lastBar && toMs(lastBar.time) > 0 ? toMs(lastBar.time) : Date.now());
     const mskHours = (date.getUTCHours() + 3) % 24;
     const mskMins = date.getUTCMinutes();
     const curMins = mskHours * 60 + mskMins;
@@ -777,10 +801,11 @@ export interface ComputeConfluenceSetupParams {
 export function computeConfluenceSetup(
   params: ComputeConfluenceSetupParams
 ): ConfluenceSetupResult {
+  const lastBar = params.candles && params.candles.length > 0 ? params.candles[params.candles.length - 1] : null;
   const {
     candles,
     gexReport,
-    schedule = getSessionSchedule(new Date()),
+    schedule = getSessionSchedule(lastBar && toMs(lastBar.time) > 0 ? new Date(toMs(lastBar.time)) : new Date()),
     adrPct = 45,
     symbol = "XAUUSD",
     timeframe = "15m",
@@ -789,7 +814,6 @@ export function computeConfluenceSetup(
 
   const timestamp = Date.now();
   const atr = computeAtr(candles, 14);
-  const lastBar = candles && candles.length > 0 ? candles[candles.length - 1] : null;
   const curPrice = params.currentPrice ?? (lastBar ? lastBar.close : 4000);
 
   // Default empty NO_TRADE response
@@ -835,7 +859,7 @@ export function computeConfluenceSetup(
   }
 
   // Gates evaluation
-  const date = new Date(lastBar ? lastBar.time : Date.now());
+  const date = new Date(lastBar && toMs(lastBar.time) > 0 ? toMs(lastBar.time) : Date.now());
   const mskHours = (date.getUTCHours() + 3) % 24;
   const mskMins = date.getUTCMinutes();
   const curMins = mskHours * 60 + mskMins;

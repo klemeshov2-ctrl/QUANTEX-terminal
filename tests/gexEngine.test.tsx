@@ -2310,8 +2310,8 @@ async function runTests() {
   }
 
   // ---------------------------------------------------------------------------
-  // TEST 36: Линии ВХОД / TP1 / TP2 / SL присутствуют при любом валидном forecast
-  // и при срабатывании fallback (computedTp1 <= 0 -> createSetupLevelsForBar + бейдж "⚠️ пересчёт")
+  // TEST 36: Чистое зеркало DualPlan — в UI отсутствуют createSetupLevelsForBar и "⚠️ пересчёт",
+  // а отрисовываются серверные DualPlan лестницы (sl_line, entry_line, tp1_line, tp2_line) и flip_pain_line
   // ---------------------------------------------------------------------------
   {
     const fs = await import("fs");
@@ -2335,39 +2335,38 @@ async function runTests() {
       });
     }
 
-    // 1. Валидный forecast из evaluateSuperIndicator
+    // 1. Движок индикатора на сервере остаётся полностью функциональным
     const out = evaluateSuperIndicator(candles, "XAUUSD", "15m");
     const fc = out.forecast;
     assert.ok(fc.p1Entry > 0 && fc.p2Tp1 > 0 && fc.p3Tp2 > 0 && fc.activeTrailingSl > 0, "Уровни валидного forecast должны быть > 0");
 
-    // 2. Fallback createSetupLevelsForBar на текущем баре (когда computedTp1 невалиден / <= 0)
-    const fallbackLevels = createSetupLevelsForBar(candles, "XAUUSD", "15m", candles.length - 1, out.gex);
+    const serverLevels = createSetupLevelsForBar(candles, "XAUUSD", "15m", candles.length - 1, out.gex);
     assert.ok(
-      Number.isFinite(fallbackLevels.p1Entry) && fallbackLevels.p1Entry > 0 &&
-      Number.isFinite(fallbackLevels.p2Tp1) && fallbackLevels.p2Tp1 > 0 &&
-      Number.isFinite(fallbackLevels.p3Tp2) && fallbackLevels.p3Tp2 > 0 &&
-      Number.isFinite(fallbackLevels.invalidLevelSl) && fallbackLevels.invalidLevelSl > 0 &&
-      Math.abs(fallbackLevels.p2Tp1 - fallbackLevels.p3Tp2) >= 0.01,
-      `createSetupLevelsForBar должен возвращать полную валидную лесенку: ВХОД=${fallbackLevels.p1Entry}, TP1=${fallbackLevels.p2Tp1}, TP2=${fallbackLevels.p3Tp2}, SL=${fallbackLevels.invalidLevelSl}`
+      Number.isFinite(serverLevels.p1Entry) && serverLevels.p1Entry > 0 &&
+      Number.isFinite(serverLevels.p2Tp1) && serverLevels.p2Tp1 > 0 &&
+      Number.isFinite(serverLevels.p3Tp2) && serverLevels.p3Tp2 > 0 &&
+      Number.isFinite(serverLevels.invalidLevelSl) && serverLevels.invalidLevelSl > 0 &&
+      Math.abs(serverLevels.p2Tp1 - serverLevels.p3Tp2) >= 0.01,
+      `createSetupLevelsForBar должен возвращать полную валидную лесенку: ВХОД=${serverLevels.p1Entry}, TP1=${serverLevels.p2Tp1}, TP2=${serverLevels.p3Tp2}, SL=${serverLevels.invalidLevelSl}`
     );
 
-    // 3. Проверяем наличие логики fallback и всех 4 линий (sl_line, entry_line, tp1_line, tp2_line) и бейджа "⚠️ пересчёт" в AutonomousTradingStation.tsx
+    // 2. В браузере (AutonomousTradingStation.tsx) клиентский пересчёт удалён, используется чистое зеркало DualPlan
     const stationSrc = fs.readFileSync(path.resolve(process.cwd(), "src/components/AutonomousTradingStation.tsx"), "utf-8");
     assert.ok(
-      stationSrc.includes("createSetupLevelsForBar") && stationSrc.includes("⚠️ пересчёт"),
-      "AutonomousTradingStation.tsx должен использовать createSetupLevelsForBar и помечать бейдж '⚠️ пересчёт' при невалидном computedTp1"
+      !stationSrc.includes("createSetupLevelsForBar") && !stationSrc.includes("⚠️ пересчёт"),
+      "AutonomousTradingStation.tsx не должен вызывать createSetupLevelsForBar или рисовать '⚠️ пересчёт'"
     );
     assert.ok(
-      stationSrc.includes('id: "sl_line"') &&
-      stationSrc.includes('id: "entry_line"') &&
-      stationSrc.includes('id: "tp1_line"') &&
-      stationSrc.includes('id: "tp2_line"') &&
+      stationSrc.includes("_sl_line") &&
+      stationSrc.includes("_entry_line") &&
+      stationSrc.includes("_tp1_line") &&
+      stationSrc.includes("_tp2_line") &&
       stationSrc.includes('id: "flip_pain_line"'),
-      "В AutonomousTradingStation.tsx должны формироваться sl_line, entry_line, tp1_line, tp2_line и объединённый flip_pain_line"
+      "В AutonomousTradingStation.tsx должны формироваться серверные линии DualPlan (_sl_line, _entry_line, _tp1_line, _tp2_line) и flip_pain_line"
     );
 
     console.log(
-      `✅ [PASS] Test 36: Линии ВХОД (${fallbackLevels.p1Entry}) / TP1 (${fallbackLevels.p2Tp1}) / TP2 (${fallbackLevels.p3Tp2}) / SL (${fallbackLevels.invalidLevelSl}) присутствуют при любом валидном forecast и при fallback с бейджем "⚠️ пересчёт"`
+      `✅ [PASS] Test 36: Чистое зеркало DualPlan подтверждено: клиентский пересчёт удалён, на графике отрисовываются только серверные лестницы (_sl_line, _entry_line, _tp1_line, _tp2_line) и flip_pain_line`
     );
     passed++;
   }

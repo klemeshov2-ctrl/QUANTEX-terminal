@@ -26,6 +26,7 @@ import {
   Layers
 } from "lucide-react";
 import { UserAccountItem } from "./UnifiedStationSettings";
+import { getAuthHeaders } from "../lib/apiClient";
 
 export interface AiForecastItem {
   id: string;
@@ -159,9 +160,10 @@ export const AiLearningDashboard: React.FC<AiLearningDashboardProps> = ({
 
   const fetchDashboardData = async () => {
     try {
+      const headers = getAuthHeaders();
       const [statsRes, fcRes] = await Promise.all([
-        fetch(`/api/ai-learning/stats?t=${Date.now()}`, { cache: "no-store" }),
-        fetch(`/api/ai-learning/forecasts?limit=150&t=${Date.now()}`, { cache: "no-store" })
+        fetch(`/api/ai-learning/stats?t=${Date.now()}`, { cache: "no-store", headers }),
+        fetch(`/api/ai-learning/forecasts?limit=150&t=${Date.now()}`, { cache: "no-store", headers })
       ]);
 
       if (statsRes.ok) {
@@ -189,7 +191,7 @@ export const AiLearningDashboard: React.FC<AiLearningDashboardProps> = ({
     try {
       const res = await fetch(`/api/ai-learning/forecasts/evaluate?t=${Date.now()}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(),
         cache: "no-store",
         body: JSON.stringify({})
       });
@@ -210,7 +212,7 @@ export const AiLearningDashboard: React.FC<AiLearningDashboardProps> = ({
     try {
       const res = await fetch(`/api/ai-learning/forecasts/update-status?t=${Date.now()}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(),
         cache: "no-store",
         body: JSON.stringify({
           id,
@@ -232,6 +234,7 @@ export const AiLearningDashboard: React.FC<AiLearningDashboardProps> = ({
     try {
       const res = await fetch(`/api/ai-learning/forecasts/${id}?t=${Date.now()}`, {
         method: "DELETE",
+        headers: getAuthHeaders(),
         cache: "no-store"
       });
       if (res.ok) {
@@ -250,7 +253,7 @@ export const AiLearningDashboard: React.FC<AiLearningDashboardProps> = ({
     try {
       const res = await fetch(`/api/ai-learning/rules/add?t=${Date.now()}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(),
         cache: "no-store",
         body: JSON.stringify({
           rule: newRuleText,
@@ -274,6 +277,7 @@ export const AiLearningDashboard: React.FC<AiLearningDashboardProps> = ({
     try {
       const res = await fetch(`/api/ai-learning/rules/${id}?t=${Date.now()}`, {
         method: "DELETE",
+        headers: getAuthHeaders(),
         cache: "no-store"
       });
       if (res.ok) {
@@ -396,7 +400,7 @@ export const AiLearningDashboard: React.FC<AiLearningDashboardProps> = ({
             </span>
             <div className="flex items-baseline gap-2 mt-0.5">
               <span className="text-xl sm:text-2xl font-black font-mono text-emerald-400">
-                {stats ? `${stats.winRate}%` : "75.0%"}
+                {stats ? `${stats.winRate}%` : "0%"}
               </span>
               <span className="text-[11px] font-mono text-gray-400">
                 ({stats?.winCount || 0}W / {stats?.lossCount || 0}L)
@@ -420,14 +424,14 @@ export const AiLearningDashboard: React.FC<AiLearningDashboardProps> = ({
             </span>
             <div className="flex items-baseline gap-2 mt-0.5">
               <span className="text-xl sm:text-2xl font-black font-mono text-cyan-400">
-                {stats ? `${stats.profitFactor}` : "2.8"}
+                {stats ? `${stats.profitFactor}` : "0"}
               </span>
               <span className={`text-xs font-mono font-bold ${Number(stats?.totalPnLPercent || 0) >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
-                {stats && stats.totalPnLPercent >= 0 ? `+${stats.totalPnLPercent}%` : `${stats?.totalPnLPercent}%`}
+                {stats ? (stats.totalPnLPercent >= 0 ? `+${stats.totalPnLPercent}%` : `${stats.totalPnLPercent}%`) : "+0%"}
               </span>
             </div>
             <div className="text-[10px] text-gray-500 mt-1">
-              Средний результат: <span className="font-mono text-gray-300 font-bold">+{stats?.averageR || 1.6}R</span>
+              Средний результат: <span className="font-mono text-gray-300 font-bold">{(stats?.averageR ?? 0) >= 0 ? `+${stats?.averageR ?? 0}R` : `${stats?.averageR}R`}</span>
             </div>
           </div>
           <div className="p-2.5 rounded-xl bg-cyan-500/10 border border-cyan-500/20 text-cyan-400">

@@ -552,6 +552,14 @@ export function recordAiForecast(params: {
     return recentDuplicate;
   }
 
+  const entryVal = Number(params.entryPrice);
+  const tp1Val = Number(params.tp1);
+  const tp2Val = Number(params.tp2);
+  const slVal = Number(params.sl);
+  if (!Number.isFinite(entryVal) || entryVal <= 0 || !Number.isFinite(tp1Val) || tp1Val <= 0 || !Number.isFinite(slVal) || slVal <= 0) {
+    throw new Error("Invalid forecast entry/tp1/sl numbers");
+  }
+
   const newRecord: AiForecastRecord = {
     id: `fc_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
     createdAt: now.toISOString(),
@@ -561,13 +569,13 @@ export function recordAiForecast(params: {
     ticker: params.ticker || "XAUUSD",
     timeframe: params.timeframe || "15m",
     direction: params.direction,
-    entryPrice: Number(params.entryPrice) || 3995.8,
+    entryPrice: entryVal,
     entryAggressive: params.entryAggressive ? Number(params.entryAggressive) : undefined,
-    entryConservative: params.entryConservative ? Number(params.entryConservative) : Number(params.entryPrice),
-    tp1: Number(params.tp1),
-    tp2: Number(params.tp2),
-    tp3: params.tp3 ? Number(params.tp3) : undefined,
-    sl: Number(params.sl),
+    entryConservative: params.entryConservative ? Number(params.entryConservative) : entryVal,
+    tp1: tp1Val,
+    tp2: Number.isFinite(tp2Val) && tp2Val > 0 ? tp2Val : tp1Val,
+    tp3: params.tp3 && Number.isFinite(Number(params.tp3)) && Number(params.tp3) > 0 ? Number(params.tp3) : undefined,
+    sl: slVal,
     cancellationLevel: params.cancellationLevel ? Number(params.cancellationLevel) : undefined,
     status: "PENDING",
     gexRegime: params.gexRegime || "POSITIVE_GAMMA",
@@ -577,7 +585,7 @@ export function recordAiForecast(params: {
     expiryHorizon: expContext.horizon,
     expiryNote: expContext.horizonNameRu,
     isWeekend,
-    reasoningSummary: params.reasoningSummary || `Сетап ${params.direction} от ${params.entryPrice}`,
+    reasoningSummary: params.reasoningSummary || `Сетап ${params.direction} от ${entryVal}`,
     userQuery: params.userQuery || "",
     mode: params.mode || "daily_plan",
     outcomeNote: expContext.isExpiryDay
@@ -595,10 +603,69 @@ export function recordAiForecast(params: {
   return newRecord;
 }
 
+function applySelfLearningFromOutcome(fc: AiForecastRecord): void {
+  let rulesChanged = false;
+
+  if (fc.status === "WIN") {
+    for (const r of learnedRules) {
+      if (
+        (r.category === "EXPIRY" && fc.isExpiryDay) ||
+        (r.category === "GEX" && fc.gexRegime)
+      ) {
+        r.appliedCount = (r.appliedCount || 0) + 1;
+        rulesChanged = true;
+      }
+    }
+  } else if (fc.status === "LOSS" && (fc.lessonLearned || fc.mistakePattern)) {
+    const lessonText = String(fc.lessonLearned || fc.mistakePattern || "").trim();
+    const patternKey = String(fc.mistakePattern || "").toLowerCase();
+    const category: AiLearnedRule["category"] = fc.isExpiryDay
+      ? "EXPIRY"
+      : String(fc.gexRegime || "").includes("NEGATIVE") || patternKey.includes("gamma") || patternKey.includes("wall")
+      ? "GEX"
+      : patternKey.includes("новост") || patternKey.includes("макро")
+      ? "MACRO"
+      : "SMC";
+
+    const existing = learnedRules.find(
+      (r) =>
+        r.rule.toLowerCase() === lessonText.toLowerCase() ||
+        (patternKey && r.rule.toLowerCase().includes(patternKey.slice(0, 24)))
+    );
+
+    if (existing) {
+      existing.appliedCount = (existing.appliedCount || 0) + 1;
+      rulesChanged = true;
+    } else if (lessonText.length >= 16) {
+      const autoRule: AiLearnedRule = {
+        id: `rule_auto_${Date.now()}_${Math.random().toString(36).substring(2, 5)}`,
+        rule: `[${fc.ticker} ${fc.timeframe}] ${lessonText}`,
+        category,
+        impact: fc.isExpiryDay || category === "GEX" ? "CRITICAL" : "HIGH",
+        createdAt: new Date().toISOString(),
+        source: "AI_AUTO_LEARNED",
+        appliedCount: 1,
+        successRateBoost: "+4.5%"
+      };
+      learnedRules.unshift(autoRule);
+      if (learnedRules.length > 30) {
+        learnedRules.length = 30;
+      }
+      rulesChanged = true;
+    }
+  }
+
+  if (rulesChanged) {
+    persistLearnedRules();
+  }
+}
+
 /**
  * Background outcome evaluator: checks pending forecasts against live prices
  */
-export function evaluateForecastOutcomes(priceMap: Record<string, { currentPrice: number; high?: number; low?: number }>): {
+export function evaluateForecastOutcomes(
+  priceMap: Record<string, { currentPrice: number; high?: number; low?: number; bars?: { timeMs: number; high: number; low: number }[] }>
+): {
   updatedCount: number;
   wins: number;
   losses: number;
@@ -617,6 +684,7 @@ export function evaluateForecastOutcomes(priceMap: Record<string, { currentPrice
 
   for (const fc of forecastJournal) {
     if (fc.status !== "PENDING") continue;
+    if (!Number.isFinite(fc.tp1) || fc.tp1 <= 0 || !Number.isFinite(fc.sl) || fc.sl <= 0) continue;
 
     // Check expiration: if pending for more than 48 hours without hitting TP or SL
     if (now - fc.createdTimestamp > 48 * 60 * 60 * 1000) {
@@ -632,8 +700,16 @@ export function evaluateForecastOutcomes(priceMap: Record<string, { currentPrice
     if (!priceInfo || !priceInfo.currentPrice) continue;
 
     const curPrice = priceInfo.currentPrice;
-    const curHigh = priceInfo.high || curPrice;
-    const curLow = priceInfo.low || curPrice;
+    let curHigh = priceInfo.bars ? curPrice : (priceInfo.high ?? curPrice);
+    let curLow = priceInfo.bars ? curPrice : (priceInfo.low ?? curPrice);
+    if (Array.isArray(priceInfo.bars) && priceInfo.bars.length > 0) {
+      for (const bar of priceInfo.bars) {
+        if (bar.timeMs >= fc.createdTimestamp) {
+          if (Number.isFinite(bar.high) && bar.high > curHigh) curHigh = bar.high;
+          if (Number.isFinite(bar.low) && bar.low < curLow) curLow = bar.low;
+        }
+      }
+    }
 
     if (fc.direction === "LONG") {
       // 1. Check TP3 (Moon target)
@@ -652,8 +728,8 @@ export function evaluateForecastOutcomes(priceMap: Record<string, { currentPrice
         updatedCount++;
         wins++;
       }
-      // 2. Check TP2
-      else if (curHigh >= fc.tp2) {
+      // 2. Check TP2 (only when distinct from TP1)
+      else if (fc.tp2 > fc.tp1 + 0.01 && curHigh >= fc.tp2) {
         fc.status = "WIN";
         fc.winLevel = "TP2";
         fc.exitPrice = fc.tp2;
@@ -743,8 +819,8 @@ export function evaluateForecastOutcomes(priceMap: Record<string, { currentPrice
         updatedCount++;
         wins++;
       }
-      // 2. Check TP2
-      else if (curLow <= fc.tp2) {
+      // 2. Check TP2 (only when distinct from TP1)
+      else if (fc.tp2 > 0 && fc.tp2 < fc.tp1 - 0.01 && curLow <= fc.tp2) {
         fc.status = "WIN";
         fc.winLevel = "TP2";
         fc.exitPrice = fc.tp2;
@@ -812,6 +888,10 @@ export function evaluateForecastOutcomes(priceMap: Record<string, { currentPrice
         losses++;
       }
     }
+
+    if (fc.status === "WIN" || fc.status === "LOSS") {
+      applySelfLearningFromOutcome(fc);
+    }
   }
 
   if (updatedCount > 0) {
@@ -832,7 +912,7 @@ export function computeAiLearningStats(): AiLearningStats {
   const expiredCount = forecastJournal.filter(f => f.status === "EXPIRED").length;
 
   const resolvedCount = winCount + lossCount;
-  const winRate = resolvedCount > 0 ? Math.round((winCount / resolvedCount) * 1000) / 10 : 75.0;
+  const winRate = resolvedCount > 0 ? Math.round((winCount / resolvedCount) * 1000) / 10 : 0;
 
   const totalPnLPercent = Math.round(
     forecastJournal.filter(f => f.status === "WIN" || f.status === "LOSS")
@@ -845,55 +925,55 @@ export function computeAiLearningStats(): AiLearningStats {
     forecastJournal.filter(f => f.status === "LOSS")
       .reduce((acc, f) => acc + (f.pnlPercent || 0), 0)
   );
-  const profitFactor = grossLosses > 0 ? Math.round((grossWins / grossLosses) * 100) / 100 : (grossWins > 0 ? 99 : 2.5);
+  const profitFactor = grossLosses > 0 ? Math.round((grossWins / grossLosses) * 100) / 100 : (grossWins > 0 ? 99 : 0);
 
   const totalR = forecastJournal.filter(f => f.status === "WIN" || f.status === "LOSS")
     .reduce((acc, f) => acc + (f.pnlR || 0), 0);
-  const averageR = resolvedCount > 0 ? Math.round((totalR / resolvedCount) * 10) / 10 : 1.6;
+  const averageR = resolvedCount > 0 ? Math.round((totalR / resolvedCount) * 10) / 10 : 0;
 
   // Expiry Day Breakdown (Friday vs Monday vs Regular)
   const fridayList = forecastJournal.filter(f => f.dayOfWeekRu.toLowerCase().includes("пятниц"));
   const fridayWins = fridayList.filter(f => f.status === "WIN").length;
   const fridayLosses = fridayList.filter(f => f.status === "LOSS").length;
   const fridayResolved = fridayWins + fridayLosses;
-  const fridayWinRate = fridayResolved > 0 ? Math.round((fridayWins / fridayResolved) * 1000) / 10 : 66.7;
+  const fridayWinRate = fridayResolved > 0 ? Math.round((fridayWins / fridayResolved) * 1000) / 10 : 0;
 
   const mondayList = forecastJournal.filter(f => f.dayOfWeekRu.toLowerCase().includes("понедельн"));
   const mondayWins = mondayList.filter(f => f.status === "WIN").length;
   const mondayLosses = mondayList.filter(f => f.status === "LOSS").length;
   const mondayResolved = mondayWins + mondayLosses;
-  const mondayWinRate = mondayResolved > 0 ? Math.round((mondayWins / mondayResolved) * 1000) / 10 : 71.4;
+  const mondayWinRate = mondayResolved > 0 ? Math.round((mondayWins / mondayResolved) * 1000) / 10 : 0;
 
   const regularList = forecastJournal.filter(f => !f.isExpiryDay);
   const regularWins = regularList.filter(f => f.status === "WIN").length;
   const regularLosses = regularList.filter(f => f.status === "LOSS").length;
   const regularResolved = regularWins + regularLosses;
-  const regularWinRate = regularResolved > 0 ? Math.round((regularWins / regularResolved) * 1000) / 10 : 81.2;
+  const regularWinRate = regularResolved > 0 ? Math.round((regularWins / regularResolved) * 1000) / 10 : 0;
 
   // Granular Expiry Horizon Breakdown (0DTE, Weekly, Monthly, Quarterly/Quadruple Witching)
   const d0List = forecastJournal.filter(f => f.expiryHorizon === "DAILY_0DTE");
   const d0Wins = d0List.filter(f => f.status === "WIN").length;
   const d0Losses = d0List.filter(f => f.status === "LOSS").length;
   const d0Fin = d0Wins + d0Losses;
-  const daily0DTEWinRate = d0Fin > 0 ? Math.round((d0Wins / d0Fin) * 1000) / 10 : 72.5;
+  const daily0DTEWinRate = d0Fin > 0 ? Math.round((d0Wins / d0Fin) * 1000) / 10 : 0;
 
   const wList = forecastJournal.filter(f => f.expiryHorizon === "WEEKLY" || (!f.expiryHorizon && f.dayOfWeekRu.toLowerCase().includes("пятниц")));
   const wWins = wList.filter(f => f.status === "WIN").length;
   const wLosses = wList.filter(f => f.status === "LOSS").length;
   const wFin = wWins + wLosses;
-  const weeklyWinRate = wFin > 0 ? Math.round((wWins / wFin) * 1000) / 10 : 68.2;
+  const weeklyWinRate = wFin > 0 ? Math.round((wWins / wFin) * 1000) / 10 : 0;
 
   const mList = forecastJournal.filter(f => f.expiryHorizon === "MONTHLY");
   const mWins = mList.filter(f => f.status === "WIN").length;
   const mLosses = mList.filter(f => f.status === "LOSS").length;
   const mFin = mWins + mLosses;
-  const monthlyWinRate = mFin > 0 ? Math.round((mWins / mFin) * 1000) / 10 : 64.0;
+  const monthlyWinRate = mFin > 0 ? Math.round((mWins / mFin) * 1000) / 10 : 0;
 
   const qList = forecastJournal.filter(f => f.expiryHorizon === "QUARTERLY_WITCHING");
   const qWins = qList.filter(f => f.status === "WIN").length;
   const qLosses = qList.filter(f => f.status === "LOSS").length;
   const qFin = qWins + qLosses;
-  const quarterlyWinRate = qFin > 0 ? Math.round((qWins / qFin) * 1000) / 10 : 58.5;
+  const quarterlyWinRate = qFin > 0 ? Math.round((qWins / qFin) * 1000) / 10 : 0;
 
   // Provider Stats
   const providerStats: Record<string, { total: number; wins: number; losses: number; winRate: number }> = {};
@@ -993,10 +1073,12 @@ export function computeAiLearningStats(): AiLearningStats {
  */
 export function getAiFeedbackLoopContext(ticker: string = "XAUUSD"): string {
   const stats = computeAiLearningStats();
-  const recentWins = forecastJournal.filter(f => f.status === "WIN" && f.ticker === ticker).slice(0, 3);
-  const recentLosses = forecastJournal.filter(f => f.status === "LOSS" && f.ticker === ticker).slice(0, 3);
+  const tickerWins = forecastJournal.filter(f => f.status === "WIN" && f.ticker === ticker).slice(0, 3);
+  const tickerLosses = forecastJournal.filter(f => f.status === "LOSS" && f.ticker === ticker).slice(0, 3);
+  const recentWins = tickerWins.length > 0 ? tickerWins : forecastJournal.filter(f => f.status === "WIN").slice(0, 3);
+  const recentLosses = tickerLosses.length > 0 ? tickerLosses : forecastJournal.filter(f => f.status === "LOSS").slice(0, 3);
 
-  const activeRulesText = learnedRules.slice(0, 5)
+  const activeRulesText = learnedRules.slice(0, 6)
     .map((r, i) => `${i + 1}. [${r.category}] ${r.rule}`)
     .join("\n");
 
@@ -1019,10 +1101,10 @@ export function getAiFeedbackLoopContext(ticker: string = "XAUUSD"): string {
 ${expContext.warningNotice ? `🚨 ${expContext.warningNotice}` : ''}
 
 ПОСЛЕДНИЕ УСПЕШНЫЕ ПРОГНОЗЫ (ЧТО СРАБОТАЛО):
-${recentWins.length > 0 ? recentWins.map(w => `- [${w.dateMsk} ${w.timeMsk}] ${w.direction} по ${w.entryPrice} -> ${w.outcomeNote} (${w.lessonLearned || "Четкий вход"})`).join("\n") : "- Вход от Put Wall 4120 в Long отработал в TP2 (+1.44%)"}
+${recentWins.length > 0 ? recentWins.map(w => `- [${w.ticker} ${w.dateMsk} ${w.timeMsk}] ${w.direction} по ${w.entryPrice} -> ${w.outcomeNote} (${w.lessonLearned || "Четкий вход"})`).join("\n") : "- Завершённых прибыльных прогнозов в журнале пока нет"}
 
 ПОСЛЕДНИЕ ОШИБКИ И СБИТЫЕ СТОПЫ (НА ЧЕМ ИИ ОБЖЕГСЯ):
-${recentLosses.length > 0 ? recentLosses.map(l => `- [${l.dateMsk} ${l.dayOfWeekRu}] ${l.direction} по ${l.entryPrice} -> ${l.mistakePattern || "Сбит SL"}: ${l.lessonLearned || "Ложный пробой"}`).join("\n") : "- Лонг перед вечерним клирингом в пятницу сбит ложным пробоем"}
+${recentLosses.length > 0 ? recentLosses.map(l => `- [${l.ticker} ${l.dateMsk} ${l.dayOfWeekRu}] ${l.direction} по ${l.entryPrice} -> ${l.mistakePattern || "Сбит SL"}: ${l.lessonLearned || "Ложный пробой"}`).join("\n") : "- Завершённых убыточных прогнозов в журнале пока нет"}
 
 ДЕЙСТВУЮЩИЕ ПРАВИЛА САМООБУЧЕНИЯ (ПРИМЕНЯТЬ ОБЯЗАТЕЛЬНО):
 ${activeRulesText}
@@ -1062,11 +1144,23 @@ export function updateForecastStatusManual(id: string, newStatus: ForecastStatus
   if (newStatus === "WIN") {
     const diff = Math.abs((fc.exitPrice || fc.tp1) - fc.entryPrice);
     fc.pnlPercent = Math.round((diff / fc.entryPrice) * 10000) / 100;
-    fc.pnlR = 1.8;
+    const risk = Math.max(0.1, Math.abs(fc.entryPrice - fc.sl));
+    fc.pnlR = Math.round((diff / risk) * 10) / 10;
+    if (!fc.lessonLearned) {
+      fc.lessonLearned = "Ручная фиксация положительной отработки уровня.";
+    }
+    applySelfLearningFromOutcome(fc);
   } else if (newStatus === "LOSS") {
     const diff = Math.abs((fc.exitPrice || fc.sl) - fc.entryPrice);
     fc.pnlPercent = -Math.round((diff / fc.entryPrice) * 10000) / 100;
     fc.pnlR = -1.0;
+    if (!fc.mistakePattern) {
+      fc.mistakePattern = "Ручная фиксация убытка (SL / инвалидация)";
+    }
+    if (!fc.lessonLearned) {
+      fc.lessonLearned = "Пересмотреть подтверждение входа перед открытием против барьера.";
+    }
+    applySelfLearningFromOutcome(fc);
   }
 
   persistForecastJournal();

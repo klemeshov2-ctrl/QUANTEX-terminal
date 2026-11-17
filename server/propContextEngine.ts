@@ -207,9 +207,18 @@ export function computeVolumeProfile(
 }
 
 /**
+ * Нормализация метки времени свечи (секунды или миллисекунды -> миллисекунды)
+ */
+export function toMs(t: number): number {
+  if (!isFinite(t) || t <= 0) return 0;
+  return t < 1e11 ? t * 1000 : t;
+}
+
+/**
  * Вспомогательное получение времени в МСК (минуты от 00:00 и день YYYY-MM-DD)
  */
-function getMskTimeInfo(timeMs: number): { dayKey: string; mskMins: number } {
+function getMskTimeInfo(time: number): { dayKey: string; mskMins: number } {
+  const timeMs = toMs(time);
   // MSK = UTC+3 круглый год
   const mskMs = timeMs + 3 * 3600 * 1000;
   const d = new Date(mskMs);
@@ -314,7 +323,7 @@ export function computeSessionLevels(
       if (sc.low < low) low = sc.low;
     }
 
-    const lastCandle = candles[candles.length - 1];
+    const lastCandle = [...candles].reverse().find(c => toMs(c.time) > 0) || candles[candles.length - 1];
     const { mskMins: nowMins } = getMskTimeInfo(lastCandle.time);
     let active = false;
     if (endMin > startMin) {
@@ -605,7 +614,7 @@ export function computeAdr(candles: CandleLike[]): AdrResult | null {
 
   const currentDayKey = sortedDays[sortedDays.length - 1];
   const currentDay = daysMap.get(currentDayKey)!;
-  const todayRange = Number((currentDay.high - currentDay.low).toFixed(2));
+  const todayRange = Number(Math.max(0, currentDay.high - currentDay.low).toFixed(2));
 
   // Предыдущие завершённые дни (без текущего незаконченного дня)
   const prevDays = sortedDays.slice(0, sortedDays.length - 1);
@@ -630,6 +639,15 @@ export function computeAdr(candles: CandleLike[]): AdrResult | null {
 
   const adr14 = Number((sumRanges / adrDays.length).toFixed(2));
   const usedPct = adr14 > 0 ? Number(((todayRange / adr14) * 100).toFixed(1)) : null;
+
+  if (!isFinite(adr14) || adr14 <= 0 || usedPct === null || !isFinite(usedPct)) {
+    return {
+      available: false,
+      adr14: null,
+      todayRange,
+      usedPct: null
+    };
+  }
 
   return {
     available: true,

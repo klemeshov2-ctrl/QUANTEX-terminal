@@ -490,16 +490,16 @@ import {
 import {
   evaluateSuperIndicator,
   SuperIndicatorOutput,
-  resetIndicatorForecast,
-  hydrateSetupsFromServer,
   computePineSrZones,
-  formatSrZoneLabel,
-  createSetupLevelsForBar,
-  isValidAnchoredSetup
+  formatSrZoneLabel
 } from "../lib/pineSuperIndicatorEngine";
-import { getSessionSchedule, getDeterministicPreNewsWarning } from "../lib/marketSessions";
-import { ConfluenceSetupResult } from "../lib/confluenceEngine";
-import { validateLadderInvariant, UnifiedForecastResult } from "../lib/unifiedForecastEngine";
+import { getDeterministicPreNewsWarning } from "../lib/marketSessions";
+import {
+  UnifiedForecastResult,
+  DualPlanLadder,
+  stripDuplicateRFromTag,
+  formatAdrLabel
+} from "../lib/unifiedForecastEngine";
 
 interface ChartOverlaysProps {
   chart: IChartApi | null;
@@ -523,7 +523,6 @@ interface ChartOverlaysProps {
   indicatorOutput?: SuperIndicatorOutput | null;
   useCll?: boolean;
   onToggleCll?: () => void;
-  cllSetup?: ConfluenceSetupResult | null;
   serverUnifiedForecast?: UnifiedForecastResult | null;
   isForecastLoading?: boolean;
   showEma9?: boolean;
@@ -545,12 +544,8 @@ const ChartOverlays: React.FC<ChartOverlaysProps> = React.memo(({
   showTables,
   isHudMinimized,
   onToggleHudMinimize,
-  indicatorOutput,
   useCll = true,
-  onToggleCll,
-  cllSetup,
   serverUnifiedForecast = null,
-  isForecastLoading = false,
   showEma9 = true,
   showEma21 = true,
   showEma50 = true,
@@ -684,82 +679,61 @@ const ChartOverlays: React.FC<ChartOverlaysProps> = React.memo(({
               className="pointer-events-auto flex items-center gap-1.5 bg-[#080d1a]/95 hover:bg-[#121c33] border border-cyan-500/50 text-cyan-300 px-2 py-0.5 rounded-md text-[9.5px] sm:text-[10px] font-mono font-bold cursor-pointer transition shadow-md"
               title="Нажмите чтобы развернуть полную таблицу QUANTEX HUD"
             >
-              <span className="font-extrabold text-cyan-400">📊 UFE v1:</span>
-              {ufeSetup ? (
-                <>
-                  <span className={`px-1.5 py-0.2 rounded text-[9px] font-extrabold ${
-                    ufeSetup.permission.state === "TRADEABLE"
-                      ? "bg-emerald-500/30 text-emerald-300 border border-emerald-500/40"
-                      : ufeSetup.permission.state === "BLOCKED"
-                      ? "bg-rose-500/30 text-rose-300 border border-rose-500/40"
-                      : ufeSetup.permission.state === "CONDITIONAL"
-                      ? "bg-amber-500/30 text-amber-300 border border-amber-500/40"
-                      : ufeSetup.permission.state === "SCALP"
-                      ? "bg-amber-500/30 text-amber-300 border border-amber-500/40"
-                      : ufeSetup.permission.state === "EXPIRED"
-                      ? "bg-gray-700/50 text-gray-300 border border-gray-600/60"
-                      : ufeSetup.permission.state === "DEGRADED"
-                      ? "bg-orange-500/30 text-orange-300 border border-orange-500/40"
-                      : "bg-blue-500/30 text-blue-300 border border-blue-500/40"
-                  }`}>
-                    {ufeSetup.direction} [{ufeSetup.permission.state}] S={ufeSetup.permission.score.toFixed(2)}
-                  </span>
-                  <span className="text-gray-300 hidden xs:inline text-[9px]">
-                    Вход: <strong className="text-white">{ufeSetup.entryMid.toFixed(1)}</strong>
-                  </span>
-                  <span className="text-emerald-400 hidden xs:inline text-[9px]">
-                    TP1: <strong>{ufeSetup.tp1.price.toFixed(1)}</strong>
-                  </span>
-                  {!ufeSetup.isScalpMode && ufeSetup.tp2 && (
-                    <span className="text-cyan-400 hidden md:inline text-[9px]">
-                      TP2: <strong>{ufeSetup.tp2.price.toFixed(1)}</strong>
-                    </span>
-                  )}
-                  {!ufeSetup.isScalpMode && ufeSetup.tp3 && (
-                    <span className="text-purple-400 hidden lg:inline text-[9px]">
-                      TP3: <strong>{ufeSetup.tp3.price.toFixed(1)}</strong>
-                    </span>
-                  )}
-                  <span className="text-rose-400 hidden xs:inline text-[9px]">
-                    {Math.abs(ufeSetup.managedSl - ufeSetup.sl) > 0.01 ? (
-                      <>SL (упр): <strong className="text-rose-300">{ufeSetup.managedSl.toFixed(1)}</strong></>
+              <span className="font-extrabold text-cyan-400 shrink-0">📊 UFE Dual-Plan:</span>
+              {ufeSetup?.dualPlan ? (() => {
+                const dp = ufeSetup.dualPlan;
+                const activeLad = dp.ladders?.find(l => l.role === dp.activeRole)
+                  || (dp.trend.status !== "WAIT" ? dp.trend : dp.counter);
+                const isInPos = Boolean(activeLad && (activeLad.status === "IN_POSITION" || activeLad.permissionState === "IN_POSITION"));
+                const isBeMoved = Boolean(activeLad && isInPos && Math.abs(activeLad.managedSl - activeLad.sl) > 0.01);
+                const isScalpActive = Boolean(activeLad && (activeLad.isScalpMode || activeLad.status === "SCALP"));
+                return (
+                  <div className="flex flex-col items-start gap-0.5 text-left">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className={`px-1.5 py-0.2 rounded text-[9px] font-extrabold ${
+                        dp.trend.status === "WAIT"
+                          ? "bg-amber-500/20 text-amber-300 border border-amber-500/40"
+                          : "bg-amber-500/30 text-amber-200 border border-amber-400/60"
+                      }`}>
+                        {dp.banner.trendRow}
+                      </span>
+                      <span className="px-1 py-0.2 rounded text-[8.5px] font-mono bg-slate-800/80 text-gray-300 border border-slate-700">
+                        {dp.banner.adrText || formatAdrLabel(ufeSetup.adr)}
+                      </span>
+                      {isScalpActive && (
+                        <span className="px-1 py-0.2 rounded text-[8.5px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                          🎯 СКАЛЬП: только TP1
+                        </span>
+                      )}
+                      {isBeMoved && activeLad && (
+                        <span className="px-1 py-0.2 rounded text-[8.5px] font-mono bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                          SL [BE]: {activeLad.managedSl.toFixed(dec)}
+                        </span>
+                      )}
+                      {!useCll && (
+                        <span className="px-1 py-0.2 rounded text-[8.5px] font-mono bg-slate-800 text-gray-400 border border-slate-700">
+                          скрыт
+                        </span>
+                      )}
+                    </div>
+                    {dp.counter && dp.banner.counterRow ? (
+                      <span className="px-1.5 py-0.2 rounded text-[8.5px] font-bold bg-cyan-500/25 text-cyan-200 border border-cyan-400/50">
+                        {dp.banner.counterRow}
+                      </span>
                     ) : (
-                      <>SL: <strong>{ufeSetup.sl.toFixed(1)}</strong></>
+                      <span className="px-1.5 py-0.2 rounded text-[8.5px] font-bold bg-slate-800/90 text-amber-300 border border-amber-500/40">
+                        ⛔ {dp.banner.counterBlockedBadge || "контртренд запрещён"}
+                      </span>
                     )}
-                  </span>
-                  {ufeSetup.permission.state === "BLOCKED" && (
-                    <span className="px-1 py-0.2 rounded text-[8.5px] font-bold bg-rose-500/25 text-rose-200 border border-rose-500/50">
-                      ⛔ {ufeSetup.permission.primaryReason}
-                    </span>
-                  )}
-                  {ufeSetup.permission.state === "CONDITIONAL" && (
-                    <span className="px-1 py-0.2 rounded text-[8.5px] font-bold bg-amber-500/25 text-amber-200 border border-amber-500/50">
-                      ⚠️ ЖДАТЬ: {ufeSetup.permission.unblockTrigger}
-                    </span>
-                  )}
-                  {ufeSetup.permission.state === "EXPIRED" && (
-                    <span className="px-1 py-0.2 rounded text-[8.5px] font-bold bg-gray-700/60 text-gray-300 border border-gray-600">
-                      ⛔ EXPIRED: {ufeSetup.permission.primaryReason}
-                    </span>
-                  )}
-                  {ufeSetup.isScalpMode && (
-                    <span className="px-1 py-0.2 rounded text-[8.5px] font-bold bg-amber-500/25 text-amber-200 border border-amber-500/50">
-                      ⚡ СКАЛЬП (ADR&gt;85%)
-                    </span>
-                  )}
-                  {ufeSetup.planB && (ufeSetup.planB.isActive || ufeSetup.planB.isTriggered) && (
-                    <span className="px-1 py-0.2 rounded text-[8.5px] font-bold bg-purple-500/30 text-purple-200 border border-purple-500/50 animate-pulse">
-                      👻 {ufeSetup.planB.type}
-                    </span>
-                  )}
-                </>
-              ) : (
+                  </div>
+                );
+              })() : (
                 <span className="text-cyan-400 text-[9px] animate-pulse">📡 Зеркало сервера…</span>
               )}
               <span className="text-cyan-400 text-[9px] font-bold">▾</span>
             </button>
 
-            {/* UFE 7 Layer Chips + Server Pools Chips + Deterministic Pre-News Template */}
+            {/* UFE 7 Layer Chips + Server Pools Chips (strictly from dualPlan.banner.poolsChips, max <=4) + Deterministic Pre-News Template */}
             {ufeSetup && (
               <div className="hidden lg:flex items-center gap-1 flex-wrap">
                 {ufeSetup.permission.allLayers.map(layer => (
@@ -775,7 +749,7 @@ const ChartOverlays: React.FC<ChartOverlaysProps> = React.memo(({
                     {layer.id} {layer.tag}
                   </span>
                 ))}
-                {ufeSetup.poolsChips && ufeSetup.poolsChips.slice(0, 6).map(chip => (
+                {(ufeSetup.dualPlan?.banner?.poolsChips || []).slice(0, 4).map(chip => (
                   <span
                     key={chip.id}
                     className="px-1.5 py-0.2 rounded text-[8px] font-mono bg-purple-500/15 text-purple-200 border border-purple-500/30"
@@ -1136,9 +1110,10 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
     getInitialPref("stochPaneHeight", "quantex_stoch_height", 95)
   );
 
-  // Pure server mirror state: server-authoritative UFE forecast & build tracking
+  // Pure server mirror: server-authoritative UFE Dual-Plan forecast & build tracking
   const [serverUnifiedForecast, setServerUnifiedForecast] = useState<UnifiedForecastResult | null>(null);
   const [isForecastLoading, setIsForecastLoading] = useState<boolean>(true);
+  const [serverBuildId, setServerBuildId] = useState<string | null>(null);
   const serverBuildIdRef = useRef<string | null>(null);
 
   const fetchUnifiedForecast = useCallback(async (asset: AssetSymbol, tf: Timeframe) => {
@@ -1156,8 +1131,22 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
       );
       if (res.ok) {
         const data = await res.json();
+        if (data.buildId) {
+          if (serverBuildIdRef.current && serverBuildIdRef.current !== data.buildId) {
+            window.location.reload();
+            return;
+          }
+          serverBuildIdRef.current = data.buildId;
+          setServerBuildId(data.buildId);
+        }
         if (data.success && data.forecast) {
           if (activeAssetRef.current !== asset || activeTfRef.current !== tf) return;
+          const respRenderSource = data.renderSource ?? (data.forecast as any)?.renderSource;
+          if (respRenderSource !== "dualPlan") {
+            console.warn("[Client Mirror] Rejected non-dualPlan forecast response:", respRenderSource);
+            setServerUnifiedForecast(null);
+            return;
+          }
           setServerUnifiedForecast(data.forecast);
           setIsForecastLoading(false);
         }
@@ -1181,6 +1170,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
             window.location.reload();
           } else {
             serverBuildIdRef.current = data.buildId;
+            setServerBuildId(data.buildId);
           }
         }
       }
@@ -1763,9 +1753,11 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
   const [useCll, setUseCll] = useState<boolean>(() =>
     getInitialPref("useCll", "quantex_use_cll", true)
   );
-  const [activeCllSetup, setActiveCllSetup] = useState<ConfluenceSetupResult | null>(null);
   const [showAltWave, setShowAltWave] = useState<boolean>(() =>
-    getInitialPref("showAltWave", "quantex_show_alt_wave", true)
+    getInitialPref("showAltWave", "quantex_show_alt_wave", false)
+  );
+  const [showTp3, setShowTp3] = useState<boolean>(() =>
+    getInitialPref("showTp3", "quantex_show_tp3", false)
   );
   const [slBreakMode, setSlBreakMode] = useState<string>("Закрытие бара (Фильтр шпилек / SMC)");
   const [filterPlanBMtf, setFilterPlanBMtf] = useState<boolean>(true);
@@ -2031,6 +2023,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
     if (p.showReversal !== undefined) setShowReversal(Boolean(p.showReversal));
     if (p.showForecast !== undefined) setShowForecast(Boolean(p.showForecast));
     if (p.showAltWave !== undefined) setShowAltWave(Boolean(p.showAltWave));
+    if (p.showTp3 !== undefined) setShowTp3(Boolean(p.showTp3));
     if (p.fcLookback !== undefined) setFcLookback(Number(p.fcLookback));
     if (p.fcTargetMult !== undefined) setFcTargetMult(Number(p.fcTargetMult));
     if (p.showSignals !== undefined) setShowSignals(Boolean(p.showSignals));
@@ -2147,6 +2140,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
       showReversal,
       showForecast,
       showAltWave,
+      showTp3,
       fcLookback,
       fcTargetMult,
       showSignals,
@@ -2217,7 +2211,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
     tblViewMode, hudTextDensity, tablePos, tableTextSz, textSzOpt,
     cleanOb, mergeObFvg, showSweeps, useAntiRound, showBos, showOb,
     showFvg, showSrZones, fibPeriod, showProbs, dirMode, showReversal,
-    showForecast, showAltWave, fcLookback, fcTargetMult, showSignals,
+    showForecast, showAltWave, showTp3, fcLookback, fcTargetMult, showSignals,
     signalMode, showTrendL, trendType, trendLen, useTrailing, trailMode,
     showTrailLine, showMacdPane, macdFast, macdSlow, macdSigLen,
     rsi6Len, rsi14Len, useGex, showGexWalls, showGexFlip, showGexPain,
@@ -2837,13 +2831,8 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
     }
   };
 
-  // Initial Data Load & Auto-Refresh Interval (Pure Server Mirror)
+  // Initial Data Load & Auto-Refresh Interval (Pure Server Mirror — no client forecast hydration)
   useEffect(() => {
-    hydrateSetupsFromServer().then((updated) => {
-      if (updated) {
-        setCandles((prev) => (prev && prev.length > 0 ? [...prev] : prev));
-      }
-    });
     fetchCandles(activeAsset, activeTf);
     fetchDayGexReport(activeAsset);
     fetchGexReport(activeAsset, gexHorizonRef.current);
@@ -4880,113 +4869,11 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
       }
     }
 
-    // Wave Forecast Arrow on Canvas: Anchored to setup bar where signal was formed (Pine Script v8)
+    // Dual-Plan Forecast Zigzag & Bounded Price Lines (Strictly Pure Server Mirror)
+    // Only dualPlan.ladders are rendered (max 2: TREND + COUNTER ½); EXPIRED / WAIT / STOP are never drawn.
     let forecastData: ForecastArrow | null = null;
+    let secondaryForecastData: ForecastArrow | null = null;
     let altForecastData: ForecastArrow | null = null;
-    let computedTp1 = 0;
-    let computedTp2 = 0;
-    let computedSl = 0;
-    let computedEntry = 0;
-
-    let setupAnchorLog = lastIdx;
-    let setupAnchorTime = lastCandle.time;
-    let setupAnchorPrice = lastCandle.close;
-
-    if (indicatorOutput) {
-      const fc = indicatorOutput.forecast;
-      computedEntry = fc.p1Entry;
-      computedTp1 = fc.p2Tp1;
-      computedTp2 = fc.p3Tp2;
-      computedSl = fc.activeTrailingSl;
-
-      const dec = (activeAsset === "XRPUSDT" || activeAsset === "MOEX_NG") ? 4 : (activeAsset === "MOEX_SI" || activeAsset === "MOEX_RI") ? 0 : (activeAsset === "MOEX_GOLD" || activeAsset === "MOEX_MINI") ? 1 : 2;
-
-      // Setup Anchor: start from the bar where signal originated (fc.startLogical or fc.startBar)
-      // In the original Pine Script: x0 = fc_start_bar, y0 = fc_start_price
-      // Lines remain anchored at this bar and only change when a target is reached, trailing SL hit, or invalidation occurs.
-      setupAnchorLog = Math.max(0, Math.min(lastIdx, fc.startLogical ?? fc.startBar ?? lastIdx));
-      setupAnchorTime = fc.startTime ?? cleanCandles[setupAnchorLog]?.time ?? lastCandle.time;
-      setupAnchorPrice = (fc.startPrice && fc.startPrice > 0) ? fc.startPrice : (cleanCandles[setupAnchorLog]?.close ?? lastCandle.close);
-
-      // Node coordinates following exact Pine Script vector projection:
-      // x1 (Entry/Pullback): if leg1Hit, anchored at leg1Idx; if pending, projects into future whitespace
-      let x1Log: number;
-      let x1Time: number;
-      if (fc.leg1Hit && fc.leg1Idx !== undefined && fc.leg1Idx <= lastIdx) {
-        x1Log = fc.leg1Idx;
-        x1Time = fc.leg1Time ?? (cleanCandles[x1Log]?.time ?? (setupAnchorTime + tfSec * Math.max(1, x1Log - setupAnchorLog)));
-      } else {
-        x1Log = Math.max(lastIdx + 3, setupAnchorLog + 3);
-        x1Time = lastCandle.time + tfSec * 3;
-      }
-
-      // x2 (TP1): if leg2Hit, anchored at leg2Idx; if pending, projects forward beyond x1
-      let x2Log: number;
-      let x2Time: number;
-      if (fc.leg2Hit && fc.leg2Idx !== undefined && fc.leg2Idx <= lastIdx) {
-        x2Log = fc.leg2Idx;
-        x2Time = fc.leg2Time ?? (cleanCandles[x2Log]?.time ?? (lastCandle.time + tfSec * 4));
-      } else {
-        x2Log = fc.leg1Hit ? Math.max(lastIdx + 7, (fc.leg1Idx ?? lastIdx) + 4) : x1Log + 7;
-        x2Time = lastCandle.time + tfSec * Math.max(7, x2Log - lastIdx);
-      }
-
-      // x3 (TP2): if leg3Hit, anchored at leg3Idx; if pending, projects into future whitespace
-      let x3Log: number;
-      let x3Time: number;
-      if (fc.leg3Hit && fc.leg3Idx !== undefined && fc.leg3Idx <= lastIdx) {
-        x3Log = fc.leg3Idx;
-        x3Time = fc.leg3Time ?? (cleanCandles[x3Log]?.time ?? (lastCandle.time + tfSec * 8));
-      } else {
-        x3Log = fc.leg2Hit ? Math.max(lastIdx + 12, (fc.leg2Idx ?? lastIdx) + 4) : x2Log + 7;
-        x3Time = lastCandle.time + tfSec * Math.max(12, x3Log - lastIdx);
-      }
-
-      // Fallback to legacy wave arrows ONLY while serverUnifiedForecast has not loaded yet.
-      if (showForecast && !serverUnifiedForecast) {
-        forecastData = {
-          startTime: setupAnchorTime,
-          startPrice: setupAnchorPrice,
-          startLogical: setupAnchorLog,
-          pullbackTime: x1Time,
-          pullbackPrice: fc.p1Entry,
-          pullbackLogical: x1Log,
-          tp1Time: x2Time,
-          tp1Price: fc.p2Tp1,
-          tp1Logical: x2Log,
-          tp2Time: x3Time,
-          tp2Price: fc.p3Tp2,
-          tp2Logical: x3Log,
-          isBull: fc.isBull,
-          labelStart: `${fc.isBull ? "🟢 Long" : "🔴 Short"}${fc.trendAlignmentBadge ? ` • ${fc.trendAlignmentBadge}` : ""}${fc.maeBadge ? ` • ${fc.maeBadge}` : ""}`,
-          leg1Hit: fc.leg1Hit,
-          leg2Hit: fc.leg2Hit,
-          leg3Hit: fc.leg3Hit
-        };
-
-        if (showAltWave && fc?.altTp1 && fc.altTp1 > 0) {
-          const altStartLog = setupAnchorLog;
-          const altStartTime = cleanCandles[altStartLog]?.time ?? lastCandle.time;
-          const altStartPrice = fc.activeTrailingSl || computedSl || computedEntry;
-          const altTp1Log = Math.max(lastIdx + 2, setupAnchorLog + 8);
-          const altTp2Log = Math.max(lastIdx + 7, setupAnchorLog + 13);
-          altForecastData = {
-            startTime: altStartTime,
-            startPrice: altStartPrice,
-            startLogical: altStartLog,
-            tp1Time: cleanCandles[altTp1Log]?.time ?? (lastCandle.time + tfSec * (altTp1Log - lastIdx)),
-            tp1Price: fc.altTp1,
-            tp1Logical: altTp1Log,
-            tp2Time: cleanCandles[altTp2Log]?.time ?? (lastCandle.time + tfSec * (altTp2Log - lastIdx)),
-            tp2Price: fc.altTp2,
-            tp2Logical: altTp2Log,
-            isBull: !fc.isBull,
-            labelTp1: `План Б: ${fc.altTp1.toFixed(dec)}`,
-            labelTp2: `Цель 2: ${fc.altTp2.toFixed(dec)}`
-          };
-        }
-      }
-    }
 
     // BOS Marker
     let bosData: BosMarker | null = null;
@@ -5002,8 +4889,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
       };
     }
 
-    // 6. Bounded Price Lines (Entry, TP1, TP2, SL, CW, PW, Flip, Pain, Magnet, EM)
-    // Anchored at setup start bar (fc_start_bar) and extending past current bar into right chart margin
+    // 6. Bounded Price Lines (GEX Walls/Flip/Pain/EM + Server Dual-Plan Entry/TP1/TP2/TP3/SL)
     const boundedLines: BoundedPriceLine[] = [];
     const gx1 = Math.max(0, lastIdx - lineLen);
     const gx1Time = cleanCandles[gx1]?.time ?? lastCandle.time;
@@ -5012,431 +4898,269 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
 
     const dec = (activeAsset === "XRPUSDT" || activeAsset === "MOEX_NG") ? 4 : (activeAsset === "MOEX_SI" || activeAsset === "MOEX_RI") ? 0 : (activeAsset === "MOEX_GOLD" || activeAsset === "MOEX_MINI") ? 1 : 2;
 
-    // Render UFE zigzag forecast trajectory & Plan B directly from serverUnifiedForecast unconditionally
-    // (works even when local indicatorOutput is null or DEGRADED < 50 candles)
-    if (showForecast && serverUnifiedForecast) {
+    if (showForecast && useCll && serverUnifiedForecast?.dualPlan) {
       const ufe = serverUnifiedForecast;
-      const isInvValid = ufe.invariantValid !== false &&
-        validateLadderInvariant(ufe.direction, ufe.entryMid, ufe.sl, ufe.tp1?.price, ufe.tp2?.price ?? null, ufe.tp3?.price ?? null);
-      if (isInvValid && ufe.direction !== "NONE") {
-        const isBullUfe = ufe.direction === "LONG";
-        const stg = ufe.stateProgression?.stage || "ST0";
-        const leg1Hit = ufe.permission?.state === "IN_POSITION" || stg !== "ST0";
-        const leg2Hit = stg === "TP1" || stg === "TP2" || stg === "TRAIL";
-        const leg3Hit = stg === "TP2" || stg === "TRAIL";
-        const rawBarsSince = ufe.stateProgression?.barsSinceEntry ?? 0;
-        const ufeBarsBack = rawBarsSince > 0 ? Math.min(12, rawBarsSince + 2) : 4;
-        const ufeStartLog = Math.max(0, lastIdx - ufeBarsBack);
-        const ufeStartTime = cleanCandles[ufeStartLog]?.time ?? lastCandle.time;
-        const ufeStartPrice = leg1Hit ? ufe.entryMid : lastCandle.close;
+      const dualPlan = ufe.dualPlan;
+      const renderableLadders: DualPlanLadder[] = (dualPlan.ladders || [])
+        .filter(
+          l =>
+            l &&
+            l.permissionState !== "EXPIRED" &&
+            l.status !== ("WAIT" as any) &&
+            (l as any).stage !== "STOP"
+        )
+        .slice(0, 2);
 
-        forecastData = {
-          startTime: ufeStartTime,
-          startPrice: ufeStartPrice,
-          startLogical: ufeStartLog,
-          pullbackTime: lastCandle.time + tfSec * 3,
-          pullbackPrice: ufe.entryMid,
-          pullbackLogical: lastIdx + 3,
-          tp1Time: lastCandle.time + tfSec * 9,
-          tp1Price: ufe.tp1.price,
-          tp1Logical: lastIdx + 9,
-          tp2Time: (!ufe.isScalpMode && ufe.tp2) ? lastCandle.time + tfSec * 15 : undefined,
-          tp2Price: (!ufe.isScalpMode && ufe.tp2) ? ufe.tp2.price : undefined,
-          tp2Logical: (!ufe.isScalpMode && ufe.tp2) ? lastIdx + 15 : undefined,
-          isBull: isBullUfe,
-          labelStart: `${isBullUfe ? "🟢 Long" : "🔴 Short"} UFE`,
-          leg1Hit,
-          leg2Hit,
-          leg3Hit
-        };
-
-        if (showAltWave && ufe.planB && Number.isFinite(ufe.planB.tp1) && ufe.planB.tp1 > 0) {
-          altForecastData = {
-            startTime: ufeStartTime,
-            startPrice: ufe.sl,
-            startLogical: ufeStartLog,
-            tp1Time: lastCandle.time + tfSec * 7,
-            tp1Price: ufe.planB.tp1,
-            tp1Logical: lastIdx + 7,
-            tp2Time: lastCandle.time + tfSec * 12,
-            tp2Price: ufe.planB.tp2,
-            tp2Logical: lastIdx + 12,
-            isBull: !isBullUfe,
-            labelTp1: `План Б: ${ufe.planB.tp1.toFixed(dec)}`,
-            labelTp2: `Цель 2: ${ufe.planB.tp2.toFixed(dec)}`
-          };
-        }
-      }
-    }
-
-    const fc = indicatorOutput?.forecast;
-    const isNoSetup = fc?.status === "NO_SETUP" || fc?.hasValidSetup === false;
-
-    if (showForecast) {
-      const isComputedValid =
-        Number.isFinite(computedEntry) && computedEntry > 0 &&
-        Number.isFinite(computedTp1) && computedTp1 > 0 &&
-        Number.isFinite(computedTp2) && computedTp2 > 0 &&
-        Number.isFinite(computedSl) && computedSl > 0 &&
-        Math.abs(computedTp1 - computedTp2) >= 0.01 &&
-        (fc?.rrTp1 === undefined || fc.rrTp1 >= 1.0) &&
-        !isNoSetup;
-
-      let fallbackSourceTags: {
-        entrySourceTag?: string;
-        tp1SourceTag?: string;
-        tp2SourceTag?: string;
-        slSourceTag?: string;
-      } = {};
-      const isFallbackRecalc = !isComputedValid;
-
-      if (!serverUnifiedForecast && isFallbackRecalc) {
-        if (fc && isValidAnchoredSetup(fc)) {
-          computedEntry = fc.p1Entry;
-          computedTp1 = fc.p2Tp1;
-          computedTp2 = fc.p3Tp2;
-          computedSl = fc.activeTrailingSl;
-        } else {
-          const liveFallback = createSetupLevelsForBar(
-            cleanCandles,
-            activeAsset,
-            activeTf,
-            lastIdx,
-            (gexReport || dayGexReport || indicatorOutput?.gex) as any
-          );
-          computedEntry = liveFallback.p1Entry;
-          computedTp1 = liveFallback.p2Tp1;
-          computedTp2 = liveFallback.p3Tp2;
-          computedSl = liveFallback.invalidLevelSl;
-          fallbackSourceTags = {
-            entrySourceTag: liveFallback.entrySourceTag,
-            tp1SourceTag: liveFallback.tp1SourceTag,
-            tp2SourceTag: liveFallback.tp2SourceTag,
-            slSourceTag: liveFallback.slSourceTag
-          };
-          if (!forecastData || !Number.isFinite(forecastData.tp1Price) || forecastData.tp1Price <= 0) {
-            forecastData = {
-              startTime: lastCandle.time,
-              startPrice: lastCandle.close,
-              startLogical: lastIdx,
-              pullbackTime: lastCandle.time + tfSec * 3,
-              pullbackPrice: computedEntry,
-              pullbackLogical: lastIdx + 3,
-              tp1Time: lastCandle.time + tfSec * 8,
-              tp1Price: computedTp1,
-              tp1Logical: lastIdx + 8,
-              tp2Time: lastCandle.time + tfSec * 14,
-              tp2Price: computedTp2,
-              tp2Logical: lastIdx + 14,
-              isBull: liveFallback.isBull,
-              labelStart: `${liveFallback.isBull ? "🟢 Long" : "🔴 Short"} • ⚠️ пересчёт`,
-              leg1Hit: false,
-              leg2Hit: false,
-              leg3Hit: false
-            };
-          } else if (forecastData && !forecastData.labelStart.includes("⚠️ пересчёт")) {
-            forecastData.pullbackPrice = computedEntry;
-            forecastData.tp1Price = computedTp1;
-            forecastData.tp2Price = computedTp2;
-            forecastData.labelStart = `${forecastData.labelStart} • ⚠️ пересчёт`;
-          }
-        }
-      }
-
-      const recalcBadgeSuffix = isFallbackRecalc ? " [⚠️ пересчёт]" : "";
-
-      // Ensure horizontal UFE forecast lines stay cleanly bounded around recent bars on all timeframes
-      const ufeBarsBackLine = serverUnifiedForecast
-        ? Math.min(Math.max(12, lineLen), (serverUnifiedForecast.stateProgression?.barsSinceEntry || 0) + 12)
-        : Math.max(lineLen, 20);
-      const lineStartLog = serverUnifiedForecast
-        ? Math.max(0, lastIdx - Math.min(lineLen, ufeBarsBackLine))
-        : Math.max(Math.max(0, lastIdx - Math.max(lineLen, 24)), Math.min(setupAnchorLog, Math.max(0, lastIdx - Math.min(lineLen, 12))));
+      const ufeBarsBackLine = Math.min(
+        Math.max(12, lineLen),
+        (ufe.stateProgression?.barsSinceEntry || 0) + 12
+      );
+      const lineStartLog = Math.max(0, lastIdx - Math.min(lineLen, ufeBarsBackLine));
       const lineEndLog = lastIdx + 3;
       const lineStartTime = cleanCandles[lineStartLog]?.time ?? gx1Time;
       const lineEndTime = lastCandle.time + tfSec * 3;
 
-      // UNIFIED FORECAST ENGINE (UFE v1): Server-authoritative mirror
-      const ufe: UnifiedForecastResult | null = serverUnifiedForecast;
-
-      if (ufe) {
-        const isInvariantValid = ufe.invariantValid !== false &&
-          validateLadderInvariant(ufe.direction, ufe.entryMid, ufe.sl, ufe.tp1?.price, ufe.tp2?.price ?? null, ufe.tp3?.price ?? null);
-
-        const pState = !isInvariantValid ? "BLOCKED" : ufe.permission.state;
-        const isBlocked = pState === "BLOCKED";
-        const isExpired = pState === "EXPIRED";
-        const isPositionActive = pState === "IN_POSITION" ||
-          ufe.stateProgression.stage === "ST1" ||
-          ufe.stateProgression.stage === "TP1" ||
-          ufe.stateProgression.stage === "TP2" ||
-          ufe.stateProgression.stage === "TRAIL";
-        const isConditional = pState === "CONDITIONAL";
-        const isScalp = pState === "SCALP" || ufe.isScalpMode;
-        const isDegraded = pState === "DEGRADED";
-        const isBull = ufe.direction === "LONG";
-
-        // 1. Zone Box (Entry Zone)
-        const zoneFill = isExpired
-          ? "rgba(107, 114, 128, 0.08)"
-          : isBlocked
-          ? "rgba(239, 68, 68, 0.08)"
-          : isConditional
-          ? "rgba(245, 158, 11, 0.08)"
-          : isScalp
-          ? "rgba(245, 158, 11, 0.12)"
-          : isDegraded
-          ? "rgba(245, 158, 11, 0.10)"
-          : isBull
-          ? "rgba(16, 185, 129, 0.14)"
-          : "rgba(6, 182, 212, 0.14)";
-
-        const zoneBorder = isExpired
-          ? "rgba(156, 163, 175, 0.45)"
-          : isBlocked
-          ? "rgba(239, 68, 68, 0.45)"
-          : isConditional || isScalp || isDegraded
-          ? "#f59e0b"
-          : isBull
-          ? "#10b981"
-          : "#06b6d4";
-
-        const zoneLabel = !isInvariantValid
-          ? "⛔ ВХОД ЗАБЛОКИРОВАН: Нарушен инвариант направления (LONG/SHORT)"
-          : isExpired
-          ? `⛔ EXPIRED: ${ufe.permission.primaryReason}`
-          : isBlocked
-          ? `⛔ ВХОД ЗАБЛОКИРОВАН: ${ufe.permission.primaryReason} • Триггер: ${ufe.permission.unblockTrigger}`
-          : isConditional
-          ? `⚠️ ЖДАТЬ: ${ufe.permission.unblockTrigger}`
-          : isScalp
-          ? `⚡ СКАЛЬП (ADR > 85%) | S=${ufe.permission.score.toFixed(2)}`
-          : isDegraded
-          ? `⚠️ DEGRADED (Wave only) [${ufe.permission.score.toFixed(2)}]`
-          : `UFE v1 [S=${ufe.permission.score.toFixed(2)}] ${ufe.permission.activeLayers.length}/7`;
-
+      // 6.2 При WAIT на графике рисуется компактная зона-уровень ожидания (GEX-стены не пропадают)
+      if (renderableLadders.length === 0 && dualPlan.trend.status === "WAIT") {
+        const waitAtr =
+          (dualPlan.trend as any).atr && (dualPlan.trend as any).atr > 0
+            ? Number((dualPlan.trend as any).atr)
+            : ufe.atr && ufe.atr > 0
+            ? ufe.atr
+            : Math.max(0.5, (lastCandle.high - lastCandle.low) || lastCandle.close * 0.002);
+        const waitReason = (dualPlan.trend.reason || ufe.permission?.primaryReason || "ожидание сетапа").slice(0, 60);
         zoneBoxes.push({
-          id: "ufe_entry_zone",
-          type: isBull ? "ob_bull" : "ob_bear",
-          topPrice: ufe.entryZone[1],
-          bottomPrice: ufe.entryZone[0],
+          id: "ufe_wait_zone",
+          type: "sr",
+          topPrice: Number((lastCandle.close + 0.35 * waitAtr).toFixed(dec)),
+          bottomPrice: Number((lastCandle.close - 0.35 * waitAtr).toFixed(dec)),
           startTime: lineStartTime,
           endTime: lineEndTime,
           startLogical: lineStartLog,
           endLogical: lineEndLog,
-          fillColor: zoneFill,
-          borderColor: zoneBorder,
-          label: zoneLabel
+          fillColor: "rgba(148, 163, 184, 0.06)",
+          borderColor: "rgba(148, 163, 184, 0.45)",
+          borderStyle: "dotted",
+          label: `⏸ WAIT • ${waitReason}`
         });
-
-        // If invariant is broken, do NOT render ladder lines
-        if (isInvariantValid) {
-          // 2. SL Line (Managed SL when in position)
-          const slPrice = isPositionActive ? ufe.managedSl : ufe.sl;
-          const isManaged = isPositionActive && Math.abs(ufe.managedSl - ufe.sl) > 0.01;
-          const slColor = isExpired ? "rgba(156, 163, 175, 0.4)" : isBlocked ? "rgba(239, 68, 68, 0.35)" : "#ef4444";
-          const slPrefix = isBlocked ? "[ЗАБЛОКИРОВАНО] " : isExpired ? "[EXPIRED] " : "";
-          const slLabelText = isManaged
-            ? `SL [Управляемый]: ${ufe.managedSl.toFixed(dec)}`
-            : `${slPrefix}SL: ${ufe.sl.toFixed(dec)} [Инвалидация] -1.0R`;
-
-          boundedLines.push({
-            id: "sl_line",
-            price: Number(slPrice.toFixed(dec)),
-            startTime: lineStartTime,
-            endTime: lineEndTime,
-            startLogical: lineStartLog,
-            endLogical: lineEndLog,
-            color: slColor,
-            lineWidth: 1,
-            lineStyle: "dashed",
-            label: slLabelText,
-            labelBg: isBlocked ? "rgba(30, 9, 13, 0.5)" : "rgba(30, 9, 13, 0.98)",
-            labelBorderColor: isBlocked ? "rgba(248, 113, 113, 0.4)" : "#f87171",
-            labelTextColor: isBlocked ? "rgba(254, 205, 211, 0.6)" : "#fecdd3"
-          });
-
-          // 3. Entry Line
-          const entryColor = isExpired
-            ? "rgba(156, 163, 175, 0.4)"
-            : isBlocked
-            ? "rgba(245, 158, 11, 0.35)"
-            : isConditional
-            ? "#f59e0b"
-            : isBull
-            ? "#10b981"
-            : "#f59e0b";
-          const entryPrefix = isBlocked ? "[ЗАБЛОКИРОВАНО] " : isExpired ? "[EXPIRED] " : "";
-          const entryHit = ufe.stateProgression.stage !== "ST0";
-          boundedLines.push({
-            id: "entry_line",
-            price: Number(ufe.entryMid.toFixed(dec)),
-            startTime: lineStartTime,
-            endTime: lineEndTime,
-            startLogical: lineStartLog,
-            endLogical: lineEndLog,
-            color: entryHit ? "#10b981" : entryColor,
-            lineWidth: 1,
-            lineStyle: entryHit ? "solid" : isConditional ? "dotted" : "solid",
-            label: entryHit
-              ? `ВХОД ВЗЯТ: ${ufe.entryMid.toFixed(dec)} ✓ [S=${ufe.permission.score.toFixed(2)}]`
-              : `${entryPrefix}ВХОД (UFE): ${ufe.entryMid.toFixed(dec)} [confl ${ufe.permission.activeLayers.length}/7]`,
-            labelBg: isBlocked ? "rgba(24, 18, 6, 0.5)" : "rgba(24, 18, 6, 0.98)",
-            labelBorderColor: entryHit ? "#34d399" : (isBull ? "#34d399" : "#fbbf24"),
-            labelTextColor: isBlocked ? "rgba(254, 243, 199, 0.6)" : "#fef3c7"
-          });
-
-          // 4. TP1 Line
-          const tp1Color = isExpired ? "rgba(156, 163, 175, 0.4)" : isBlocked ? "rgba(16, 185, 129, 0.35)" : "#10b981";
-          const tp1Prefix = isBlocked ? "[ЗАБЛОКИРОВАНО] " : isExpired ? "[EXPIRED] " : "";
-          boundedLines.push({
-            id: "tp1_line",
-            price: Number(ufe.tp1.price.toFixed(dec)),
-            startTime: lineStartTime,
-            endTime: lineEndTime,
-            startLogical: lineStartLog,
-            endLogical: lineEndLog,
-            color: tp1Color,
-            lineWidth: 1,
-            lineStyle: "dashed",
-            label: `${tp1Prefix}TP1 (UFE): ${ufe.tp1.price.toFixed(dec)} ${ufe.tp1.tag} +${ufe.tp1.r}R`,
-            labelBg: isBlocked ? "rgba(6, 26, 18, 0.5)" : "rgba(6, 26, 18, 0.98)",
-            labelBorderColor: isBlocked ? "rgba(52, 211, 153, 0.4)" : "#34d399",
-            labelTextColor: isBlocked ? "rgba(167, 243, 208, 0.6)" : "#a7f3d0"
-          });
-
-          // 5. TP2 Line (strictly hidden in scalp mode)
-          if (!isScalp && ufe.tp2 != null) {
-            const tp2Color = isExpired ? "rgba(156, 163, 175, 0.4)" : isBlocked ? "rgba(6, 182, 212, 0.35)" : "#06b6d4";
-            const tp2Prefix = isBlocked ? "[ЗАБЛОКИРОВАНО] " : isExpired ? "[EXPIRED] " : "";
-            boundedLines.push({
-              id: "tp2_line",
-              price: Number(ufe.tp2.price.toFixed(dec)),
-              startTime: lineStartTime,
-              endTime: lineEndTime,
-              startLogical: lineStartLog,
-              endLogical: lineEndLog,
-              color: tp2Color,
-              lineWidth: 1,
-              lineStyle: "dashed",
-              label: `${tp2Prefix}TP2 (UFE): ${ufe.tp2.price.toFixed(dec)} ${ufe.tp2.tag} +${ufe.tp2.r}R`,
-              labelBg: isBlocked ? "rgba(6, 26, 30, 0.5)" : "rgba(6, 26, 30, 0.98)",
-              labelBorderColor: isBlocked ? "rgba(34, 211, 238, 0.4)" : "#22d3ee",
-              labelTextColor: isBlocked ? "rgba(207, 250, 254, 0.6)" : "#cffafe"
-            });
-          }
-
-          // 6. TP3 Line (Runner - strictly hidden in scalp mode or when capped)
-          if (!isScalp && ufe.tp3 != null) {
-            const tp3Color = isExpired ? "rgba(156, 163, 175, 0.4)" : isBlocked ? "rgba(139, 92, 246, 0.35)" : "#8b5cf6";
-            const tp3Prefix = isBlocked ? "[ЗАБЛОКИРОВАНО] " : isExpired ? "[EXPIRED] " : "";
-            boundedLines.push({
-              id: "tp3_line",
-              price: Number(ufe.tp3.price.toFixed(dec)),
-              startTime: lineStartTime,
-              endTime: lineEndTime,
-              startLogical: lineStartLog,
-              endLogical: lineEndLog,
-              color: tp3Color,
-              lineWidth: 1,
-              lineStyle: "dotted",
-              label: `${tp3Prefix}TP3 (UFE): ${ufe.tp3.price.toFixed(dec)} ${ufe.tp3.tag} +${ufe.tp3.r}R`,
-              labelBg: isBlocked ? "rgba(20, 10, 36, 0.5)" : "rgba(20, 10, 36, 0.98)",
-              labelBorderColor: isBlocked ? "rgba(167, 139, 250, 0.4)" : "#a78bfa",
-              labelTextColor: isBlocked ? "rgba(237, 233, 254, 0.6)" : "#ede9fe"
-            });
-          }
-
-          // 7. Plan B Activation Badge (strictly separated below SL)
-          if (ufe.planB) {
-            const planBTriggerPrice = ufe.direction === "LONG"
-              ? Number((ufe.sl - 0.2 * ufe.atr).toFixed(dec))
-              : Number((ufe.sl + 0.2 * ufe.atr).toFixed(dec));
-            boundedLines.push({
-              id: "plan_b_activation",
-              price: planBTriggerPrice,
-              startTime: lineStartTime,
-              endTime: lineEndTime,
-              startLogical: lineStartLog,
-              endLogical: lineEndLog,
-              color: "rgba(245, 158, 11, 0.6)",
-              lineWidth: 1,
-              lineStyle: "dotted",
-              label: `⚡ План Б: активация при закрытии за ${ufe.sl.toFixed(dec)}`,
-              labelBg: "rgba(28, 20, 8, 0.95)",
-              labelBorderColor: "#f59e0b",
-              labelTextColor: "#fef3c7"
-            });
-          }
-
-          // 8. Next Setup Active Ladder (when state is EXPIRED and nextSetup exists)
-          if (isExpired && ufe.nextSetup) {
-            const next = ufe.nextSetup;
-            const nextIsBull = next.direction === "LONG";
-            zoneBoxes.push({
-              id: "ufe_next_zone",
-              type: nextIsBull ? "ob_bull" : "ob_bear",
-              topPrice: next.entryZone[1],
-              bottomPrice: next.entryZone[0],
-              startTime: lineStartTime,
-              endTime: lineEndTime,
-              startLogical: lineStartLog,
-              endLogical: lineEndLog,
-              fillColor: nextIsBull ? "rgba(16, 185, 129, 0.14)" : "rgba(6, 182, 212, 0.14)",
-              borderColor: nextIsBull ? "#10b981" : "#06b6d4",
-              label: `⚡ СВЕЖИЙ СЕТАП [S=${next.permission.score.toFixed(2)}]`
-            });
-            boundedLines.push({
-              id: "next_entry_line",
-              price: Number(next.entryMid.toFixed(dec)),
-              startTime: lineStartTime,
-              endTime: lineEndTime,
-              startLogical: lineStartLog,
-              endLogical: lineEndLog,
-              color: nextIsBull ? "#10b981" : "#f59e0b",
-              lineWidth: 1,
-              lineStyle: "solid",
-              label: `ВХОД (next): ${next.entryMid.toFixed(dec)}`,
-              labelBg: "rgba(24, 18, 6, 0.98)",
-              labelBorderColor: nextIsBull ? "#34d399" : "#fbbf24",
-              labelTextColor: "#fef3c7"
-            });
-            boundedLines.push({
-              id: "next_sl_line",
-              price: Number(next.sl.toFixed(dec)),
-              startTime: lineStartTime,
-              endTime: lineEndTime,
-              startLogical: lineStartLog,
-              endLogical: lineEndLog,
-              color: "#ef4444",
-              lineWidth: 1,
-              lineStyle: "dashed",
-              label: `SL (next): ${next.sl.toFixed(dec)}`,
-              labelBg: "rgba(30, 9, 13, 0.98)",
-              labelBorderColor: "#f87171",
-              labelTextColor: "#fecdd3"
-            });
-            boundedLines.push({
-              id: "next_tp1_line",
-              price: Number(next.tp1.price.toFixed(dec)),
-              startTime: lineStartTime,
-              endTime: lineEndTime,
-              startLogical: lineStartLog,
-              endLogical: lineEndLog,
-              color: "#10b981",
-              lineWidth: 1,
-              lineStyle: "dashed",
-              label: `TP1 (next): ${next.tp1.price.toFixed(dec)}`,
-              labelBg: "rgba(6, 26, 18, 0.98)",
-              labelBorderColor: "#34d399",
-              labelTextColor: "#a7f3d0"
-            });
-          }
-        }
       }
 
-      // Note: Alternative Plan B & Target 2 are rendered along the diagonal contingency ray
-      // directly in TradingViewZonesPrimitive without adding extra horizontal cross-lines.
+      const buildZigzagFromLadder = (lad: DualPlanLadder, idxOffset: number): ForecastArrow => {
+        const isBullLad = lad.direction === "LONG";
+        const isCounter = lad.role === "COUNTER";
+        const opacity = lad.visibility === "bright" ? 1.0 : 0.38;
+        const ufeStartLog = Math.max(0, lastIdx - 4);
+        const ufeStartTime = cleanCandles[ufeStartLog]?.time ?? lastCandle.time;
+        const isInPos = lad.status === "IN_POSITION" || lad.permissionState === "IN_POSITION";
+        const isScalpLad = Boolean(lad.isScalpMode || lad.status === "SCALP");
+
+        return {
+          startTime: ufeStartTime,
+          startPrice: isInPos ? lad.entryMid : lastCandle.close,
+          startLogical: ufeStartLog,
+          pullbackTime: lastCandle.time + tfSec * (2 + idxOffset),
+          pullbackPrice: lad.entryMid,
+          pullbackLogical: lastIdx + 2 + idxOffset,
+          tp1Time: lastCandle.time + tfSec * (8 + idxOffset),
+          tp1Price: lad.tp1.price,
+          tp1Logical: lastIdx + 8 + idxOffset,
+          tp2Time: !isScalpLad && lad.tp2 ? lastCandle.time + tfSec * (14 + idxOffset) : undefined,
+          tp2Price: !isScalpLad && lad.tp2 ? lad.tp2.price : undefined,
+          tp2Logical: !isScalpLad && lad.tp2 ? lastIdx + 14 + idxOffset : undefined,
+          isBull: isBullLad,
+          labelStart: lad.badge,
+          leg1Hit: isInPos,
+          leg2Hit: false,
+          leg3Hit: false,
+          opacity,
+          customPrimaryColor: "#f59e0b",
+          customTp1Color: "#10b981",
+          customSecondaryColor: "#38bdf8",
+          forceDashed: isCounter
+        };
+      };
+
+      if (renderableLadders[0]) {
+        forecastData = buildZigzagFromLadder(renderableLadders[0], 0);
+      }
+      if (renderableLadders[1]) {
+        secondaryForecastData = buildZigzagFromLadder(renderableLadders[1], 1);
+      }
+
+      const trendLad = renderableLadders.find(l => l.role === "TREND");
+      if (showAltWave && trendLad?.planB && Number.isFinite(trendLad.planB.tp1) && trendLad.planB.tp1 > 0) {
+        const ufeStartLog = Math.max(0, lastIdx - 4);
+        altForecastData = {
+          startTime: cleanCandles[ufeStartLog]?.time ?? lastCandle.time,
+          startPrice: trendLad.sl,
+          startLogical: ufeStartLog,
+          tp1Time: lastCandle.time + tfSec * 7,
+          tp1Price: trendLad.planB.tp1,
+          tp1Logical: lastIdx + 7,
+          tp2Time: lastCandle.time + tfSec * 12,
+          tp2Price: trendLad.planB.tp2 || trendLad.planB.tp1,
+          tp2Logical: lastIdx + 12,
+          isBull: trendLad.direction !== "LONG",
+          labelTp1: `План Б: ${trendLad.planB.tp1.toFixed(dec)}`,
+          labelTp2: trendLad.planB.tp2 ? `Цель 2: ${trendLad.planB.tp2.toFixed(dec)}` : ""
+        };
+      }
+
+      for (const lad of renderableLadders) {
+        const isCounter = lad.role === "COUNTER";
+        const prefixId = isCounter ? "counter" : "trend";
+        const alpha = lad.visibility === "bright" ? 1.0 : 0.38;
+        const isInPos = lad.status === "IN_POSITION" || lad.permissionState === "IN_POSITION";
+        const isScalpLad = Boolean(lad.isScalpMode || lad.status === "SCALP");
+        const slVal = isInPos ? lad.managedSl : lad.sl;
+        const isBeMoved = isInPos && Math.abs(lad.managedSl - lad.sl) > 0.01;
+
+        // 6.1 Единая семантическая палитра для ТРЕНДА и КОНТРТРЕНДА
+        const COL_ENTRY = "#f59e0b";
+        const COL_SL = isBeMoved ? "#34d399" : "#ef4444";
+        const COL_TP1 = "#10b981";
+        const COL_TP2 = "#38bdf8";
+        const COL_TP3 = "#a78bfa";
+        const dash: "solid" | "dashed" = isCounter ? "dashed" : "solid";
+        const lw = lad.visibility === "bright" ? 1.6 : 1.0;
+        const badgePrefix = isCounter ? "КОНТРТРЕНД ½" : `ТРЕНД ${lad.timeframe.toUpperCase()}`;
+
+        zoneBoxes.push({
+          id: `${prefixId}_entry_zone`,
+          type: lad.direction === "LONG" ? "ob_bull" : "ob_bear",
+          topPrice: lad.entryZone[1],
+          bottomPrice: lad.entryZone[0],
+          startTime: lineStartTime,
+          endTime: lineEndTime,
+          startLogical: lineStartLog,
+          endLogical: lineEndLog,
+          fillColor: isCounter ? "rgba(6, 182, 212, 0.12)" : "rgba(245, 158, 11, 0.14)",
+          borderColor: isCounter ? "#22d3ee" : "#fbbf24",
+          borderStyle: isCounter ? "dashed" : "solid",
+          opacity: alpha,
+          label: `${badgePrefix} ${lad.direction} [S=${lad.score.toFixed(2)}]`
+        });
+
+        // SL Line (shows managedSl when IN_POSITION and marks [BE] only if moved away from initial sl)
+        boundedLines.push({
+          id: `${prefixId}_sl_line`,
+          price: Number(slVal.toFixed(dec)),
+          startTime: lineStartTime,
+          endTime: lineEndTime,
+          startLogical: lineStartLog,
+          endLogical: lineEndLog,
+          color: COL_SL,
+          lineWidth: lw,
+          lineStyle: "dashed",
+          opacity: alpha,
+          label: `${badgePrefix} ${isBeMoved ? "SL [BE]" : "SL"}: ${slVal.toFixed(dec)}`,
+          labelBg: isBeMoved ? "rgba(6, 28, 20, 0.96)" : "rgba(30, 9, 13, 0.96)",
+          labelBorderColor: COL_SL,
+          labelTextColor: isBeMoved ? "#d1fae5" : "#fecdd3"
+        });
+
+        // Entry Line
+        boundedLines.push({
+          id: `${prefixId}_entry_line`,
+          price: Number(lad.entryMid.toFixed(dec)),
+          startTime: lineStartTime,
+          endTime: lineEndTime,
+          startLogical: lineStartLog,
+          endLogical: lineEndLog,
+          color: COL_ENTRY,
+          lineWidth: lw,
+          lineStyle: dash,
+          opacity: alpha,
+          label: `${badgePrefix} ВХОД${isInPos ? " ✓" : ""}: ${lad.entryMid.toFixed(dec)}`,
+          labelBg: "rgba(28, 19, 6, 0.96)",
+          labelBorderColor: "#fbbf24",
+          labelTextColor: "#fef3c7"
+        });
+
+        // TP1 Line (strictly single R-label)
+        const cleanTp1Tag = stripDuplicateRFromTag(lad.tp1.tag);
+        boundedLines.push({
+          id: `${prefixId}_tp1_line`,
+          price: Number(lad.tp1.price.toFixed(dec)),
+          startTime: lineStartTime,
+          endTime: lineEndTime,
+          startLogical: lineStartLog,
+          endLogical: lineEndLog,
+          color: COL_TP1,
+          lineWidth: lw,
+          lineStyle: dash,
+          opacity: alpha,
+          label: `${badgePrefix} TP1: ${lad.tp1.price.toFixed(dec)}${cleanTp1Tag ? ` ${cleanTp1Tag}` : ""} +${lad.tp1.r}R`,
+          labelBg: "rgba(6, 26, 20, 0.96)",
+          labelBorderColor: COL_TP1,
+          labelTextColor: "#d1fae5"
+        });
+
+        // TP2 Line (strictly hidden in SCALP mode)
+        if (!isScalpLad && lad.tp2 != null) {
+          const cleanTp2Tag = stripDuplicateRFromTag(lad.tp2.tag);
+          boundedLines.push({
+            id: `${prefixId}_tp2_line`,
+            price: Number(lad.tp2.price.toFixed(dec)),
+            startTime: lineStartTime,
+            endTime: lineEndTime,
+            startLogical: lineStartLog,
+            endLogical: lineEndLog,
+            color: COL_TP2,
+            lineWidth: lw,
+            lineStyle: dash,
+            opacity: alpha,
+            label: `${badgePrefix} TP2: ${lad.tp2.price.toFixed(dec)}${cleanTp2Tag ? ` ${cleanTp2Tag}` : ""} +${lad.tp2.r}R`,
+            labelBg: "rgba(7, 22, 34, 0.96)",
+            labelBorderColor: COL_TP2,
+            labelTextColor: "#e0f2fe"
+          });
+        }
+
+        // TP3 Line (hidden by default unless showTp3=true; always hidden in SCALP or COUNTER)
+        if (showTp3 && !isCounter && !isScalpLad && lad.tp3 != null) {
+          const cleanTp3Tag = stripDuplicateRFromTag(lad.tp3.tag);
+          boundedLines.push({
+            id: `${prefixId}_tp3_line`,
+            price: Number(lad.tp3.price.toFixed(dec)),
+            startTime: lineStartTime,
+            endTime: lineEndTime,
+            startLogical: lineStartLog,
+            endLogical: lineEndLog,
+            color: COL_TP3,
+            lineWidth: 1.0,
+            lineStyle: "dotted",
+            opacity: alpha,
+            label: `${badgePrefix} TP3: ${lad.tp3.price.toFixed(dec)}${cleanTp3Tag ? ` ${cleanTp3Tag}` : ""} +${lad.tp3.r}R`,
+            labelBg: "rgba(20, 10, 36, 0.96)",
+            labelBorderColor: COL_TP3,
+            labelTextColor: "#ede9fe"
+          });
+        }
+
+        // Plan B separate activation badge (never concatenated onto SL)
+        if (showAltWave && !isCounter && lad.planB) {
+          const planBTriggerPrice = lad.direction === "LONG"
+            ? Number((lad.sl - 0.2 * lad.atr).toFixed(dec))
+            : Number((lad.sl + 0.2 * lad.atr).toFixed(dec));
+          boundedLines.push({
+            id: "plan_b_activation",
+            price: planBTriggerPrice,
+            startTime: lineStartTime,
+            endTime: lineEndTime,
+            startLogical: lineStartLog,
+            endLogical: lineEndLog,
+            color: "rgba(245, 158, 11, 0.6)",
+            lineWidth: 1,
+            lineStyle: "dotted",
+            opacity: alpha,
+            label: `⚡ План Б: активация за ${lad.sl.toFixed(dec)}`,
+            labelBg: "rgba(28, 20, 8, 0.95)",
+            labelBorderColor: "#f59e0b",
+            labelTextColor: "#fef3c7"
+          });
+        }
+      }
     }
 
     // 8. Institutional GEX Levels (Synchronized with active GEX Analytics report)
@@ -5520,13 +5244,13 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
           endTime: gx2BaseTime,
           startLogical: gx1,
           endLogical: gx2Base,
-          color: isCombinedOut ? "#f59e0b" : "#a855f7",
+          color: "#a855f7",
           lineWidth: 1,
           lineStyle: "dashed",
           label: sanitizeDuplicatePriceSuffix(finalCombinedLabel),
-          labelBg: isCombinedOut ? "rgba(38, 22, 6, 0.98)" : "rgba(22, 10, 36, 0.98)",
-          labelBorderColor: isCombinedOut ? "#fbbf24" : "#c084fc",
-          labelTextColor: isCombinedOut ? "#fef3c7" : "#f3e8ff"
+          labelBg: "rgba(22, 10, 36, 0.98)",
+          labelBorderColor: "#c084fc",
+          labelTextColor: "#f3e8ff"
         });
       } else {
         if (showGexFlip) {
@@ -5551,13 +5275,13 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
             endTime: gx2BaseTime,
             startLogical: gx1,
             endLogical: gx2Base,
-            color: isFlipOut ? "#f59e0b" : "#a855f7",
+            color: "#a855f7",
             lineWidth: 1,
             lineStyle: "dashed",
             label: sanitizeDuplicatePriceSuffix(finalFlipLabel),
-            labelBg: isFlipOut ? "rgba(38, 22, 6, 0.98)" : "rgba(22, 10, 36, 0.98)",
-            labelBorderColor: isFlipOut ? "#fbbf24" : "#c084fc",
-            labelTextColor: isFlipOut ? "#fef3c7" : "#f3e8ff"
+            labelBg: "rgba(22, 10, 36, 0.98)",
+            labelBorderColor: "#c084fc",
+            labelTextColor: "#f3e8ff"
           });
         }
 
@@ -5583,13 +5307,13 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
             endTime: gx2BaseTime,
             startLogical: gx1,
             endLogical: gx2Base,
-            color: isPainOut ? "#f59e0b" : "#06b6d4",
+            color: "#06b6d4",
             lineWidth: 1,
             lineStyle: "dotted",
             label: sanitizeDuplicatePriceSuffix(finalPainLabel),
-            labelBg: isPainOut ? "rgba(38, 22, 6, 0.98)" : "rgba(8, 22, 28, 0.98)",
-            labelBorderColor: isPainOut ? "#fbbf24" : "#22d3ee",
-            labelTextColor: isPainOut ? "#fef3c7" : "#cffafe"
+            labelBg: "rgba(8, 22, 28, 0.98)",
+            labelBorderColor: "#22d3ee",
+            labelTextColor: "#cffafe"
           });
         }
       }
@@ -5694,6 +5418,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
     zonesPrimitiveRef.current?.setData({
       zones: zoneBoxes,
       forecast: forecastData,
+      secondaryForecast: secondaryForecastData,
       altForecast: altForecastData,
       bos: bosData,
       eqLine: eqData,
@@ -5771,7 +5496,9 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
     showGexBars,
     showReversal,
     showForecast,
+    useCll,
     showAltWave,
+    showTp3,
     fcTargetMult,
     showOb,
     showFvg,
@@ -6431,17 +6158,39 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
 
               <button
                 type="button"
+                onClick={() => setShowAltWave(prev => !prev)}
+                className={`p-1.5 rounded-lg border flex items-center justify-between text-left cursor-pointer transition ${
+                  showAltWave ? "bg-amber-500/20 border-amber-400 text-white" : "bg-gray-900/60 border-gray-800 text-gray-400"
+                }`}
+              >
+                <span className="font-bold text-[11px]">План Б (Alt Wave)</span>
+                <span className="text-[9px] font-mono">{showAltWave ? "ВКЛ" : "ВЫКЛ"}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowTp3(prev => !prev)}
+                className={`p-1.5 rounded-lg border flex items-center justify-between text-left cursor-pointer transition ${
+                  showTp3 ? "bg-purple-500/20 border-purple-400 text-white" : "bg-gray-900/60 border-gray-800 text-gray-400"
+                }`}
+              >
+                <span className="font-bold text-[11px]">TP3 (Runner)</span>
+                <span className="text-[9px] font-mono">{showTp3 ? "ВКЛ" : "ВЫКЛ"}</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setUseCll(prev => !prev)}
                 className={`p-1.5 rounded-lg border flex items-center justify-between text-left cursor-pointer transition ${
                   useCll ? "bg-cyan-500/20 border-cyan-400 text-white" : "bg-gray-900/60 border-gray-800 text-gray-400"
                 }`}
-                title="🎯 Confluence Liquidity Ladder v1 (CLL) vs Legacy wave"
+                title="🎯 Dual-Plan Protocol (UFE v1)"
               >
                 <div className="flex flex-col">
-                  <span className="font-bold text-[11px]">🎯 Unified Forecast Engine (UFE v1)</span>
-                  <span className="text-[8px] text-gray-400">7 слоёв, арбитраж, допуски & постоянная отрисовка</span>
+                  <span className="font-bold text-[11px]">🎯 Dual-Plan UFE v1</span>
+                  <span className="text-[8px] text-gray-400">ТРЕНД (HTF) + КОНТРТРЕНД ½</span>
                 </div>
-                <span className="text-[9px] font-mono text-cyan-300">7-LAYERS</span>
+                <span className="text-[9px] font-mono text-cyan-300">DUAL-PLAN</span>
               </button>
 
               <button
@@ -6965,6 +6714,14 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
               )}
             </div>
           )}
+
+          {/* Mirror Status + Server Build ID */}
+          <span
+            className="hidden lg:inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-mono bg-slate-900/90 text-cyan-300 border border-cyan-500/30 whitespace-nowrap"
+            title="Браузер является чистым зеркалом сервера Dual-Plan UFE v1"
+          >
+            🪞 Зеркало сервера{serverBuildId ? ` • build ${serverBuildId.slice(0, 8)}` : ""}
+          </span>
         </div>
 
         {/* Right: PRIMARY TABS (График, GEX, Новости, Настройки) + Dropdown Tools */}
@@ -7529,7 +7286,6 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
                   indicatorOutput={indicatorOutput}
                   useCll={useCll}
                   onToggleCll={() => setUseCll(prev => !prev)}
-                  cllSetup={activeCllSetup}
                   serverUnifiedForecast={serverUnifiedForecast}
                   isForecastLoading={isForecastLoading}
                   showEma9={showEma9}
@@ -7866,91 +7622,106 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
                       </div>
                     </div>
 
-                    {/* Table Content (Complete 11 Rows Matching Pine Script & GEX - all rows visible without scrolling) */}
+                    {/* Table Content (Rows 1–3 strictly mirror serverUnifiedForecast.dualPlan) */}
                     <div className="p-2.5 space-y-1 divide-y divide-gray-800/80">
-                      {/* Row 1: 🎯 СЕГОДНЯ & СТАТУС */}
+                      {/* Row 1: 🎯 ТРЕНД (Dual-Plan) */}
                       <div className="pt-1 flex items-center justify-between gap-1">
-                        <span className="text-gray-400 font-bold shrink-0">🎯 СЕГОДНЯ:</span>
+                        <span className="text-gray-400 font-bold shrink-0">🎯 ТРЕНД:</span>
                         <span
                           className="font-bold px-1.5 py-0.5 rounded text-[10px] text-right truncate"
                           style={{
-                            backgroundColor: serverUnifiedForecast
-                              ? serverUnifiedForecast.permission.state === "TRADEABLE" || serverUnifiedForecast.permission.state === "IN_POSITION"
-                                ? "rgba(16, 185, 129, 0.2)"
-                                : serverUnifiedForecast.permission.state === "BLOCKED"
-                                ? "rgba(239, 68, 68, 0.2)"
-                                : "rgba(245, 158, 11, 0.2)"
-                              : "rgba(245, 158, 11, 0.2)",
-                            color: serverUnifiedForecast
-                              ? serverUnifiedForecast.permission.state === "TRADEABLE" || serverUnifiedForecast.permission.state === "IN_POSITION"
-                                ? "#34d399"
-                                : serverUnifiedForecast.permission.state === "BLOCKED"
-                                ? "#f87171"
-                                : "#fbbf24"
-                              : (indicatorOutput?.hud.recCol || "#ffffff")
+                            backgroundColor: serverUnifiedForecast?.dualPlan
+                              ? serverUnifiedForecast.dualPlan.trend.status !== "WAIT"
+                                ? "rgba(245, 158, 11, 0.2)"
+                                : "rgba(107, 114, 128, 0.25)"
+                              : "rgba(6, 182, 212, 0.15)",
+                            color: serverUnifiedForecast?.dualPlan
+                              ? serverUnifiedForecast.dualPlan.trend.status !== "WAIT"
+                                ? "#fbbf24"
+                                : "#d1d5db"
+                              : "#67e8f9"
                           }}
                         >
-                          {serverUnifiedForecast
-                            ? `[${serverUnifiedForecast.permission.state}] ${serverUnifiedForecast.permission.primaryReason}`
-                            : (indicatorOutput?.hud.recActionStr || "📡 Загрузка прогноза сервера...")}
+                          {serverUnifiedForecast?.dualPlan
+                            ? serverUnifiedForecast.dualPlan.banner.trendRow
+                            : "📡 Зеркало сервера…"}
                         </span>
                       </div>
 
-                      {/* Row 2: 📍 ПОЗИЦИЯ & УРОВНИ ВХОДА / ВЫХОДА */}
-                      <div className="pt-1 flex flex-col gap-1 text-[10.5px]">
-                        <div className="flex items-center justify-between">
-                          <span className="text-gray-400 font-bold flex items-center gap-1 shrink-0 flex-wrap">
-                            <span>📍 Позиция:</span>
-                            <span className={`px-1 py-0.2 rounded text-[9.5px] font-bold ${
-                              (serverUnifiedForecast ? serverUnifiedForecast.direction === "LONG" : indicatorOutput?.forecast.isBull)
-                                ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
-                                : "bg-rose-500/20 text-rose-300 border border-rose-500/40"
-                            }`}>
-                              {serverUnifiedForecast
-                                ? `${serverUnifiedForecast.direction} (S=${serverUnifiedForecast.permission.score.toFixed(2)})`
-                                : `${indicatorOutput?.forecast.isBull ? "LONG" : "SHORT"} (${indicatorOutput?.forecast.probability || 84}%)`}
+                      {/* Row 2: ⚡ КОНТРТРЕНД ½ ИЛИ ПРИЧИНА БЛОКИРОВКИ */}
+                      <div className="pt-1 flex items-center justify-between gap-1 text-[10px]">
+                        <span className="text-gray-400 font-bold shrink-0">⚡ КОНТР ½:</span>
+                        {serverUnifiedForecast?.dualPlan ? (
+                          serverUnifiedForecast.dualPlan.counter && serverUnifiedForecast.dualPlan.banner.counterRow ? (
+                            <span className="text-cyan-300 font-semibold text-right truncate">
+                              {serverUnifiedForecast.dualPlan.banner.counterRow}
                             </span>
-                            {serverUnifiedForecast?.isScalpMode && (
-                              <span className="px-1 py-0.2 rounded text-[9px] font-bold bg-amber-500/20 text-amber-200 border border-amber-500/40">
-                                ⚡ СКАЛЬП
-                              </span>
-                            )}
-                          </span>
-                          <div className="flex items-center gap-1.5 font-mono text-[10px] text-right">
-                            <span className="text-gray-300" title="Точка входа">
-                              Вход: <strong className="text-white">{serverUnifiedForecast ? serverUnifiedForecast.entryMid.toFixed(1) : (indicatorOutput?.forecast.p1Entry?.toFixed(1) ?? "-")}</strong>
+                          ) : (
+                            <span className="text-rose-300 text-right truncate">
+                              ⛔ {serverUnifiedForecast.dualPlan.banner.counterBlockedBadge || "контртренд запрещён"}
                             </span>
-                            <span className="text-emerald-400" title="Тейк-профит 1">
-                              TP1: <strong>{serverUnifiedForecast ? serverUnifiedForecast.tp1.price.toFixed(1) : (indicatorOutput?.forecast.p2Tp1?.toFixed(1) ?? "-")}</strong>
-                            </span>
-                            {(!serverUnifiedForecast?.isScalpMode && (serverUnifiedForecast?.tp2 || !serverUnifiedForecast)) && (
-                              <span className="text-cyan-400" title="Тейк-профит 2">
-                                TP2: <strong>{serverUnifiedForecast?.tp2 ? serverUnifiedForecast.tp2.price.toFixed(1) : (indicatorOutput?.forecast.p3Tp2?.toFixed(1) ?? "-")}</strong>
-                              </span>
-                            )}
-                          </div>
-                        </div>
+                          )
+                        ) : (
+                          <span className="text-gray-400 text-right truncate">⏳ Ожидание расчёта сервера…</span>
+                        )}
                       </div>
 
-                      {/* Row 3: 🛡️ СТОП & ТРЕЙЛИНГ */}
-                      <div className="pt-1 flex items-center justify-between text-[10px]">
-                        <span className="text-gray-400 shrink-0">🛡️ Защита &amp; SL:</span>
-                        <div className="flex items-center gap-1.5 text-right font-mono">
-                          <span className="text-rose-400 font-bold">
-                            SL: {serverUnifiedForecast ? serverUnifiedForecast.managedSl.toFixed(1) : (indicatorOutput?.forecast.activeTrailingSl?.toFixed(1) || indicatorOutput?.forecast.invalidLevelSl?.toFixed(1) || "-")}
-                          </span>
-                          <span className="text-amber-300 text-[9.5px] bg-amber-500/10 px-1 py-0.2 rounded border border-amber-500/30">
-                            {serverUnifiedForecast
-                              ? (Math.abs(serverUnifiedForecast.managedSl - serverUnifiedForecast.sl) > 0.01 ? "🛡️ Управляемый SL" : "🛡️ Начальный SL")
-                              : (indicatorOutput?.forecast.trailingStageStr || "🛡️ Начальный SL")}
-                          </span>
-                          {serverUnifiedForecast?.planB && (
-                            <span className="text-gray-400 text-[9px] hidden sm:inline" title="План Б при сломе стопа">
-                              (План Б: за {serverUnifiedForecast.sl.toFixed(1)})
-                            </span>
-                          )}
-                        </div>
-                      </div>
+                      {/* Row 3: 🛡️ Защита & ADR (строго из dualPlan, без локального фолбэка) */}
+                      {(() => {
+                        const dp = serverUnifiedForecast?.dualPlan;
+                        const activeLad = dp
+                          ? (dp.ladders?.find(l => l.role === dp.activeRole) ||
+                            (dp.trend.status !== "WAIT" ? dp.trend : dp.counter))
+                          : null;
+                        const trendLad = dp && dp.trend.status !== "WAIT" ? dp.trend : null;
+                        const isInPos = Boolean(
+                          activeLad &&
+                          (activeLad.status === "IN_POSITION" || activeLad.permissionState === "IN_POSITION")
+                        );
+                        const slVal = activeLad ? (isInPos ? activeLad.managedSl : activeLad.sl) : null;
+                        const isBeMoved = Boolean(
+                          activeLad && isInPos && Math.abs(activeLad.managedSl - activeLad.sl) > 0.01
+                        );
+                        const isScalpActive = Boolean(
+                          activeLad && (activeLad.isScalpMode || activeLad.status === "SCALP")
+                        );
+                        const slDec =
+                          activeAsset === "XRPUSDT" || activeAsset === "MOEX_NG"
+                            ? 4
+                            : activeAsset === "MOEX_SI" || activeAsset === "MOEX_RI"
+                            ? 0
+                            : activeAsset === "MOEX_GOLD" || activeAsset === "MOEX_MINI"
+                            ? 1
+                            : 2;
+
+                        return (
+                          <div className="pt-1 flex items-center justify-between text-[10px] gap-1 flex-wrap">
+                            <span className="text-gray-400 shrink-0">🛡️ Защита &amp; ADR:</span>
+                            <div className="flex items-center gap-1.5 text-right font-mono flex-wrap justify-end">
+                              <span className={`${isBeMoved ? "text-emerald-300" : "text-rose-400"} font-bold`}>
+                                {isBeMoved ? "SL [BE]: " : "SL: "}
+                                {slVal !== null ? slVal.toFixed(slDec) : "—"}
+                              </span>
+                              <span className="text-amber-300 text-[9.5px] bg-amber-500/10 px-1 py-0.2 rounded border border-amber-500/30">
+                                {dp?.banner?.adrText || formatAdrLabel(serverUnifiedForecast?.adr)}
+                              </span>
+                              {isScalpActive && (
+                                <span className="text-amber-300 text-[9px] font-sans font-bold bg-amber-500/15 px-1 py-0.2 rounded border border-amber-500/40">
+                                  🎯 СКАЛЬП: только TP1
+                                </span>
+                              )}
+                              {showAltWave && trendLad?.planB && (
+                                <span
+                                  className="text-gray-300 text-[9px] hidden sm:inline bg-slate-800/80 px-1 py-0.2 rounded border border-slate-700"
+                                  title="Отдельный бейдж активации Плана Б"
+                                >
+                                  ⚡ План Б: за {trendLad.sl.toFixed(slDec)}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })()}
 
                       {/* Row 4: 🏛️ Сила рынка & Режим GEX */}
                       <div className="pt-1 flex items-center justify-between">

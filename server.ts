@@ -49,10 +49,11 @@ import {
   resetIndicatorStats,
   isValidIndicatorSetupPayload,
   handleIndicatorSetupsPost,
+  getUnifiedLayerWeights,
   getUnifiedLayerWeightsReport
 } from "./server/indicatorStatsEngine";
 import { getSessionSchedule, formatScheduleForPrompt, getDeterministicPreNewsWarning, SessionSchedule } from "./src/lib/marketSessions";
-import { buildPropContext, PropDeskContext } from "./server/propContextEngine";
+import { buildPropContext, computeAdr, PropDeskContext } from "./server/propContextEngine";
 import {
   buildSeniorPropTraderSystemInstruction,
   buildSeniorPropTraderColleagueInstruction,
@@ -62,7 +63,7 @@ import {
   buildCachedUserMessage,
   CachedPromptMode
 } from "./server/seniorPropTraderPrompt";
-import { computeUnifiedForecast } from "./src/lib/unifiedForecastEngine";
+import { computeUnifiedForecast, computeDualPlan, DualPlanResult } from "./src/lib/unifiedForecastEngine";
 
 dotenv.config();
 
@@ -778,7 +779,8 @@ export function computePineScriptEngine(
   tvMetrics: Record<string, any> = {},
   moexGD: { ticker?: string; price?: number } | null = null,
   spreadUsd: number | null = null,
-  liveGexReport?: { callWall?: number; putWall?: number; gammaFlip?: number; maxPain?: number; netGexTotal?: number; netGexRegime?: string; regime?: string } | null
+  liveGexReport?: { callWall?: number; putWall?: number; gammaFlip?: number; maxPain?: number; netGexTotal?: number; netGexRegime?: string; regime?: string } | null,
+  options?: { dryRun?: boolean }
 ): DualMarketDataPayload["scriptIndicators"] {
   // Фильтруем синтетические bridge-свечи (_isSynthetic: true) и невалидные бары
   const realCandles = Array.isArray(candles)
@@ -1280,8 +1282,8 @@ export function computePineScriptEngine(
   if (!hasValidSetup) prob = Math.min(prob, 48.0);
   const fc_probability = Math.min(94, Math.max(42, Math.round(prob)));
 
-  // 11. Stateful Setup Freeze & Execution Lifecycle Engine (disabled during unit tests if requested)
-  const isUnitTestMode = process.env.QUANTEX_UNIT_TEST === "1";
+  // 11. Stateful Setup Freeze & Execution Lifecycle Engine (disabled during unit tests or dryRun)
+  const isUnitTestMode = process.env.QUANTEX_UNIT_TEST === "1" || options?.dryRun === true;
   const nowMs = Date.now();
   let currentLock = isUnitTestMode ? null : activeLockedServerSetup;
 
@@ -3805,6 +3807,36 @@ ${mlv ? `Для фьючерса MOEX (${dualMarketData.moex?.ticker || "GD"}):
 Строго запрещено выдавать LONG при сигнале SHORT или SHORT при сигнале LONG! Прогноз должен полностью совпадать с графиками TradingView!`;
   }
 
+  try {
+    prompt += `\n\n${getAiFeedbackLoopContext(pair)}`;
+    const si = dualMarketData?.scriptIndicators;
+    if (
+      process.env.QUANTEX_UNIT_TEST !== "1" &&
+      si?.hasValidSetup &&
+      (si.direction === "LONG" || si.direction === "SHORT") &&
+      Number.isFinite(Number(si.entryPrice)) &&
+      Number.isFinite(Number(si.tp1)) &&
+      Number.isFinite(Number(si.trailingStop))
+    ) {
+      recordAiForecast({
+        ticker: pair,
+        timeframe: tfs?.[0] || "15m",
+        direction: si.direction,
+        entryPrice: Number(si.entryPrice),
+        entryAggressive: dualMarketData?.oanda?.price || Number(si.entryPrice),
+        entryConservative: Number(si.entryPrice),
+        tp1: Number(si.tp1),
+        tp2: Number(si.tp2 || si.tp1),
+        tp3: si.tp3 ? Number(si.tp3) : undefined,
+        sl: Number(si.trailingStop),
+        gexRegime: si.gex?.regime || "POSITIVE_GAMMA",
+        provider: "DeepSeek (Gold Report)",
+        reasoningSummary: si.setupName || `Анализ ${pair}`,
+        mode: String(params.triggerType || "MANUAL").toLowerCase()
+      });
+    }
+  } catch {}
+
   if (params.triggerType === "POST_NEWS_FOLLOWUP") {
     const isConf = params.postNewsStatus === "CONFIRMED";
     const delay = params.followUpDelayMinutes || 10;
@@ -3839,8 +3871,8 @@ ${
   let reportText = "";
   let modelUsed: string = goldScheduleConfig.deepSeekModel;
 
-  // Try calling real DeepSeek API if key exists
-  if (apiKey && apiKey.length > 5) {
+  // Try calling real DeepSeek API if key exists and circuit breaker is closed
+  if (apiKey && apiKey.length > 5 && !isDeepSeekBlocked(apiKey)) {
     try {
       const endpoint = "https://api.deepseek.com/chat/completions";
       const dsBody: any = {
@@ -3932,42 +3964,60 @@ ${(params as any).responseStyle === "short" ? `РЕЖИМ "КОРОТКИЙ ОТ
       // Direct Live Search beforehand without tools parameter in chat completions to prevent HTTP 422
       try {
         const bgSearchQuery = buildCleanMacroSearchQuery(pair, prompt);
-        console.log(`[DeepSeek Background Search] 🔍 Прямой поиск перед запросом: "${bgSearchQuery}"...`);
         const bgResults = await fetchDeepSeekSearchApi(apiKey, bgSearchQuery, 4);
         if (bgResults.length > 0) {
           dsBody.messages[1].content += `\n\n🌐 РЕАЛЬНЫЕ РЕЗУЛЬТАТЫ ЖИВОГО ПОИСКА В ИНТЕРНЕТЕ ИЗ ПОИСКОВОЙ СИСТЕМЫ DEEPSEEK (Search API):\n` +
             bgResults.map(s => `• [${s.title}](${s.url}) — ${s.snippet || ""}`).join("\n");
-          console.log(`[DeepSeek Background Search] ✅ Интегрировано ${bgResults.length} результатов поиска в фоновый анализ.`);
         }
-      } catch (sErr: any) {
-        console.warn(`[DeepSeek Background Search] Заметка поиска: ${sErr.message}`);
-      }
+      } catch {}
 
-      console.log(`[DeepSeek Background API] 🌐 Отправка запроса в DeepSeek API (${modelUsed}) без параметра tools...`);
-      addServerLog("INFO", `[DeepSeek API] Отправка фонового анализа для ${pair}`);
+      if (!isDeepSeekBlocked(apiKey)) {
+        addServerLog("INFO", `[DeepSeek API] Отправка фонового анализа для ${pair}`);
+        const dsRes = await fetch(endpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": `Bearer ${apiKey.trim()}`
+          },
+          body: JSON.stringify(dsBody)
+        });
 
-      const dsRes = await fetch(endpoint, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${apiKey.trim()}`
-        },
-        body: JSON.stringify(dsBody)
-      });
-
-      if (dsRes.ok) {
-        const dsData = await dsRes.json();
-        const searchResults = dsData.search_results || dsData.choices?.[0]?.message?.search_results || dsData.choices?.[0]?.message?.tool_calls;
-        const citations = dsData.citations || dsData.choices?.[0]?.message?.citations;
-        console.log(`[DeepSeek Background API] HTTP 200 OK. Результаты поиска:`, { searchResults: Boolean(searchResults), citations: Boolean(citations) });
-        reportText = dsData.choices?.[0]?.message?.content || "";
-        addServerLog("INFO", `Ответ DeepSeek API успешно получен (${reportText.length} символов, веб-поиск обработан)`);
-      } else {
-        const errText = await dsRes.text();
-        addServerLog("WARN", `DeepSeek API вернул статус ${dsRes.status}: ${errText}. Задействован квант-движок.`);
+        if (dsRes.ok) {
+          const dsData = await dsRes.json();
+          reportText = dsData.choices?.[0]?.message?.content || "";
+          addServerLog("INFO", `Ответ DeepSeek API успешно получен (${reportText.length} символов)`);
+        } else {
+          const errText = await dsRes.text();
+          if (dsRes.status === 402 || dsRes.status === 401 || dsRes.status === 429) {
+            markDeepSeekBlocked(apiKey, dsRes.status, errText);
+          } else {
+            addServerLog("WARN", `DeepSeek API вернул статус ${dsRes.status}: ${errText.slice(0, 180)}. Задействован резерв.`);
+          }
+        }
       }
     } catch (dsErr: any) {
-      addServerLog("WARN", `Сбой прямого вызова DeepSeek API: ${dsErr.message}. Активация автономного модуля.`);
+      addServerLog("INFO", `DeepSeek API временно недоступен (${dsErr.message}). Активация резерва.`);
+    }
+  }
+
+  // Gemini failover before deterministic synthesis if DeepSeek failed or balance exhausted
+  if (!reportText && isGeminiApiAvailable()) {
+    const gemClient = getGeminiClient();
+    if (gemClient) {
+      for (const mCandidate of ["gemini-4-hydrogen", "gemini-3.1-flash-lite"]) {
+        try {
+          const gRes: any = await gemClient.models.generateContent({
+            model: mCandidate,
+            contents: prompt,
+            config: { temperature: 0.35 }
+          });
+          if (gRes?.text) {
+            reportText = gRes.text;
+            modelUsed = `Gemini (${mCandidate})`;
+            break;
+          }
+        } catch {}
+      }
     }
   }
 
@@ -4463,19 +4513,19 @@ export function sanitizeApiKey(rawKey?: string | null): string {
 }
 
 export function normalizeGeminiModel(model?: string): string {
-  if (!model) return "gemini-3.1-flash-lite";
+  if (!model) return "gemini-4-hydrogen";
   const m = model.trim();
-  if (m === "gemini-flash" || m === "gemini-flash-latest") {
-    return "gemini-flash-latest";
+  if (m === "gemini-flash" || m === "gemini-4-flash" || m === "gemini-hydrogen" || m === "gemini-4-hydrogen" || m === "gemini-flash-latest" || m === "gemini-3.8-flash") {
+    return "gemini-4-hydrogen";
   }
   if (m === "gemini-lite" || m === "flash-lite" || m === "gemini-3.1-flash-lite") {
     return "gemini-3.1-flash-lite";
   }
-  if (m === "gemini-3.8-flash") {
-    return "gemini-3.8-flash";
-  }
   if (m === "gemini-4-argon" || m === "gemini-argon" || m === "gemini-4" || m === "gemini-pro") {
     return "gemini-4-argon";
+  }
+  if (m === "gemini-4-carbon" || m === "gemini-carbon") {
+    return "gemini-4-carbon";
   }
   if (m === "gemini-3.1-pro-preview") {
     return "gemini-3.1-pro-preview";
@@ -4488,7 +4538,7 @@ export function normalizeGeminiModel(model?: string): string {
     m === "gemini-2.0-flash" ||
     m === "gemini-2.0-flash-thinking"
   ) {
-    return "gemini-3.1-flash-lite";
+    return "gemini-4-hydrogen";
   }
   if (m === "gemini-1.5-pro" || m === "gemini-2.0-pro" || m === "gemini-2.5-pro") {
     return "gemini-4-argon";
@@ -4531,6 +4581,57 @@ export function createGeminiClient(key?: string, customEndpoint?: string): Googl
 let aiClient: GoogleGenAI | null = null;
 let lastApiKeyUsed = "";
 let geminiQuotaOrDunningBlockedUntil = 0;
+
+// Circuit breaker for DeepSeek API (prevents repeated 402 Insufficient Balance / 401 errors)
+const deepSeekBlockedKeys = new Map<string, { until: number; reason: string }>();
+
+export function isDeepSeekBlocked(key?: string): boolean {
+  const k = sanitizeApiKey(
+    key ||
+    (unifiedStationSettings as any)?.ai?.deepSeekApiKey ||
+    goldScheduleConfig.deepSeekApiKey ||
+    process.env.DEEPSEEK_API_KEY
+  );
+  if (!k || k.length <= 5) return false;
+  const entry = deepSeekBlockedKeys.get(k);
+  if (!entry) return false;
+  if (Date.now() >= entry.until) {
+    deepSeekBlockedKeys.delete(k);
+    return false;
+  }
+  return true;
+}
+
+export function markDeepSeekBlocked(key: string | undefined, status: number, _detail = ""): void {
+  const k = sanitizeApiKey(
+    key ||
+    (unifiedStationSettings as any)?.ai?.deepSeekApiKey ||
+    goldScheduleConfig.deepSeekApiKey ||
+    process.env.DEEPSEEK_API_KEY
+  );
+  if (!k || k.length <= 5) return;
+  const existing = deepSeekBlockedKeys.get(k);
+  const isBalanceOrAuth = status === 402 || status === 401;
+  const ttlMs = isBalanceOrAuth ? 15 * 60 * 1000 : 2 * 60 * 1000;
+  const reason = status === 402
+    ? "Недостаточный баланс DeepSeek API (HTTP 402)"
+    : status === 401
+    ? "Недействительный ключ DeepSeek API (HTTP 401)"
+    : `Временная недоступность DeepSeek API (HTTP ${status})`;
+  if (!existing || Date.now() >= existing.until) {
+    deepSeekBlockedKeys.set(k, { until: Date.now() + ttlMs, reason });
+    addServerLog("INFO", `${reason} — активирован автоматический резерв (Gemini / QUANTEX Квант-движок) на ${Math.round(ttlMs / 60000)} мин.`);
+  }
+}
+
+export function resetDeepSeekBlock(key?: string): void {
+  if (!key) {
+    deepSeekBlockedKeys.clear();
+    return;
+  }
+  const k = sanitizeApiKey(key);
+  if (k) deepSeekBlockedKeys.delete(k);
+}
 
 export function resetGeminiBlock() {
   geminiQuotaOrDunningBlockedUntil = 0;
@@ -6332,9 +6433,10 @@ app.get("/api/market/prop-context", async (req, res) => {
     const cacheBuster = Date.now();
 
     let candles: any[] = [];
+    const localPort = req.socket?.localPort || PORT;
     try {
       const internalRes = await fetch(
-        `http://127.0.0.1:${PORT}/api/market/candles?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}&limit=250&t=${cacheBuster}`,
+        `http://127.0.0.1:${localPort}/api/market/candles?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}&limit=250&t=${cacheBuster}`,
         {
           cache: "no-store",
           headers: {
@@ -6369,6 +6471,33 @@ app.get("/api/market/prop-context", async (req, res) => {
       gexReport,
       schedule: getSessionSchedule(new Date())
     });
+
+    if (interval !== "1d") {
+      try {
+        const localPort = req.socket?.localPort || PORT;
+        const dailyRes = await fetch(
+          `http://127.0.0.1:${localPort}/api/market/candles?symbol=${encodeURIComponent(symbol)}&interval=1d&limit=180&t=${Date.now()}`,
+          {
+            cache: "no-store",
+            headers: {
+              "Cache-Control": "no-cache",
+              ...(req.headers.authorization ? { Authorization: req.headers.authorization } : {})
+            }
+          }
+        );
+        if (dailyRes.ok) {
+          const dailyJson = await dailyRes.json();
+          if (Array.isArray(dailyJson.candles) && dailyJson.candles.length >= 20) {
+            const dailyAdr = computeAdr(dailyJson.candles);
+            if (dailyAdr?.available) {
+              propContext.adr = dailyAdr;
+            }
+          }
+        }
+      } catch (e: any) {
+        console.warn("[PropContext] Notice fetching 1d ADR fallback:", e.message);
+      }
+    }
 
     return res.json({
       success: true,
@@ -6410,9 +6539,11 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
   if (cached && now - cached.timestamp < 5000 && cached.data) {
     return res.json({
       success: true,
+      renderSource: "dualPlan",
       buildId: BUILD_ID,
       serverTimeMs: now,
-      forecast: cached.data
+      forecast: cached.data,
+      dualPlan: cached.data.dualPlan || null
     });
   }
 
@@ -6421,40 +6552,145 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
       const data = await cached.promise;
       return res.json({
         success: true,
+        renderSource: "dualPlan",
         buildId: BUILD_ID,
         serverTimeMs: Date.now(),
-        forecast: data
+        forecast: data,
+        dualPlan: data?.dualPlan || null
       });
     } catch {
       // recalculate if failed
     }
   }
 
-  const computePromise = (async () => {
-    let candles: any[] = [];
+  const localPort = req.socket?.localPort || PORT;
+  const authHeader = req.headers.authorization;
+
+  const getTfLimit = (tf: string): number => {
+    if (tf === "1d" || tf === "4h") return 180;
+    if (tf === "1h" || tf === "30m") return 200;
+    return 250;
+  };
+
+  const resolveLegacyWaveForTf = (tf: string) => {
+    const setupRec =
+      activeIndicatorSetups[`${symbol}_${tf}`] ||
+      activeIndicatorSetups[`${symbol}_${tf.toLowerCase()}`] ||
+      activeIndicatorSetups[`${symbol}_${tf.toUpperCase()}`];
+
+    if (setupRec && !["LOSS_SL", "EXPIRED", "NOT_TRIGGERED", "MISSED_ENTRY"].includes(String(setupRec.status || ""))) {
+      const f = setupRec.forecast || setupRec;
+      const dir = f.direction || setupRec.direction;
+      const entry = Number(f.entry ?? f.entryOte ?? f.entryPrice ?? setupRec.entryPrice);
+      const sl = Number(f.sl ?? f.stopLoss ?? f.initialSl ?? setupRec.initialSl ?? setupRec.activeTrailingSl);
+      const tp1 = Number(f.tp1 ?? f.tp1Breakout ?? setupRec.tp1);
+      const tp2 = Number(f.tp2 ?? f.tp2FibTarget ?? setupRec.tp2 ?? tp1);
+      const conf = Number(f.confidence ?? f.successProbability ?? setupRec.probability ?? 75);
+      if ((dir === "LONG" || dir === "SHORT") && Number.isFinite(entry) && entry > 0 && Number.isFinite(sl) && sl > 0 && Number.isFinite(tp1) && tp1 > 0) {
+        return {
+          direction: dir as "LONG" | "SHORT",
+          entry,
+          sl,
+          tp1,
+          tp2: Number.isFinite(tp2) && tp2 > 0 ? tp2 : tp1,
+          confidence: Number.isFinite(conf) ? conf : 75,
+          status: setupRec.status
+        };
+      }
+    }
+
+    if (symbol === "XAUUSD" && tf.toLowerCase() === "15m" && cachedDualMarketData?.scriptIndicators) {
+      const ind = cachedDualMarketData.scriptIndicators;
+      const pf = ind.pineScriptForecast;
+      if (pf && (pf.direction === "LONG" || pf.direction === "SHORT") && Number.isFinite(pf.entryOte) && Number.isFinite(pf.stopLoss) && Number.isFinite(pf.tp1Breakout)) {
+        return {
+          direction: pf.direction,
+          entry: pf.entryOte,
+          sl: pf.stopLoss,
+          tp1: pf.tp1Breakout,
+          tp2: Number.isFinite(pf.tp2FibTarget) ? pf.tp2FibTarget : pf.tp1Breakout,
+          confidence: pf.successProbability ?? ind.mlConfidence ?? 75,
+          status: ind.status
+        };
+      }
+      if ((ind.direction === "LONG" || ind.direction === "SHORT") && ind.hasValidSetup && ind.entryPrice && ind.trailingStop && ind.tp1) {
+        return {
+          direction: ind.direction,
+          entry: ind.entryPrice,
+          sl: ind.trailingStop,
+          tp1: ind.tp1,
+          tp2: ind.tp2 ?? ind.tp1,
+          confidence: ind.mlConfidence ?? 75,
+          status: ind.status
+        };
+      }
+    }
+
+    // L7 берётся ТОЛЬКО из сохранённых сетапов / дневного кэша.
+    // Вызов computePineScriptEngine здесь запрещён: он перезаписывает
+    // activeLockedServerSetup и data/locked-setups.json сетапом чужого ТФ.
+    return null;
+  };
+
+  const fetchInternalCandles = async (tf: string, limit = 250): Promise<any[]> => {
     try {
-      const internalRes = await fetch(
-        `http://127.0.0.1:${PORT}/api/market/candles?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}&limit=250&t=${Date.now()}`,
-        {
-          cache: "no-store",
-          headers: {
-            "Cache-Control": "no-cache",
-            ...(req.headers.authorization ? { Authorization: req.headers.authorization } : {})
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 3000);
+      try {
+        const internalRes = await fetch(
+          `http://127.0.0.1:${localPort}/api/market/candles?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(tf)}&limit=${limit}&t=${Date.now()}`,
+          {
+            cache: "no-store",
+            signal: ctrl.signal,
+            headers: {
+              "Cache-Control": "no-cache",
+              ...(authHeader ? { Authorization: authHeader } : {})
+            }
+          }
+        );
+        if (internalRes.ok) {
+          const cdata = await internalRes.json();
+          if (Array.isArray(cdata.candles)) {
+            return cdata.candles;
           }
         }
-      );
-      if (internalRes.ok) {
-        const cdata = await internalRes.json();
-        if (Array.isArray(cdata.candles)) {
-          candles = cdata.candles;
-        }
+      } finally {
+        clearTimeout(timer);
       }
     } catch (e: any) {
-      console.warn("[Server UFE] Error fetching internal candles:", e.message);
+      console.warn(`[Server UFE] Error fetching internal candles (${tf}):`, e.message);
     }
+    return [];
+  };
+
+  const computePromise = (async () => {
+    const ALL_TFS_DESC = ["1d", "4h", "1h", "30m", "15m", "5m", "1m"] as const;
+    const tfPos = ALL_TFS_DESC.indexOf(interval.toLowerCase() as any);
+    const htfList = (tfPos === -1
+      ? (["1d", "4h", "1h", "30m"] as const)
+      : ALL_TFS_DESC.slice(0, tfPos)
+    ).filter(tf => tf !== interval);
+    const [candles, ...htfCandlesArr] = await Promise.all([
+      fetchInternalCandles(interval, getTfLimit(interval)),
+      ...htfList.map(htf => fetchInternalCandles(htf, getTfLimit(htf)))
+    ]);
+
+    const idx1d = htfList.indexOf("1d");
+    const dailyCandles =
+      idx1d >= 0 && Array.isArray(htfCandlesArr[idx1d]) && htfCandlesArr[idx1d].length >= 20
+        ? htfCandlesArr[idx1d]
+        : interval === "1d"
+        ? candles
+        : [];
+    const dailyAdr = dailyCandles.length >= 20 ? computeAdr(dailyCandles) : null;
+    const resolveAdr = (own: any) =>
+      dailyAdr?.available ? dailyAdr : own?.available ? own : own || null;
 
     const lastCandle = candles.length > 0 ? candles[candles.length - 1] : null;
     const spot = Number(lastCandle?.close || 0);
+    const tickSize = (symbol === "XAUUSD" || symbol === "BTCUSDT" || symbol === "ETHUSDT")
+      ? 0.01
+      : (symbol === "XRPUSDT" || symbol === "MOEX_NG" ? 0.0001 : 0.01);
 
     // 1. Stabilized GEX report
     const gexReport = await getStabilizedGexReport(symbol, "DAY", spot).catch(() => null);
@@ -6462,8 +6698,8 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
     // 2. Schedule
     const schedule = getSessionSchedule(new Date());
 
-    // 3. Prop Desk Context (with honest ADR)
-    let propContext = null;
+    // 3. Prop Desk Context (with honest daily ADR resolution)
+    let propContext: PropDeskContext | null = null;
     if (candles.length >= 50) {
       try {
         propContext = buildPropContext({
@@ -6473,24 +6709,188 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
           gexReport,
           schedule
         });
+        if (propContext) {
+          propContext.adr = resolveAdr(propContext.adr);
+        }
       } catch (e: any) {
         console.warn("[Server UFE] Notice building prop context:", e.message);
       }
+    } else if (dailyAdr?.available) {
+      propContext = {
+        available: false,
+        reason: "Недостаточно данных (< 50 свечей)",
+        timestamp: Date.now(),
+        symbol,
+        timeframe: interval,
+        schedule,
+        volumeProfile: null,
+        sessionLevels: null,
+        liquidityPools: [],
+        orderFlow: null,
+        adr: dailyAdr,
+        structure: null
+      };
     }
 
-    // 4. Compute Unified Forecast (isomorphic engine running strictly on server)
+    // 4. Compute Unified Forecast (isomorphic engine running strictly on server, with legacyWave for L7 & adaptive weights)
+    const activeLayerWeights = getUnifiedLayerWeights();
+    const workingLegacyWave = resolveLegacyWaveForTf(interval);
     const rawForecast = computeUnifiedForecast({
       candles,
       gexReport,
       schedule,
-      adr: propContext?.adr || null,
+      adr: resolveAdr(propContext?.adr),
       symbol,
       timeframe: interval,
       currentPrice: spot,
-      tickSize: (symbol === "XRPUSDT" || symbol === "MOEX_NG") ? 0.0001 : 0.01,
-      legacyWave: null,
+      tickSize,
+      legacyWave: workingLegacyWave,
+      dynamicWeights: activeLayerWeights,
       now: Date.now()
     });
+
+    // 4.1 Build setupsByTf & compute Dual-Plan Protocol (TREND + sanctioned COUNTER)
+    const setupsByTf: Record<string, any> = {
+      [interval]: rawForecast
+    };
+
+    for (let i = 0; i < htfList.length; i++) {
+      const htf = htfList[i];
+      const htfCandles = htfCandlesArr[i];
+      if (!Array.isArray(htfCandles) || htfCandles.length === 0) continue;
+      let htfProp: any = null;
+      if (htfCandles.length >= 50) {
+        try {
+          htfProp = buildPropContext({
+            symbol,
+            timeframe: htf,
+            candles: htfCandles,
+            gexReport,
+            schedule
+          });
+        } catch {}
+      }
+      const htfSpot = spot || Number(htfCandles[htfCandles.length - 1]?.close || 0);
+      const htfLegacyWave = resolveLegacyWaveForTf(htf);
+      setupsByTf[htf] = computeUnifiedForecast({
+        candles: htfCandles,
+        gexReport,
+        schedule,
+        adr: resolveAdr(htfProp?.adr),
+        symbol,
+        timeframe: htf,
+        currentPrice: htfSpot,
+        tickSize,
+        legacyWave: htfLegacyWave,
+        dynamicWeights: activeLayerWeights,
+        now: Date.now(),
+        skipStateTracking: true
+      });
+    }
+
+    const rawAnchor = candles.length >= 2
+      ? Number(candles[candles.length - 2].time)
+      : Number(lastCandle?.time || Date.now());
+    const anchorBarTime = Number.isFinite(rawAnchor) && rawAnchor > 0
+      ? (rawAnchor < 1e11 ? rawAnchor * 1000 : rawAnchor)
+      : Date.now();
+
+    const dualPlan: DualPlanResult = computeDualPlan(setupsByTf, gexReport, propContext, schedule, {
+      symbol,
+      workingTimeframe: interval,
+      currentPrice: spot,
+      now: Date.now(),
+      anchorBarTime,
+      barsElapsed: rawForecast.stateProgression?.barsSinceEntry ?? 0
+    });
+
+    // 4.2 Persist server-authoritative Dual-Plan setups to indicator statistics & UFE layer tracking
+    if (process.env.QUANTEX_UNIT_TEST !== "1") {
+      try {
+        const tRaw = dualPlan?.trend;
+        if (
+          tRaw &&
+          tRaw.status !== "WAIT" &&
+          (tRaw.direction === "LONG" || tRaw.direction === "SHORT") &&
+          Number.isFinite(tRaw.entryMid) && tRaw.entryMid > 0 &&
+          Number.isFinite(tRaw.sl) && tRaw.sl > 0 &&
+          Number.isFinite(tRaw.tp1?.price) && tRaw.tp1.price > 0
+        ) {
+          const trendTf = (tRaw.timeframe || interval).toLowerCase();
+          const trendLayers = (tRaw.activeLayers && tRaw.activeLayers.length > 0
+            ? tRaw.activeLayers
+            : rawForecast.permission?.activeLayers || []
+          )
+            .filter((l) => l && l.active !== false)
+            .map((l) => l.id);
+          const stage = rawForecast.stateProgression?.stage || "ST0";
+          const isTriggered = tRaw.status === "IN_POSITION" || (trendTf === interval.toLowerCase() && (stage === "ST1" || stage === "TP1" || stage === "TP2" || stage === "TRAIL"));
+          const isTp1Reached = trendTf === interval.toLowerCase() && (stage === "TP1" || stage === "TP2" || stage === "TRAIL");
+          const cleanTag = String(tRaw.tp1.tag || "TP1").replace(/^\[+|\]+$/g, "").trim() || "TP1";
+          recordOrUpdateIndicatorSetup(`${symbol}_${trendTf}`, {
+            forecast: {
+              direction: tRaw.direction,
+              p1Entry: tRaw.entryMid,
+              p2Tp1: tRaw.tp1.price,
+              p3Tp2: tRaw.tp2?.price ?? 0,
+              p5Tp3: tRaw.tp3?.price ?? 0,
+              invalidLevelSl: tRaw.sl,
+              activeTrailingSl: tRaw.managedSl ?? tRaw.sl,
+              rrTp1: tRaw.tp1.r,
+              probability: Math.min(95, Math.max(50, Math.round((tRaw.score || rawForecast.permission?.score || 0.7) * 100))),
+              leg1Hit: isTriggered,
+              leg2Hit: isTp1Reached,
+              leg3Hit: false,
+              counterTrend: false,
+              lockRole: tRaw.badge || `ТРЕНД ${trendTf.toUpperCase()}`,
+              setupName: `UFE ${tRaw.permissionState || tRaw.status} [${cleanTag}]`,
+              trailingStageStr: isTp1Reached ? "🎯 TP1 взят → Трейл в BE" : "🛡️ Начальный SL"
+            },
+            activeLayers: trendLayers
+          });
+        }
+
+        const cLadder = dualPlan?.counter;
+        if (
+          cLadder &&
+          (cLadder.direction === "LONG" || cLadder.direction === "SHORT") &&
+          Number.isFinite(cLadder.entryMid) && cLadder.entryMid > 0 &&
+          Number.isFinite(cLadder.sl) && cLadder.sl > 0 &&
+          Number.isFinite(cLadder.tp1?.price) && cLadder.tp1.price > 0
+        ) {
+          const counterTf = (cLadder.timeframe || interval).toLowerCase();
+          const counterLayers = (cLadder.activeLayers && cLadder.activeLayers.length > 0
+            ? cLadder.activeLayers
+            : rawForecast.permission?.activeLayers || []
+          )
+            .filter((l) => l && l.active !== false)
+            .map((l) => l.id);
+          const isCounterTriggered = cLadder.status === "IN_POSITION";
+          const cleanCounterTag = String(cLadder.tp1.tag || "TP1").replace(/^\[+|\]+$/g, "").trim() || "TP1";
+          recordOrUpdateIndicatorSetup(`${symbol}_${counterTf}_COUNTER`, {
+            forecast: {
+              direction: cLadder.direction,
+              p1Entry: cLadder.entryMid,
+              p2Tp1: cLadder.tp1.price,
+              p3Tp2: cLadder.tp2?.price ?? 0,
+              p5Tp3: cLadder.tp3?.price ?? 0,
+              invalidLevelSl: cLadder.sl,
+              activeTrailingSl: cLadder.managedSl ?? cLadder.sl,
+              rrTp1: cLadder.tp1.r,
+              probability: Math.min(90, Math.max(50, Math.round((cLadder.score || 0.68) * 100))),
+              leg1Hit: isCounterTriggered,
+              counterTrend: true,
+              lockRole: cLadder.badge || "ОТКАТ ½ (контртренд, уменьшенный размер)",
+              setupName: `UFE Откат ½ [${cleanCounterTag}]`,
+              trailingStageStr: "🛡️ Начальный SL (½)"
+            },
+            activeLayers: counterLayers
+          });
+        }
+      } catch (statErr: any) {
+        console.warn("[Server UFE Stats] Notice recording setup:", statErr.message);
+      }
+    }
 
     const reasonsDetailed = rawForecast.permission.reasonsDetailed && rawForecast.permission.reasonsDetailed.length > 0
       ? rawForecast.permission.reasonsDetailed
@@ -6502,6 +6902,8 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
 
     const result = {
       ...rawForecast,
+      renderSource: "dualPlan",
+      poolsChips: (rawForecast.poolsChips || []).slice(0, 4),
       state: rawForecast.permission.state,
       score: rawForecast.permission.score,
       activeLayers: rawForecast.permission.activeLayers,
@@ -6511,7 +6913,8 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
       vp: rawForecast.vp ? { poc: rawForecast.vp.poc, vah: rawForecast.vp.vah, val: rawForecast.vp.val } : null,
       adr: rawForecast.adr || { available: false, adr14: null, todayRange: 0, usedPct: null },
       scheduleLabel: rawForecast.scheduleLabel || schedule.labelRu,
-      stateHistoryLast5: rawForecast.stateHistoryLast5 || []
+      stateHistoryLast5: rawForecast.stateHistoryLast5 || [],
+      dualPlan
     };
 
     return result;
@@ -6529,9 +6932,11 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
 
     return res.json({
       success: true,
+      renderSource: "dualPlan",
       buildId: BUILD_ID,
       serverTimeMs: Date.now(),
-      forecast
+      forecast,
+      dualPlan: forecast.dualPlan || null
     });
   } catch (err: any) {
     serverUnifiedForecastCache.delete(cacheKey);
@@ -7423,9 +7828,9 @@ app.post("/api/browser/analyze-multi-tf", async (req, res) => {
       }
     }
 
-    // DeepSeek API integration if chosen or fallback
+    // DeepSeek API integration if chosen or fallback (skipped when circuit breaker is open)
     const dsApiKey = goldScheduleConfig.deepSeekApiKey || process.env.DEEPSEEK_API_KEY;
-    if (!analysisText && dsApiKey && dsApiKey.length > 5) {
+    if (!analysisText && dsApiKey && dsApiKey.length > 5 && !isDeepSeekBlocked(dsApiKey)) {
       try {
         const dsRes = await fetch("https://api.deepseek.com/chat/completions", {
           method: "POST",
@@ -7447,6 +7852,8 @@ app.post("/api/browser/analyze-multi-tf", async (req, res) => {
           const dsData = await dsRes.json();
           analysisText = dsData.choices?.[0]?.message?.content || "";
           modelUsed = `DeepSeek (${goldScheduleConfig.deepSeekModel || "deepseek-chat"})`;
+        } else if (dsRes.status === 402 || dsRes.status === 401 || dsRes.status === 429) {
+          markDeepSeekBlocked(dsApiKey, dsRes.status);
         }
       } catch (dsErr: any) {
         console.warn("Notice calling DeepSeek in multi-TF analysis:", dsErr.message);
@@ -8558,22 +8965,64 @@ app.get("/api/indicator/history", (req, res) => {
   }
 });
 
-app.post("/api/indicator/evaluate-now", (req, res) => {
-  try {
-    const priceMap = req.body?.priceMap || {};
-    for (const [key, val] of oandaHistoricalSeriesMap.entries()) {
-      if (val && val.lastSpotPrice) {
-        const sym = key.split("_")[0];
-        const lastBar = val.candles?.[val.candles.length - 1];
-        if (!priceMap[sym]) {
-          priceMap[sym] = {
-            currentPrice: val.lastSpotPrice,
-            high: lastBar?.high || val.lastSpotPrice,
-            low: lastBar?.low || val.lastSpotPrice
-          };
-        }
+function buildLiveEvaluationPriceMap(
+  initialPriceMap: Record<string, { currentPrice: number; high?: number; low?: number; bars?: { timeMs: number; high: number; low: number }[] }> = {}
+): Record<string, { currentPrice: number; high?: number; low?: number; bars?: { timeMs: number; high: number; low: number }[] }> {
+  const priceMap: Record<string, { currentPrice: number; high?: number; low?: number; bars?: { timeMs: number; high: number; low: number }[] }> = { ...initialPriceMap };
+
+  const tfPriority: Record<string, number> = { "1m": 1, "3m": 2, "5m": 3, "15m": 4, "30m": 5, "1h": 6 };
+  const chosenBarTfPriority: Record<string, number> = {};
+
+  for (const [key, val] of oandaHistoricalSeriesMap.entries()) {
+    if (val && val.lastSpotPrice) {
+      const [rawSym, rawTf = "15m"] = key.split("_");
+      const sym = rawSym.toUpperCase();
+      const tf = rawTf.toLowerCase();
+      const prio = tfPriority[tf];
+      const existing = priceMap[sym];
+
+      if (!existing) {
+        priceMap[sym] = {
+          currentPrice: val.lastSpotPrice,
+          bars: []
+        };
+      } else if (!existing.currentPrice) {
+        existing.currentPrice = val.lastSpotPrice;
+      }
+
+      // Collect timestamped bars ONLY from the finest intraday series so evaluation never inherits 1D/4H pre-creation extremes
+      if (prio && (!chosenBarTfPriority[sym] || prio < chosenBarTfPriority[sym]) && Array.isArray(val.candles)) {
+        chosenBarTfPriority[sym] = prio;
+        priceMap[sym].bars = val.candles
+          .slice(-24)
+          .map((b: any) => {
+            const rawT = Number(b?.time);
+            const timeMs = Number.isFinite(rawT) && rawT > 0 ? (rawT < 1e11 ? rawT * 1000 : rawT) : 0;
+            return {
+              timeMs,
+              high: Number(b?.high || val.lastSpotPrice),
+              low: Number(b?.low || val.lastSpotPrice)
+            };
+          })
+          .filter((b: any) => b.timeMs > 0);
       }
     }
+  }
+
+  if (!priceMap["XAUUSD"] && cachedDualMarketData?.oanda?.price) {
+    const o = cachedDualMarketData.oanda;
+    priceMap["XAUUSD"] = {
+      currentPrice: o.price,
+      bars: []
+    };
+  }
+
+  return priceMap;
+}
+
+app.post("/api/indicator/evaluate-now", (req, res) => {
+  try {
+    const priceMap = buildLiveEvaluationPriceMap(req.body?.priceMap || {});
     const result = evaluateIndicatorSetups(priceMap);
     const stats = computeIndicatorOverallStats();
     res.json({ success: true, ...result, stats });
@@ -9165,12 +9614,19 @@ app.post("/api/ai-provider/test", async (req, res) => {
       const latencyMs = Date.now() - startTime;
       if (!dsRes.ok) {
         const errText = await dsRes.text();
+        if (dsRes.status === 402 || dsRes.status === 401 || dsRes.status === 429) {
+          markDeepSeekBlocked(apiKey, dsRes.status, errText);
+        }
+        const humanMsg = dsRes.status === 402
+          ? "Недостаточный баланс DeepSeek API (402). Пополните счёт или переключитесь на Gemini / Автономный движок."
+          : `Ошибка DeepSeek API (${dsRes.status}): ${errText.slice(0, 180)}`;
         return res.status(400).json({
           success: false,
-          error: `Ошибка DeepSeek API (${dsRes.status}): ${errText.slice(0, 180)}`
+          error: humanMsg
         });
       }
 
+      resetDeepSeekBlock(apiKey);
       return res.json({
         success: true,
         message: `✅ DeepSeek API подключен успешно! Модель: ${model || "deepseek-chat"} (пинг: ${latencyMs} мс)`,
@@ -9250,7 +9706,7 @@ app.post("/api/ai-provider/test", async (req, res) => {
             firstErrMsg.includes("NOT_FOUND") ||
             firstErrMsg.includes("404");
           if (isHighDemandOrNotFound) {
-            const fallbackCascade = ["gemini-3.1-flash-lite", "gemini-3.8-flash", "gemini-flash-latest", "gemini-4-argon", "gemini-3.1-pro-preview"].filter(m => m !== gModel);
+            const fallbackCascade = ["gemini-4-hydrogen", "gemini-3.1-flash-lite"].filter(m => m !== gModel);
             let testPassed = false;
             for (const fallbackModel of fallbackCascade) {
               try {
@@ -10699,9 +11155,11 @@ interface DeepSeekSearchResult {
 }
 
 async function fetchDeepSeekSearchApi(apiKey: string, query: string, count = 5): Promise<DeepSeekSearchResult[]> {
+  if (!apiKey || apiKey.trim().length <= 5 || isDeepSeekBlocked(apiKey)) {
+    return [];
+  }
   try {
     const cleanQuery = query.slice(0, 128);
-    console.log(`[DeepSeek Search API] 🌐 Отправка запроса в поисковый движок DeepSeek Search API: "${cleanQuery}"...`);
     const controller = new AbortController();
     const tm = setTimeout(() => controller.abort(), 4000);
     const res = await fetch("https://api.deepseek.com/v1/tools/search", {
@@ -10744,15 +11202,17 @@ async function fetchDeepSeekSearchApi(apiKey: string, query: string, count = 5):
           rerank_score: item.rerank_score
         });
       }
-      console.log(`[DeepSeek Search API] ✅ Получено ${list.length} проверенных RU/EN результатов веб-поиска от DeepSeek:`, list.map(l => l.title));
       return list;
     } else if (res) {
       const err = await res.text();
-      console.warn(`[DeepSeek Search API] Статус ${res.status}: ${err.slice(0, 120)}`);
+      if (res.status === 402 || res.status === 401 || res.status === 429) {
+        markDeepSeekBlocked(apiKey, res.status, err);
+      } else {
+        addServerLog("INFO", `[DeepSeek Search API] Поиск пропущен (статус ${res.status})`);
+      }
     }
     return [];
-  } catch (e: any) {
-    console.warn(`[DeepSeek Search API] Ошибка вызова: ${e.message}`);
+  } catch {
     return [];
   }
 }
@@ -11795,29 +12255,101 @@ app.post("/api/ai-analyst/generate-plan", authenticateJwt, async (req, res) => {
       isImminentNews: imminentInfo.isImminent
     };
 
-    const autoRecordForecast = (providerNameLabel: string) => {
+    const qLower = (userQuery || "").toLowerCase();
+    const isPlanGeneration = (
+      mode === "daily_plan" ||
+      mode === "morning_brief" ||
+      mode === "noon_update" ||
+      mode === "short" ||
+      mode === "detailed" ||
+      mode === "scalp" ||
+      mode === "audit_plan" ||
+      mode === "autonomous" ||
+      requestSource === "manual_button" ||
+      requestSource === "audit_button"
+    ) ||
+      (qLower.includes("сформируй") && qLower.includes("план")) ||
+      (qLower.includes("сформировать") && qLower.includes("план")) ||
+      qLower.includes("торговый план") ||
+      qLower.includes("план на день");
+    const isChatQuery = requestSource === "chat_message" ||
+      (!isPlanGeneration && Boolean(userQuery && userQuery.trim().length > 0));
+
+    const autoRecordForecast = (providerNameLabel: string, ufeSource?: any) => {
+      if (isChatQuery || process.env.QUANTEX_UNIT_TEST === "1") return;
       try {
-        if (indicatorForecast?.p1Entry && indicatorForecast?.p2Tp1 && indicatorForecast?.activeTrailingSl) {
-          const dec = ticker === "XRPUSDT" ? 4 : (ticker === "MOEX_GOLD" || ticker === "MOEX_MINI") ? 1 : 2;
-          const tp3Est = isBull
-            ? Number((Number(indicatorForecast.p3Tp2 || indicatorForecast.p2Tp1) * 1.008).toFixed(dec))
-            : Number((Number(indicatorForecast.p3Tp2 || indicatorForecast.p2Tp1) * 0.992).toFixed(dec));
+        const hasInd = Boolean(
+          indicatorForecast?.p1Entry &&
+          indicatorForecast?.p2Tp1 &&
+          (indicatorForecast?.activeTrailingSl || indicatorForecast?.invalidLevelSl)
+        );
+        const hasUfe = Boolean(
+          ufeSource &&
+          (ufeSource.direction === "LONG" || ufeSource.direction === "SHORT") &&
+          Number(ufeSource.entryMid) > 0 &&
+          Number(ufeSource.tp1?.price) > 0 &&
+          Number(ufeSource.sl) > 0
+        );
+
+        const recDir: "LONG" | "SHORT" = hasInd
+          ? (indicatorForecast.isBull ? "LONG" : "SHORT")
+          : hasUfe
+          ? ufeSource.direction
+          : (isBull ? "LONG" : "SHORT");
+        const recIsBull = recDir === "LONG";
+
+        const recEntry = hasInd
+          ? Number(indicatorForecast.p1Entry)
+          : hasUfe
+          ? Number(ufeSource.entryMid)
+          : Number(entryPriceFormatted);
+        const recTp1 = hasInd
+          ? Number(indicatorForecast.p2Tp1)
+          : hasUfe
+          ? Number(ufeSource.tp1.price)
+          : Number(tp1Formatted);
+        const recTp2Raw = hasInd
+          ? Number(indicatorForecast.p3Tp2)
+          : hasUfe
+          ? Number(ufeSource.tp2?.price || 0)
+          : Number(tp2Formatted);
+        const recTp2 = Number.isFinite(recTp2Raw) && recTp2Raw > 0
+          ? recTp2Raw
+          : recIsBull
+          ? Number((recTp1 * 1.006).toFixed(dec))
+          : Number((recTp1 * 0.994).toFixed(dec));
+        const recSl = hasInd
+          ? Number(indicatorForecast.activeTrailingSl || indicatorForecast.invalidLevelSl)
+          : hasUfe
+          ? Number(ufeSource.sl)
+          : Number(slFormatted);
+
+        if (
+          Number.isFinite(recEntry) && recEntry > 0 &&
+          Number.isFinite(recTp1) && recTp1 > 0 &&
+          Number.isFinite(recSl) && recSl > 0
+        ) {
+          const tp3Est = hasUfe && Number(ufeSource.tp3?.price) > 0
+            ? Number(ufeSource.tp3.price)
+            : recIsBull
+            ? Number((recTp2 * 1.008).toFixed(dec))
+            : Number((recTp2 * 0.992).toFixed(dec));
 
           recordAiForecast({
             ticker,
             timeframe,
-            direction: isBull ? "LONG" : "SHORT",
-            entryPrice: Number(indicatorForecast.p1Entry) || currentPrice,
-            entryAggressive: currentPrice,
-            entryConservative: Number(indicatorForecast.p1Entry) || currentPrice,
-            tp1: Number(indicatorForecast.p2Tp1),
-            tp2: Number(indicatorForecast.p3Tp2 || (Number(indicatorForecast.p2Tp1) * 1.01)),
+            direction: recDir,
+            entryPrice: recEntry,
+            entryAggressive: Number(currentPrice) || recEntry,
+            entryConservative: recEntry,
+            tp1: recTp1,
+            tp2: recTp2,
             tp3: tp3Est,
-            sl: Number(indicatorForecast.activeTrailingSl),
-            cancellationLevel: indicatorForecast.invalidLevelSl ? Number(indicatorForecast.invalidLevelSl) : undefined,
+            sl: recSl,
+            cancellationLevel: indicatorForecast?.invalidLevelSl ? Number(indicatorForecast.invalidLevelSl) : undefined,
             gexRegime: gex?.regime || "POSITIVE_GAMMA",
             provider: providerNameLabel,
-            reasoningSummary: mode === "morning_brief" ? "Утренний план" : mode === "noon_update" ? "Дневной апдейт" : "Скальперский план",
+            reasoningSummary: mode === "morning_brief" ? "Утренний план" : mode === "noon_update" ? "Дневной апдейт" : mode === "audit_plan" ? "Аудит UFE v1" : "Скальперский/дневной план",
             userQuery: userQuery || "",
             mode
           });
@@ -11826,12 +12358,6 @@ app.post("/api/ai-analyst/generate-plan", authenticateJwt, async (req, res) => {
         console.warn("Notice recording AI forecast:", err.message);
       }
     };
-
-    const qLower = (userQuery || "").toLowerCase();
-    const isPlanGeneration = (mode === "daily_plan" || mode === "morning_brief" || mode === "noon_update") ||
-      qLower.includes("сформируй план") || qLower.includes("сформировать план") || qLower.includes("план на день");
-    const isChatQuery = requestSource === "chat_message" ||
-      (!isPlanGeneration && requestSource !== "audit_button" && Boolean(userQuery && userQuery.trim().length > 0));
 
     const fiveTfList = [
       { name: "1D", trend: d1Trend, level: d1KeyLevel, desc: d1LevelDesc },
@@ -12097,6 +12623,7 @@ ${antiChopTrendClause}
           currentPrice: currentPriceNum,
           tickSize: (propSymbol === "XRPUSDT" || propSymbol === "MOEX_NG") ? 0.0001 : 0.01,
           legacyWave: null,
+          dynamicWeights: getUnifiedLayerWeights(),
           now: now.getTime()
         });
       } catch {}
@@ -12147,18 +12674,19 @@ ${antiChopTrendClause}
     const effectiveGeminiKey = sanitizeApiKey(clientAi.geminiApiKey || serverAi.geminiApiKey || process.env.GEMINI_API_KEY || "");
 
     const hasValidDs = Boolean(effectiveDsKey && effectiveDsKey.trim().length > 5);
+    const hasUsableDs = hasValidDs && !isDeepSeekBlocked(effectiveDsKey);
     const hasValidQwen = Boolean(effectiveQwenKey && effectiveQwenKey.trim().length > 5);
-    const hasValidGemini = Boolean(effectiveGeminiKey && effectiveGeminiKey.trim().length > 5);
+    const hasValidGemini = Boolean((effectiveGeminiKey && effectiveGeminiKey.trim().length > 5) || isGeminiApiAvailable());
 
-    // Determine active provider
+    // Determine active provider (automatically fails over past blocked DeepSeek keys)
     let activeProvider = clientAi.provider || serverAi.activeProvider || "autonomous";
-    if (activeProvider === "deepseek" && hasValidDs) {
+    if (activeProvider === "deepseek" && hasUsableDs) {
       // confirmed
     } else if (activeProvider === "qwen" && hasValidQwen) {
       // confirmed
     } else if (activeProvider === "gemini" && hasValidGemini) {
       // confirmed
-    } else if (hasValidDs) {
+    } else if (hasUsableDs) {
       activeProvider = "deepseek";
     } else if (hasValidGemini) {
       activeProvider = "gemini";
@@ -12207,7 +12735,7 @@ ${antiChopTrendClause}
           stateSignature
         });
       }
-      autoRecordForecast(autoProvider);
+      autoRecordForecast(autoProvider, effectiveUfe);
       return res.json({
         plan: autonomousPlan,
         provider: autoProvider,
@@ -12225,7 +12753,7 @@ ${antiChopTrendClause}
     // Optional DeepSeek live web search results (placed into DATA PAYLOAD in user message, NEVER system prompt)
     const isDsWebSearchEnabled = clientAi.deepSeekWebSearch !== false && serverAi.deepSeekWebSearch !== false;
     let dsSearchResults: Array<{ title?: string; url?: string }> = [];
-    if (activeProvider === "deepseek" && hasValidDs && isDsWebSearchEnabled) {
+    if (activeProvider === "deepseek" && hasUsableDs && isDsWebSearchEnabled) {
       try {
         const searchQuery = buildCleanMacroSearchQuery(ticker, userQuery);
         dsSearchResults = await fetchDeepSeekSearchApi(effectiveDsKey, searchQuery, 3);
@@ -12278,13 +12806,15 @@ ${antiChopTrendClause}
       searchResults: dsSearchResults
     });
 
-    const userDirective = isChatQuery
+    const feedbackContextBlock = getAiFeedbackLoopContext(ticker);
+    const baseDirective = isChatQuery
       ? `ВОПРОС ТРЕЙДЕРА (${ticker} ${propInterval}): "${userQuery.trim()}". Ответь кратко (2–4 предложения) строго по сути.`
       : cachedPromptMode === "audit"
       ? `Проведи АУДИТ UFE v1 и риск-менеджмент сделки по ${ticker} (${propInterval}).${userQuery ? ` Запрос: ${userQuery.trim()}` : ""}`
       : cachedPromptMode === "short"
       ? `Сформируй КОРОТКИЙ торговый план (4 строки) по ${ticker} (${propInterval}).${userQuery ? ` Запрос: ${userQuery.trim()}` : ""}`
       : `Сформируй РАЗВЁРНУТЫЙ торговый план (4 блока) по ${ticker} (${propInterval}).${userQuery ? ` Запрос: ${userQuery.trim()}` : ""}`;
+    const userDirective = `${baseDirective}\n\n${feedbackContextBlock}`;
 
     const cachedUserMessage = buildCachedUserMessage(userDirective, slimPayload);
     const llmMaxTokens = (isChatQuery || cachedPromptMode === "short") ? 700 : 2048;
@@ -12302,7 +12832,7 @@ ${antiChopTrendClause}
           stateSignature
         });
       }
-      autoRecordForecast(providerLabel);
+      autoRecordForecast(providerLabel, effectiveUfe);
       addServerLog("INFO", `Анализ сформирован: ${providerLabel} [${cachedPromptMode}]`);
       return res.json({
         plan: cleanPlan,
@@ -12316,7 +12846,8 @@ ${antiChopTrendClause}
     };
 
     // 1. DeepSeek AI Provider execution (Context-Cached static system + slim DATA PAYLOAD)
-    if (activeProvider === "deepseek" && hasValidDs) {
+    let deepSeekFailed = false;
+    if (activeProvider === "deepseek" && hasUsableDs && !isDeepSeekBlocked(effectiveDsKey)) {
       const dsModel = clientAi.deepSeekModel || serverAi.deepSeekModel || "deepseek-chat";
       try {
         const endpoint = aiProviderConfig?.deepSeekEndpoint || "https://api.deepseek.com/chat/completions";
@@ -12346,15 +12877,23 @@ ${antiChopTrendClause}
           }
         } else {
           const errText = await dsRes.text();
-          addServerLog("WARN", `Ошибка DeepSeek API (${dsRes.status}): ${errText}`);
+          deepSeekFailed = true;
+          if (dsRes.status === 402 || dsRes.status === 401 || dsRes.status === 429) {
+            markDeepSeekBlocked(effectiveDsKey, dsRes.status, errText);
+          } else {
+            addServerLog("INFO", `DeepSeek API (${dsRes.status}) временно недоступен — переключение на резерв.`);
+          }
         }
       } catch (err: any) {
-        addServerLog("WARN", `Ошибка вызова DeepSeek API: ${err.message}`);
+        deepSeekFailed = true;
+        addServerLog("INFO", `DeepSeek API недоступен (${err.message}) — переключение на резерв.`);
       }
+    } else if (activeProvider === "deepseek") {
+      deepSeekFailed = true;
     }
 
-    // 2. Qwen / Alibaba DashScope Provider execution
-    if (activeProvider === "qwen" && hasValidQwen) {
+    // 2. Qwen / Alibaba DashScope Provider execution (direct or failover)
+    if ((activeProvider === "qwen" || deepSeekFailed) && hasValidQwen) {
       const qwenModel = aiProviderConfig?.qwenModel || "qwen-plus";
       const qwenEndpoint = aiProviderConfig?.qwenEndpoint || "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions";
       try {
@@ -12382,27 +12921,26 @@ ${antiChopTrendClause}
           }
         } else {
           const errText = await qwenRes.text();
-          addServerLog("WARN", `Ошибка вызова Qwen API (${qwenRes.status}): ${errText}`);
+          addServerLog("INFO", `Qwen API (${qwenRes.status}) недоступен: ${errText.slice(0, 120)}`);
         }
       } catch (err: any) {
-        addServerLog("WARN", `Ошибка вызова Qwen API: ${err.message}`);
+        addServerLog("INFO", `Qwen API недоступен: ${err.message}`);
       }
     }
 
-    // 3. Gemini Provider execution
+    // 3. Gemini Provider execution (direct or automatic failover when DeepSeek is 402/blocked)
     const client = getGeminiClient();
-    if (activeProvider === "gemini" && (hasValidGemini || client)) {
-      const gKey = hasValidGemini ? effectiveGeminiKey : undefined;
+    if ((activeProvider === "gemini" || deepSeekFailed) && (hasValidGemini || client)) {
+      const gKey = hasValidGemini && effectiveGeminiKey ? effectiveGeminiKey : undefined;
       const gEndpoint = clientAi.geminiEndpoint || serverAi.geminiEndpoint;
       const customGeminiClient = gKey ? createGeminiClient(gKey, gEndpoint) : client;
       if (customGeminiClient) {
         try {
-          const preferredModel = normalizeGeminiModel(clientAi.geminiModel || serverAi.geminiModel || "gemini-3.1-flash-lite");
+          const preferredModel = normalizeGeminiModel(clientAi.geminiModel || serverAi.geminiModel || "gemini-4-hydrogen");
           const candidateModels = Array.from(new Set([
             preferredModel,
-            "gemini-3.1-flash-lite",
-            "gemini-3.8-flash",
-            "gemini-flash-latest"
+            "gemini-4-hydrogen",
+            "gemini-3.1-flash-lite"
           ]));
           for (const modelCandidate of candidateModels) {
             try {
@@ -12492,21 +13030,7 @@ app.post("/api/ai-learning/forecasts/record", (req, res) => {
 
 app.post("/api/ai-learning/forecasts/evaluate", (req, res) => {
   try {
-    const priceMap = req.body.priceMap || {};
-    // Extract cached spot prices from oandaHistoricalSeriesMap
-    for (const [key, val] of oandaHistoricalSeriesMap.entries()) {
-      if (val && val.lastSpotPrice) {
-        const sym = key.split("_")[0];
-        const lastBar = val.candles?.[val.candles.length - 1];
-        if (!priceMap[sym]) {
-          priceMap[sym] = {
-            currentPrice: val.lastSpotPrice,
-            high: lastBar?.high || val.lastSpotPrice,
-            low: lastBar?.low || val.lastSpotPrice
-          };
-        }
-      }
-    }
+    const priceMap = buildLiveEvaluationPriceMap(req.body?.priceMap || {});
     const result = evaluateForecastOutcomes(priceMap);
     res.json({ success: true, ...result, stats: computeAiLearningStats() });
   } catch (err: any) {
@@ -12567,18 +13091,7 @@ app.delete("/api/ai-learning/rules/:id", (req, res) => {
 if (process.env.QUANTEX_UNIT_TEST !== "1") {
   setInterval(() => {
     try {
-      const priceMap: Record<string, { currentPrice: number; high?: number; low?: number }> = {};
-      for (const [key, val] of oandaHistoricalSeriesMap.entries()) {
-        if (val && val.lastSpotPrice) {
-          const sym = key.split("_")[0];
-          const lastBar = val.candles?.[val.candles.length - 1];
-          priceMap[sym] = {
-            currentPrice: val.lastSpotPrice,
-            high: lastBar?.high || val.lastSpotPrice,
-            low: lastBar?.low || val.lastSpotPrice
-          };
-        }
-      }
+      const priceMap = buildLiveEvaluationPriceMap();
       evaluateForecastOutcomes(priceMap);
       evaluateIndicatorSetups(priceMap);
 

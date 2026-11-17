@@ -23,6 +23,7 @@ export interface ZoneBox {
   fillColor: string;
   borderColor: string;
   borderStyle?: "solid" | "dashed" | "dotted";
+  opacity?: number;
 }
 
 export interface ForecastArrow {
@@ -48,6 +49,11 @@ export interface ForecastArrow {
   leg1Hit?: boolean;
   leg2Hit?: boolean;
   leg3Hit?: boolean;
+  opacity?: number;
+  customPrimaryColor?: string;
+  customTp1Color?: string;
+  customSecondaryColor?: string;
+  forceDashed?: boolean;
 }
 
 export interface BosMarker {
@@ -72,6 +78,7 @@ export interface BoundedPriceLine {
   labelBg?: string;
   labelTextColor?: string;
   labelBorderColor?: string;
+  opacity?: number;
 }
 
 export interface GexProfileBarItem {
@@ -129,11 +136,13 @@ export interface AntiCollisionBadgeItem {
   border: string;
   textColor: string;
   showBorder: boolean;
+  opacity?: number;
 }
 
 export interface TradingViewPrimitiveData {
   zones: ZoneBox[];
   forecast: ForecastArrow | null;
+  secondaryForecast?: ForecastArrow | null;
   altForecast?: ForecastArrow | null;
   bos: BosMarker | null;
   eqLine?: { startTime: number; endTime: number; startLogical?: number; endLogical?: number; price: number; label: string } | null;
@@ -644,7 +653,11 @@ class TradingViewBackgroundZonesRenderer implements IPrimitivePaneRenderer {
             if (left + width < 0 || left > mediaW) continue;
             if (top + height < 0 || top > mediaH) continue;
 
-            // Semi-transparent fill
+            // Semi-transparent fill + optional ladder opacity
+            ctx.save();
+            if (typeof zone.opacity === "number") {
+              ctx.globalAlpha = Math.max(0.1, Math.min(1, zone.opacity));
+            }
             ctx.fillStyle = zone.fillColor;
             ctx.fillRect(left, top, width, height);
 
@@ -662,14 +675,17 @@ class TradingViewBackgroundZonesRenderer implements IPrimitivePaneRenderer {
             ctx.strokeRect(left, top, width, height);
             ctx.setLineDash([]);
 
-            // Position label strictly to the right of the zone box and to the right of candlesticks
+            // Position label strictly to the right of the zone box and to the right of candlesticks, respecting safeTop
             if (zone.label && width >= 10) {
-              const labelX = snapPx(Math.max(left + width + 5, candleEndX > 0 ? candleEndX + 6 : 0));
+              const zoneSafeTop = isMobile ? 64 : 46;
+              const rawLabelX = snapPx(Math.max(left + width + 5, candleEndX > 0 ? candleEndX + 6 : 0));
+              const labelX = snapPx(Math.max(4, Math.min(rawLabelX, mediaW - zoneBadgeW - 4)));
+              const labelY = snapPx(Math.max(zoneSafeTop, Math.min(mediaH - 16, top + height / 2)));
               drawBadge(
                 ctx,
                 zone.label,
                 labelX,
-                top + height / 2,
+                labelY,
                 "rgba(8, 12, 21, 0.94)",
                 zone.borderColor,
                 zone.borderColor,
@@ -678,6 +694,7 @@ class TradingViewBackgroundZonesRenderer implements IPrimitivePaneRenderer {
                 9
               );
             }
+            ctx.restore();
           }
         }
 
@@ -859,8 +876,7 @@ class TradingViewForegroundForecastRenderer implements IPrimitivePaneRenderer {
           return null;
         };
 
-        if (data.forecast) {
-          const fc = data.forecast;
+        const drawForecastArrow = (fc: ForecastArrow) => {
           const getPt = (logical?: number, time?: number, price?: number) => {
             if (price === undefined || !isFinite(price) || price <= 0) return null;
             const x = resolveLogicalOrTimeX(logical, time);
@@ -874,64 +890,69 @@ class TradingViewForegroundForecastRenderer implements IPrimitivePaneRenderer {
           const p2 = getPt(fc.tp1Logical, fc.tp1Time, fc.tp1Price);
           const p3 = getPt(fc.tp2Logical, fc.tp2Time, fc.tp2Price);
 
-          // Colors matched strictly to original design:
-          // Bull: Teal/Cyan (#2dd4bf) -> Sky Blue (#38bdf8)
-          // Bear: Rose/Coral (#f43f5e) -> Rose-400 (#fb7185)
-          const primaryColor = fc.isBull ? "#2dd4bf" : "#f43f5e";
-          const secondaryColor = fc.isBull ? "#38bdf8" : "#fb7185";
+          const primaryColor = fc.customPrimaryColor || (fc.isBull ? "#2dd4bf" : "#f43f5e");
+          const tp1Color = fc.customTp1Color || "#10b981";
+          const secondaryColor = fc.customSecondaryColor || "#38bdf8";
+          const legDash = fc.forceDashed ? [5, 4] : fc.leg1Hit ? [] : [4, 3];
 
           ctx.save();
+          if (typeof fc.opacity === "number") {
+            ctx.globalAlpha = Math.max(0.15, Math.min(1, fc.opacity));
+          }
           ctx.lineWidth = isMobile ? 1.4 : 1.75;
           ctx.lineCap = "round";
           ctx.lineJoin = "round";
 
-          // Leg 1: Start -> Entry (solid if hit, dashed if pending)
+          // Leg 1: Start -> Entry (янтарный — вход)
           if (p0 && p1) {
             ctx.strokeStyle = primaryColor;
-            ctx.setLineDash(fc.leg1Hit ? [] : [4, 3]);
+            ctx.setLineDash(legDash);
             ctx.beginPath();
             ctx.moveTo(p0.x, p0.y);
             ctx.lineTo(p1.x, p1.y);
             ctx.stroke();
 
-            // Start node marker
             ctx.fillStyle = primaryColor;
             ctx.beginPath();
             ctx.arc(p0.x, p0.y, 3, 0, Math.PI * 2);
             ctx.fill();
 
-            // Pullback / Entry marker
             ctx.beginPath();
             ctx.arc(p1.x, p1.y, 2.8, 0, Math.PI * 2);
             ctx.fill();
           }
 
-          // Leg 2: Entry -> TP1 (solid/dashed line to TP1)
+          // Leg 2: Entry -> TP1 (зелёный — первая цель TP1)
           if (p1 && p2) {
-            ctx.strokeStyle = primaryColor;
-            ctx.setLineDash(fc.leg1Hit ? [] : [4, 3]);
+            ctx.strokeStyle = tp1Color;
+            ctx.setLineDash(legDash);
             ctx.beginPath();
             ctx.moveTo(p1.x, p1.y);
             ctx.lineTo(p2.x, p2.y);
             ctx.stroke();
 
-            ctx.fillStyle = primaryColor;
+            ctx.fillStyle = tp1Color;
             ctx.beginPath();
             ctx.arc(p2.x, p2.y, 2.8, 0, Math.PI * 2);
             ctx.fill();
           } else if (p0 && p2 && !p1) {
-            ctx.strokeStyle = primaryColor;
-            ctx.setLineDash([4, 3]);
+            ctx.strokeStyle = tp1Color;
+            ctx.setLineDash(fc.forceDashed ? [5, 4] : [4, 3]);
             ctx.beginPath();
             ctx.moveTo(p0.x, p0.y);
             ctx.lineTo(p2.x, p2.y);
             ctx.stroke();
+
+            ctx.fillStyle = tp1Color;
+            ctx.beginPath();
+            ctx.arc(p2.x, p2.y, 2.8, 0, Math.PI * 2);
+            ctx.fill();
           }
 
-          // Leg 3: TP1 -> TP2 (dashed cyan/sky-blue line up to TP2)
+          // Leg 3: TP1 -> TP2 (голубой — вторая цель TP2)
           if (p2 && p3) {
             ctx.strokeStyle = secondaryColor;
-            ctx.setLineDash(fc.leg3Hit ? [] : [5, 4]);
+            ctx.setLineDash(fc.forceDashed ? [5, 4] : fc.leg3Hit ? [] : [5, 4]);
             ctx.beginPath();
             ctx.moveTo(p2.x, p2.y);
             ctx.lineTo(p3.x, p3.y);
@@ -943,6 +964,13 @@ class TradingViewForegroundForecastRenderer implements IPrimitivePaneRenderer {
             ctx.fill();
           }
           ctx.restore();
+        };
+
+        if (data.forecast) {
+          drawForecastArrow(data.forecast);
+        }
+        if (data.secondaryForecast) {
+          drawForecastArrow(data.secondaryForecast);
         }
 
         // 3. Draw AltForecast Contingency Trajectory (Plan B -> Target 2)
@@ -975,6 +1003,8 @@ class TradingViewForegroundForecastRenderer implements IPrimitivePaneRenderer {
           ctx.lineJoin = "round";
 
           // Single continuous diagonal ray: p0 -> p1 -> p2
+          const mediaH = scope.mediaSize.height;
+          const altSafeTop = mediaW < 640 ? 64 : 46;
           if (p0 && p1) {
             ctx.beginPath();
             ctx.moveTo(p0.x, p0.y);
@@ -990,13 +1020,12 @@ class TradingViewForegroundForecastRenderer implements IPrimitivePaneRenderer {
             ctx.arc(p1.x, p1.y, 2.5, 0, Math.PI * 2);
             ctx.fill();
 
-            // Label for Plan B strictly to the right of p1 and candlesticks
+            // Label for Plan B strictly to the right of p1 and candlesticks inside safe bounds
             const label1 = alt.labelTp1 || `План Б: ${alt.tp1Price}`;
-            ctx.font = `600 ${fontSize}px "JetBrains Mono", ui-monospace, sans-serif`;
-            ctx.fillStyle = altTextColor;
-            ctx.textAlign = "left";
-            ctx.textBaseline = "middle";
-            ctx.fillText(label1, snapPx(Math.max(p1.x + 6, candleEndX > 0 ? candleEndX + 8 : p1.x + 6)), p1.y);
+            const label1W = measureBadgeWidth(ctx, label1, mediaW, fontSize);
+            const label1X = snapPx(Math.max(4, Math.min(Math.max(p1.x + 6, candleEndX > 0 ? candleEndX + 8 : p1.x + 6), mediaW - label1W - 4)));
+            const label1Y = snapPx(Math.max(altSafeTop, Math.min(mediaH - 16, p1.y)));
+            drawBadge(ctx, label1, label1X, label1Y, "rgba(24, 12, 16, 0.94)", altColor, altTextColor, mediaW, "left", fontSize);
           }
 
           if (p2) {
@@ -1006,13 +1035,12 @@ class TradingViewForegroundForecastRenderer implements IPrimitivePaneRenderer {
             ctx.arc(p2.x, p2.y, 2.5, 0, Math.PI * 2);
             ctx.fill();
 
-            // Label for Target 2 strictly to the right of p2 and candlesticks
+            // Label for Target 2 strictly to the right of p2 and candlesticks inside safe bounds
             const label2 = alt.labelTp2 || `Цель 2: ${alt.tp2Price}`;
-            ctx.font = `600 ${fontSize}px "JetBrains Mono", ui-monospace, sans-serif`;
-            ctx.fillStyle = altTextColor;
-            ctx.textAlign = "left";
-            ctx.textBaseline = "middle";
-            ctx.fillText(label2, snapPx(Math.max(p2.x + 6, candleEndX > 0 ? candleEndX + 8 : p2.x + 6)), p2.y);
+            const label2W = measureBadgeWidth(ctx, label2, mediaW, fontSize);
+            const label2X = snapPx(Math.max(4, Math.min(Math.max(p2.x + 6, candleEndX > 0 ? candleEndX + 8 : p2.x + 6), mediaW - label2W - 4)));
+            const label2Y = snapPx(Math.max(altSafeTop, Math.min(mediaH - 16, p2.y)));
+            drawBadge(ctx, label2, label2X, label2Y, "rgba(24, 12, 16, 0.94)", altColor, altTextColor, mediaW, "left", fontSize);
           }
           ctx.restore();
         }
@@ -1022,10 +1050,11 @@ class TradingViewForegroundForecastRenderer implements IPrimitivePaneRenderer {
         // Strictly deduplicated by ID/label with deterministic multi-pass vertical anti-collision so badges never overlap
         if (data.lines && data.lines.length > 0) {
           const mediaH = scope.mediaSize.height;
+          const safeTopGlobal = mediaW < 640 ? 64 : 46;
           const seenLabels = new Set<string>();
           const minVertGap = isMobile ? 18 : 21;
 
-          // Collect fixed obstacles already drawn by background/altForecast (0.50 EQ, Liq LT/IT, Plan B)
+          // Collect fixed obstacles already drawn by background/altForecast (0.50 EQ, Zones, Liq LT/IT, Plan B)
           // AND floating price-axis tags (spot, EMA9, EMA21, EMA200) so Flip/Magnet/Wall badges never overlap them
           const fixedObstacles: AntiCollisionObstacle[] = [];
           if (data.eqLine) {
@@ -1036,20 +1065,25 @@ class TradingViewForegroundForecastRenderer implements IPrimitivePaneRenderer {
               if (c2 !== null) eqX2 = c2 as number;
             }
             if (eqY !== null && eqX2 !== null) {
-              fixedObstacles.push({ id: "eqLine", x: snapPx(eqX2 + 5), y: snapPx(eqY as number) });
+              fixedObstacles.push({ id: "eqLine", x: snapPx(eqX2 + 5), y: snapPx(Math.max(safeTopGlobal, Math.min(mediaH - 16, eqY as number))) });
             }
           }
           if (data.zones) {
             for (const z of data.zones) {
-              if (z.type === "sr" && z.label) {
+              if (z.label) {
                 const topY = series.priceToCoordinate(z.topPrice);
                 const botY = series.priceToCoordinate(z.bottomPrice);
-                const endX = typeof z.endLogical === "number" ? timeScale.logicalToCoordinate(z.endLogical as any) : null;
-                if (topY !== null && botY !== null && endX !== null) {
+                let endX: number | null = typeof z.endLogical === "number" ? (timeScale.logicalToCoordinate(z.endLogical as any) as number | null) : null;
+                if (endX === null && typeof z.endTime === "number") {
+                  endX = timeScale.timeToCoordinate(z.endTime as any) as number | null;
+                }
+                if (topY !== null && botY !== null) {
+                  const zoneY = snapPx(Math.max(safeTopGlobal, Math.min(mediaH - 16, ((topY as number) + (botY as number)) / 2)));
+                  const obsX = snapPx(Math.max((endX ?? 0) + 5, candleEndX > 0 ? candleEndX + 6 : 40));
                   fixedObstacles.push({
-                    id: z.label,
-                    x: snapPx((endX as number) + 5),
-                    y: snapPx(((topY as number) + (botY as number)) / 2)
+                    id: z.id || z.label,
+                    x: obsX,
+                    y: zoneY
                   });
                 }
               }
@@ -1176,9 +1210,16 @@ class TradingViewForegroundForecastRenderer implements IPrimitivePaneRenderer {
               pl.id === "tp2_line" ||
               pl.id === "tp3_line" ||
               pl.id === "plan_b_activation" ||
+              pl.id === "ufe_wait_zone" ||
+              pl.id === "ufe_entry_zone" ||
+              pl.id === "trend_entry_zone" ||
+              pl.id === "counter_entry_zone" ||
               pl.id === "next_entry_line" ||
               pl.id === "next_sl_line" ||
-              pl.id === "next_tp1_line";
+              pl.id === "next_tp1_line" ||
+              pl.id.startsWith("trend_") ||
+              pl.id.startsWith("counter_") ||
+              pl.id.startsWith("ufe_");
             const isOffscreenTop = (rawY as number) < safeTop;
             const isOffscreenBottom = (rawY as number) > mediaH - 16;
             const clampedRawY = (isGexCoreLine || isUfeForecastLine)
@@ -1254,7 +1295,8 @@ class TradingViewForegroundForecastRenderer implements IPrimitivePaneRenderer {
                 bg: labelBg,
                 border: labelBorder,
                 textColor: labelText,
-                showBorder: true
+                showBorder: true,
+                opacity: pl.opacity
               };
               badgesToRender.push(badgeItem);
             }
@@ -1265,26 +1307,27 @@ class TradingViewForegroundForecastRenderer implements IPrimitivePaneRenderer {
           // PASS 1.5: Deterministic multi-pass vertical anti-collision solver (including spot, EMA9, EMA21, EMA200 tags)
           solveBadgeAntiCollision(badgesToRender, fixedObstacles, mediaW, mediaH, minVertGap);
 
-          // Enforce that every badge remains strictly to the right of candlesticks and its line ends strictly to the left of the badge
+          // Enforce horizontal bounds without undoing solveBadgeAntiCollision left-steps; trim line cleanly before badge
           for (const item of linesToDraw) {
             let actualRight = item.right;
             if (item.badgeItem) {
               const b = item.badgeItem;
               const bw = b.width || measureBadgeWidth(ctx, b.label, mediaW, 9.5);
-              if (candleEndX > 0 && candleEndX + bw + 12 < mediaW) {
-                b.x = Math.max(b.x, snapPx(candleEndX + 8));
-              }
               if (b.x + bw > mediaW - 3) {
                 b.x = Math.max(3, snapPx(mediaW - bw - 3));
               }
-              // Trim the line's right end so it finishes 5px to the left of the badge (label is strictly to the right of the line)
+              if (b.x < 3) b.x = 3;
+              // Trim the line's right end cleanly before its badge (only shorten when badge was shifted left)
               actualRight = snapPx(Math.max(item.left + 6, Math.min(item.right, b.x - 5)));
-              b.x = snapPx(Math.max(b.x, actualRight + 5));
             }
 
             if (item.rawY >= -2 && item.rawY <= mediaH + 2) {
+              ctx.save();
+              if (typeof item.pl.opacity === "number") {
+                ctx.globalAlpha = Math.max(0.1, Math.min(1, item.pl.opacity));
+              }
               ctx.strokeStyle = item.pl.color;
-              ctx.lineWidth = isMobile ? 1.0 : 1.25;
+              ctx.lineWidth = item.pl.lineWidth ?? (isMobile ? 1.0 : 1.25);
               if (item.pl.lineStyle === "dashed") {
                 ctx.setLineDash([6, 4]);
               } else if (item.pl.lineStyle === "dotted") {
@@ -1297,11 +1340,16 @@ class TradingViewForegroundForecastRenderer implements IPrimitivePaneRenderer {
               ctx.lineTo(actualRight, item.y);
               ctx.stroke();
               ctx.setLineDash([]);
+              ctx.restore();
             }
           }
 
           // PASS 2: Render all badges ON TOP of all lines (leader lines removed: badges stay directly on their lines)
           for (const b of badgesToRender) {
+            ctx.save();
+            if (typeof b.opacity === "number") {
+              ctx.globalAlpha = Math.max(0.1, Math.min(1, b.opacity));
+            }
             drawBadge(
               ctx,
               b.label,
@@ -1315,6 +1363,7 @@ class TradingViewForegroundForecastRenderer implements IPrimitivePaneRenderer {
               9.5,
               { showBorder: b.showBorder }
             );
+            ctx.restore();
           }
         }
       } finally {

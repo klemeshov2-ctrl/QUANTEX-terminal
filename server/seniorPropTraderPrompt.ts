@@ -621,7 +621,7 @@ ${imminentInfo.isImminent ? `- 🚨 ВНИМАНИЕ: До новости «${im
 
 ${isShortMode ? `РЕЖИМ "КОРОТКИЙ ОТВЕТ" (Short) — СТРОГО 4 СТРОКИ:
 1. ${imminentInfo.isImminent ? `🚨 ВНИМАНИЕ: Скоро новости ${imminentInfo.title} в ${imminentInfo.timeMsk} МСК. Воздержитесь от входа.` : nearestNewsStr !== "Фон чистый" ? `Календарь событий: ${nearestNewsStr}.` : "Фон чистый (важных макро-релизов в ближайшие 30 минут нет)."}
-2. ${promptShortGexLine} | VP POC: ${propContext?.volumeProfile ? propContext.volumeProfile.poc.toFixed(2) : "—"} | ADR: ${propContext?.adr ? `${propContext.adr.usedPct}%` : "—"}.
+2. ${promptShortGexLine} | VP POC: ${propContext?.volumeProfile ? propContext.volumeProfile.poc.toFixed(2) : "—"} | ADR: ${propContext?.adr && propContext.adr.available && propContext.adr.usedPct !== null ? `${propContext.adr.usedPct}%` : "ADR н/д"}.
 ${isCallWallRunningAway ? "⚠️ ВНИМАНИЕ: Call Wall убегает вверх. Шорт запрещен, работаем по тренду (LONG)!" : isPutWallRunningAway ? "⚠️ ВНИМАНИЕ: Put Wall убегает вниз. Ловля ножей запрещена, работаем по тренду (SHORT)!" : ""}
 3. Сигнал индикатора: ${indDirection} (Вход: ${indEntry}, Стоп: ${indSl}, TP1: ${indTp1}). Мой вердикт: ${Number(indStopAtrRatio) <= 1.5 && (indDirection === (isBull ? "LONG" : "SHORT")) && !isCallWallRunningAway ? "Согласен с индикатором" : "ВНИМАНИЕ: ДИВЕРГЕНЦИЯ"}. Торговый план: ${isBull ? "LONG" : "SHORT"} | Вход: ${entryPriceFormatted} (${entryRationale}) | SL: ${slFormatted} (${slRationale}) | TP1: ${tp1Formatted} (${tp1Rationale}) | TP2: ${tp2Formatted} (${tp2Rationale}).
 4. Вердикт Senior Prop: 1 короткое резюме риск-менеджера (например: "Ждем ${entryRationale} ${entryPriceFormatted} для входа со стопом ${slFormatted}" или "В позиции, держим до TP1 ${tp1Formatted} со стопом в БУ").` : `РЕЖИМ "РАЗВЁРНУТЫЙ ОТВЕТ" (Detailed) должен состоять СТРОГО из 4 блоков:
@@ -634,7 +634,7 @@ ${imminentInfo.isImminent ? `🚨 ВНИМАНИЕ: Скоро новости ${
 ${promptDetailedGexWalls}
    - Zero-Flip: ${currentFlip} | Max Pain: ${currentMaxPain} | Гамма-режим: ${isPositiveGamma ? "Positive Gamma (+GEX)" : "Negative Gamma (-GEX)"}
    - Миграция уровней: ${migrationDiagnosis}
-   - Prop Desk: POC = ${propContext?.volumeProfile ? propContext.volumeProfile.poc.toFixed(2) : "—"} (VAH: ${propContext?.volumeProfile ? propContext.volumeProfile.vah.toFixed(2) : "—"}, VAL: ${propContext?.volumeProfile ? propContext.volumeProfile.val.toFixed(2) : "—"}), ADR14 исчерпан на ${propContext?.adr ? `${propContext.adr.usedPct}%` : "—"}.
+   - Prop Desk: POC = ${propContext?.volumeProfile ? propContext.volumeProfile.poc.toFixed(2) : "—"} (VAH: ${propContext?.volumeProfile ? propContext.volumeProfile.vah.toFixed(2) : "—"}, VAL: ${propContext?.volumeProfile ? propContext.volumeProfile.val.toFixed(2) : "—"}), ADR14 ${propContext?.adr && propContext.adr.available && propContext.adr.usedPct !== null ? `исчерпан на ${propContext.adr.usedPct}%` : "ADR н/д"}.
 
 3. 📈 Технический анализ, Консенсус 5 ТФ и Ликвидность:
    - 1D: ${d1Trend} | ${d1KeyLevel} (${d1LevelDesc})

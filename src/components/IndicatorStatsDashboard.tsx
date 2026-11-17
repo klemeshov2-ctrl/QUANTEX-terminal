@@ -30,6 +30,14 @@ import {
   ArrowDown
 } from "lucide-react";
 import { UserAccountItem } from "./UnifiedStationSettings";
+import { getAuthHeaders } from "../lib/apiClient";
+
+export interface UnifiedLayerWeightsReport {
+  updatedAt: string;
+  totalTrades: number;
+  weights: Record<string, number>;
+  stats: Record<string, { wins: number; losses: number; winRate: number }>;
+}
 
 export type IndicatorSetupStatus =
   | "PENDING"
@@ -170,6 +178,7 @@ export const IndicatorStatsDashboard: React.FC<IndicatorStatsDashboardProps> = (
   const [activeTfTab, setActiveTfTab] = useState<string>("ALL");
   const [stats, setStats] = useState<IndicatorOverallStats | null>(null);
   const [history, setHistory] = useState<IndicatorSetupItem[]>([]);
+  const [layerWeights, setLayerWeights] = useState<UnifiedLayerWeightsReport | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isEvaluating, setIsEvaluating] = useState<boolean>(false);
   const [filterTicker, setFilterTicker] = useState<string>("ALL");
@@ -187,9 +196,11 @@ export const IndicatorStatsDashboard: React.FC<IndicatorStatsDashboardProps> = (
 
   const fetchIndicatorData = async () => {
     try {
-      const [statsRes, histRes] = await Promise.all([
-        fetch(`/api/indicator/stats?t=${Date.now()}`, { cache: "no-store" }),
-        fetch(`/api/indicator/history?limit=200&t=${Date.now()}`, { cache: "no-store" })
+      const headers = getAuthHeaders();
+      const [statsRes, histRes, weightsRes] = await Promise.all([
+        fetch(`/api/indicator/stats?t=${Date.now()}`, { cache: "no-store", headers }),
+        fetch(`/api/indicator/history?limit=200&t=${Date.now()}`, { cache: "no-store", headers }),
+        fetch(`/api/market/unified-weights?t=${Date.now()}`, { cache: "no-store", headers })
       ]);
 
       if (statsRes.ok) {
@@ -205,6 +216,13 @@ export const IndicatorStatsDashboard: React.FC<IndicatorStatsDashboardProps> = (
           setHistory(histData.setups || []);
         }
       }
+
+      if (weightsRes.ok) {
+        const wData = await weightsRes.json();
+        if (wData.success) {
+          setLayerWeights(wData);
+        }
+      }
     } catch (e: any) {
       console.warn("Notice loading indicator stats:", e.message);
     } finally {
@@ -218,7 +236,7 @@ export const IndicatorStatsDashboard: React.FC<IndicatorStatsDashboardProps> = (
     try {
       const res = await fetch(`/api/indicator/evaluate-now?t=${Date.now()}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(),
         cache: "no-store",
         body: JSON.stringify({})
       });
@@ -390,10 +408,12 @@ export const IndicatorStatsDashboard: React.FC<IndicatorStatsDashboardProps> = (
             </div>
             <div className="flex items-baseline gap-2 mt-1">
               <span className="text-xl sm:text-2xl md:text-3xl font-mono font-black text-white">
-                {currentTfData ? `${currentTfData.winRate}%` : `${stats?.winRate ?? 78.4}%`}
+                {currentTfData ? `${currentTfData.winRate}%` : `${stats?.winRate ?? 0}%`}
               </span>
               <span className="text-[10px] sm:text-[11px] font-bold text-emerald-400">
-                +{((currentTfData?.winRate || stats?.winRate || 78.4) - 50).toFixed(1)}% к случайному
+                {((currentTfData ? currentTfData.wins + currentTfData.losses : (stats?.totalWins || 0) + (stats?.totalLosses || 0)) > 0)
+                  ? `${((currentTfData?.winRate ?? stats?.winRate ?? 0) - 50) >= 0 ? "+" : ""}${((currentTfData?.winRate ?? stats?.winRate ?? 0) - 50).toFixed(1)}% к случайному`
+                  : "ожидание закрытий"}
               </span>
             </div>
             <div className="text-[10px] text-gray-400 mt-1 truncate">
@@ -409,12 +429,12 @@ export const IndicatorStatsDashboard: React.FC<IndicatorStatsDashboardProps> = (
                 <span>Профит-Фактор</span>
               </span>
               <span className="text-[9.5px] font-mono text-emerald-400 bg-emerald-500/10 px-1.5 py-0.2 rounded border border-emerald-500/30">
-                {currentTfData ? `R ${currentTfData.avgR}R` : `R ${stats?.avgRMultiple ?? 1.85}R`}
+                {currentTfData ? `R ${currentTfData.avgR}R` : `R ${stats?.avgRMultiple ?? 0}R`}
               </span>
             </div>
             <div className="flex items-baseline gap-2 mt-1">
               <span className="text-xl sm:text-2xl md:text-3xl font-mono font-black text-emerald-400">
-                {currentTfData ? `${currentTfData.profitFactor}` : `${stats?.profitFactor ?? 2.85}`}
+                {currentTfData ? `${currentTfData.profitFactor}` : `${stats?.profitFactor ?? 0}`}
               </span>
               <span className="text-[10px] sm:text-[11px] font-bold text-gray-400">
                 Коэфф. прибыли
@@ -440,10 +460,10 @@ export const IndicatorStatsDashboard: React.FC<IndicatorStatsDashboardProps> = (
               <span className="text-xl sm:text-2xl md:text-3xl font-mono font-black text-white">
                 {currentTfData
                   ? (currentTfData.pnlPercent >= 0 ? `+${currentTfData.pnlPercent}%` : `${currentTfData.pnlPercent}%`)
-                  : ((stats?.totalPnLPercent ?? 0) >= 0 ? `+${stats?.totalPnLPercent ?? 42.8}%` : `${stats?.totalPnLPercent}%`)}
+                  : ((stats?.totalPnLPercent ?? 0) >= 0 ? `+${stats?.totalPnLPercent ?? 0}%` : `${stats?.totalPnLPercent}%`)}
               </span>
               <span className="text-[10px] sm:text-[11px] font-bold text-purple-300">
-                {stats?.maxConsecutiveWins || 6} побед подряд
+                {stats?.maxConsecutiveWins ?? 0} побед подряд
               </span>
             </div>
             <div className="text-[10px] text-gray-400 mt-1 truncate">
@@ -459,15 +479,15 @@ export const IndicatorStatsDashboard: React.FC<IndicatorStatsDashboardProps> = (
                 <span>Сетапов в базе</span>
               </span>
               <span className="text-[9.5px] font-mono text-amber-300 bg-amber-500/10 px-1.5 py-0.2 rounded border border-amber-500/30">
-                {currentTfData ? `${currentTfData.notTriggered} отменено` : `${stats?.totalNotTriggered || 1} отменено`}
+                {currentTfData ? `${currentTfData.notTriggered} отменено` : `${stats?.totalNotTriggered ?? 0} отменено`}
               </span>
             </div>
             <div className="flex items-baseline gap-2 mt-1">
               <span className="text-xl sm:text-2xl md:text-3xl font-mono font-black text-white">
-                {currentTfData ? currentTfData.total : (stats?.totalSetups ?? 15)}
+                {currentTfData ? currentTfData.total : (stats?.totalSetups ?? 0)}
               </span>
               <span className="text-[10px] sm:text-[11px] font-mono text-cyan-300 bg-cyan-950/60 px-1.5 py-0.5 rounded border border-cyan-500/30">
-                {currentTfData?.pending ?? stats?.activePending ?? 1} активен
+                {currentTfData?.pending ?? stats?.activePending ?? 0} активен
               </span>
             </div>
             <div className="text-[10px] text-gray-400 mt-1 truncate">
@@ -534,20 +554,20 @@ export const IndicatorStatsDashboard: React.FC<IndicatorStatsDashboardProps> = (
                   {TIMEFRAME_TABS.find(t => t.id === activeTfTab)?.label}
                 </span>
                 <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-cyan-500/20 text-cyan-300 border border-cyan-500/40">
-                  Винрейт: {currentTfData?.winRate || 80}%
+                  Винрейт: {currentTfData?.winRate ?? 0}%
                 </span>
               </div>
               <p className="text-xs text-gray-300">
                 {currentTfData?.description || "Отдельная статистика отработки сигналов индикатора для данного таймфрейма."}
               </p>
               <div className="flex items-center gap-3 text-[11px] font-mono text-gray-400 pt-1 flex-wrap">
-                <span>Побед: <b className="text-emerald-400">{currentTfData?.wins || 0}</b></span>
+                <span>Побед: <b className="text-emerald-400">{currentTfData?.wins ?? 0}</b></span>
                 <span>•</span>
-                <span>Стопов: <b className="text-rose-400">{currentTfData?.losses || 0}</b></span>
+                <span>Стопов: <b className="text-rose-400">{currentTfData?.losses ?? 0}</b></span>
                 <span>•</span>
-                <span>Не исполнено / сменился сетап: <b className="text-amber-400">{currentTfData?.notTriggered || 0}</b></span>
+                <span>Не исполнено / сменился сетап: <b className="text-amber-400">{currentTfData?.notTriggered ?? 0}</b></span>
                 <span>•</span>
-                <span>Профит-Фактор: <b className="text-emerald-400">{currentTfData?.profitFactor || 2.5}</b></span>
+                <span>Профит-Фактор: <b className="text-emerald-400">{currentTfData?.profitFactor ?? 0}</b></span>
               </div>
             </div>
             <button
@@ -814,10 +834,10 @@ export const IndicatorStatsDashboard: React.FC<IndicatorStatsDashboardProps> = (
                   wins: 0,
                   losses: 0,
                   notTriggered: 0,
-                  winRate: 80.0,
+                  winRate: 0,
                   pnlPercent: 0,
-                  profitFactor: 2.5,
-                  avgR: 1.8
+                  profitFactor: 0,
+                  avgR: 0
                 };
 
                 const isGold = meta.category === "GOLD";
@@ -888,62 +908,87 @@ export const IndicatorStatsDashboard: React.FC<IndicatorStatsDashboardProps> = (
           </div>
         )}
 
-        {/* TAB 3: PATTERNS & BEHAVIOR */}
+        {/* TAB 3: PATTERNS & UFE SELF-LEARNING WEIGHTS */}
         {activeTab === "patterns" && (
-          <div className="space-y-4">
+          <div className="space-y-5">
+            {layerWeights && (
+              <div className="bg-[#0b101c] border border-cyan-500/30 rounded-2xl p-4 space-y-3">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <div>
+                    <h3 className="text-xs font-extrabold uppercase tracking-wider text-cyan-300">
+                      Самообучение 7 слоёв UFE v1 (Адаптивные веса)
+                    </h3>
+                    <p className="text-[11px] text-gray-400">
+                      Автоматический пересчёт весов L1–L7 по исходам закрытых сетапов (коридор 5%–30%, сумма 100%)
+                    </p>
+                  </div>
+                  <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+                    Записей обучения: {layerWeights.totalTrades}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2">
+                  {[
+                    { id: "L1", name: "GEX Стены" },
+                    { id: "L2", name: "Vol Profile" },
+                    { id: "L3", name: "Пулы ликв." },
+                    { id: "L4", name: "Order Flow" },
+                    { id: "L5", name: "SMC Структура" },
+                    { id: "L6", name: "Сессии / ADR" },
+                    { id: "L7", name: "Legacy Wave" }
+                  ].map(layer => {
+                    const w = layerWeights.weights?.[layer.id] ?? 0;
+                    const st = layerWeights.stats?.[layer.id] ?? { wins: 0, losses: 0, winRate: 0.5 };
+                    const trades = st.wins + st.losses;
+                    return (
+                      <div key={layer.id} className="bg-[#070a12] border border-gray-800 rounded-xl p-2.5 space-y-1">
+                        <div className="flex items-center justify-between">
+                          <span className="font-mono text-xs font-black text-white">{layer.id}</span>
+                          <span className="font-mono text-xs font-bold text-cyan-400">{(w * 100).toFixed(1)}%</span>
+                        </div>
+                        <div className="text-[10px] text-gray-400 truncate">{layer.name}</div>
+                        <div className="w-full h-1.5 rounded-full bg-gray-800 overflow-hidden">
+                          <div className="h-full bg-cyan-500 rounded-full" style={{ width: `${Math.min(100, Math.round((w / 0.30) * 100))}%` }} />
+                        </div>
+                        <div className="flex items-center justify-between text-[9.5px] font-mono text-gray-400 pt-0.5">
+                          <span>{st.wins}W/{st.losses}L</span>
+                          <span>{trades > 0 ? `${Math.round(st.winRate * 100)}%` : "50% базовый"}</span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             <h3 className="text-xs font-extrabold uppercase tracking-wider text-gray-200">
-              Поведение индикатора в различных рыночных фазах
+              Фактическая статистика по типам сетапов индикатора
             </h3>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {[
-                {
-                  name: "OTE 0.618 + FVG Свип",
-                  desc: "Тест скрытых зон институциональной ликвидности (Fair Value Gap) с фиксацией импульса",
-                  winRate: 88,
-                  bestOn: "XAUUSD, BTCUSDT, ETHUSDT"
-                },
-                {
-                  name: "Лоренцевский ML + Zero-Flip Срыв",
-                  desc: "Переход дилеров из положительной в отрицательную гамму с лавиной ликвидаций к Put Wall",
-                  winRate: 86,
-                  bestOn: "XAUUSD (15m), MOEX:GD"
-                },
-                {
-                  name: "План Б (Реверс при сломе SL)",
-                  desc: "Мгновенный разворот индикатора в противоход при выносе стопа ложным заколом маркетмейкера",
-                  winRate: 82,
-                  bestOn: "MOEX_GOLD, MOEX_SI"
-                },
-                {
-                  name: "Call/Put Wall Отскок",
-                  desc: "Защита дилерами опционных барьеров с максимальным открытым интересом",
-                  winRate: 84,
-                  bestOn: "XAUUSD, BTCUSDT, MOEX_BR"
-                },
-                {
-                  name: "Импульсный Консенсус 5TF",
-                  desc: "Синхронизация тренда от 5M до 1D с динамическим подтягиванием безубытка (BE+0.15)",
-                  winRate: 85,
-                  bestOn: "Все 13 инструментов"
-                }
-              ].map((pt, idx) => (
-                <div key={idx} className="bg-[#0b101c] border border-gray-800 rounded-2xl p-4 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold text-white text-sm">{pt.name}</span>
-                    <span className="font-mono text-sm font-black text-emerald-400 bg-emerald-500/10 border border-emerald-500/30 px-2 py-0.5 rounded">
-                      {pt.winRate}% WIN
-                    </span>
+            {stats && Object.keys(stats.bySetupType || {}).length > 0 ? (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {Object.values(stats.bySetupType).map((st, idx) => (
+                  <div key={idx} className="bg-[#0b101c] border border-gray-800 rounded-2xl p-4 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-white text-sm truncate">{st.setupName}</span>
+                      <span className="font-mono text-xs font-black text-emerald-400 bg-emerald-500/10 border border-emerald-500/30 px-2 py-0.5 rounded shrink-0">
+                        {st.wins + st.losses > 0 ? `${st.winRate}% WIN` : "в работе"}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-xs font-mono text-gray-400">
+                      <span>Всего: <b className="text-white">{st.total}</b> ({st.wins}W / {st.losses}L)</span>
+                      <span className={st.pnlPercent >= 0 ? "text-emerald-400 font-bold" : "text-rose-400 font-bold"}>
+                        {st.pnlPercent >= 0 ? `+${st.pnlPercent}%` : `${st.pnlPercent}%`}
+                      </span>
+                    </div>
                   </div>
-                  <p className="text-xs text-gray-400 leading-relaxed">
-                    {pt.desc}
-                  </p>
-                  <div className="text-[11px] text-cyan-300 font-mono pt-1">
-                    Эффективен на: {pt.bestOn}
-                  </div>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            ) : (
+              <div className="bg-[#0b101c] border border-gray-800 rounded-2xl p-6 text-center text-xs text-gray-400">
+                Накопление фактической статистики паттернов начнётся автоматически по мере закрытия сетапов по TP/SL.
+              </div>
+            )}
           </div>
         )}
       </main>

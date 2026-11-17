@@ -178,8 +178,8 @@ loadIndicatorHistory();
 
 /**
  * Строгая валидация сетапа при гидратации и сохранении (/api/indicator/setups):
- * Отбрасывает сетап, если любое из полей p1Entry/p2Tp1/p3Tp2/activeTrailingSl не isFinite,
- * или p2Tp1 <= 0, или |p2Tp1 - p3Tp2| < 0.01, или R:R < 1.0.
+ * Отбрасывает сетап, если p1Entry/p2Tp1/activeTrailingSl не isFinite, <= 0 или R:R < 1.0.
+ * Допускает одиночный TP1 (без TP2), если UFE/DualPlan не нашёл вторую цель до стены.
  */
 export function isValidIndicatorSetupPayload(setupPayload: any): boolean {
   if (!setupPayload || typeof setupPayload !== "object") return false;
@@ -191,23 +191,23 @@ export function isValidIndicatorSetupPayload(setupPayload: any): boolean {
 
   const p1Entry = Number(fc?.p1Entry ?? fc?.entryPrice);
   const p2Tp1 = Number(fc?.p2Tp1 ?? fc?.tp1);
-  const p3Tp2 = Number(fc?.p3Tp2 ?? fc?.tp2);
+  const rawTp2 = fc?.p3Tp2 ?? fc?.tp2;
+  const p3Tp2 = rawTp2 !== undefined && rawTp2 !== null && rawTp2 !== "" ? Number(rawTp2) : 0;
   const activeTrailingSl = Number(fc?.activeTrailingSl ?? fc?.trailingStop ?? fc?.invalidLevelSl ?? fc?.stopLoss ?? fc?.initialSl);
 
   if (
     !Number.isFinite(p1Entry) ||
     !Number.isFinite(p2Tp1) ||
-    !Number.isFinite(p3Tp2) ||
     !Number.isFinite(activeTrailingSl)
   ) {
     return false;
   }
 
-  if (p2Tp1 <= 0 || p1Entry <= 0 || p3Tp2 <= 0 || activeTrailingSl <= 0) {
+  if (p2Tp1 <= 0 || p1Entry <= 0 || activeTrailingSl <= 0) {
     return false;
   }
 
-  if (Math.abs(p2Tp1 - p3Tp2) < 0.01) {
+  if (Number.isFinite(p3Tp2) && p3Tp2 > 0 && Math.abs(p2Tp1 - p3Tp2) < 0.01) {
     return false;
   }
 
@@ -282,9 +282,10 @@ export function handleIndicatorSetupsPost(
  * Returns null if forecast does not contain real engine levels (no fabricated 3995.8 defaults).
  */
 export function recordOrUpdateIndicatorSetup(key: string, setupPayload: any): IndicatorSetupItem | null {
-  const lastUnderscore = key.lastIndexOf("_");
-  const ticker = lastUnderscore > 0 ? key.slice(0, lastUnderscore) : (key || "XAUUSD");
-  const timeframe = lastUnderscore > 0 ? key.slice(lastUnderscore + 1) : "15m";
+  const cleanKeyForSplit = key.endsWith("_COUNTER") ? key.slice(0, -"_COUNTER".length) : key;
+  const lastUnderscore = cleanKeyForSplit.lastIndexOf("_");
+  const ticker = lastUnderscore > 0 ? cleanKeyForSplit.slice(0, lastUnderscore) : (cleanKeyForSplit || "XAUUSD");
+  const timeframe = lastUnderscore > 0 ? cleanKeyForSplit.slice(lastUnderscore + 1) : "15m";
   const fc = setupPayload?.forecast || setupPayload;
 
   if (!isValidIndicatorSetupPayload(setupPayload)) {
@@ -304,15 +305,15 @@ export function recordOrUpdateIndicatorSetup(key: string, setupPayload: any): In
 
   const rawEntry = Number(fc?.p1Entry ?? fc?.entryPrice);
   const rawTp1 = Number(fc?.p2Tp1 ?? fc?.tp1);
-  const rawTp2 = Number(fc?.p3Tp2 ?? fc?.tp2);
+  const rawTp2Val = Number(fc?.p3Tp2 ?? fc?.tp2);
+  const hasDistinctTp2 = Number.isFinite(rawTp2Val) && rawTp2Val > 0 && Math.abs(rawTp1 - rawTp2Val) >= 0.01;
+  const rawTp2 = hasDistinctTp2 ? rawTp2Val : rawTp1;
   const rawSl = Number(fc?.invalidLevelSl ?? fc?.activeTrailingSl ?? fc?.trailingStop ?? fc?.stopLoss ?? fc?.initialSl);
 
   if (
     !Number.isFinite(rawEntry) || rawEntry <= 0 ||
     !Number.isFinite(rawTp1) || rawTp1 <= 0 ||
-    !Number.isFinite(rawTp2) || rawTp2 <= 0 ||
-    !Number.isFinite(rawSl) || rawSl <= 0 ||
-    Math.abs(rawTp1 - rawTp2) < 0.01
+    !Number.isFinite(rawSl) || rawSl <= 0
   ) {
     return null;
   }
@@ -342,8 +343,8 @@ export function recordOrUpdateIndicatorSetup(key: string, setupPayload: any): In
   // Строгая проверка иерархии уровней перед записью
   const validHierarchy =
     direction === "LONG"
-      ? sl < entry && entry < tp1 && tp1 < tp2
-      : sl > entry && entry > tp1 && tp1 > tp2;
+      ? sl < entry && entry < tp1 && (!hasDistinctTp2 || tp1 < tp2)
+      : sl > entry && entry > tp1 && (!hasDistinctTp2 || tp1 > tp2);
   if (!validHierarchy) {
     return null;
   }
@@ -434,12 +435,21 @@ export function recordOrUpdateIndicatorSetup(key: string, setupPayload: any): In
     behaviorNote = "Откат от опционной стены продавцов Call Wall под давлением дилеров";
   }
 
+  const rawActiveLayers = setupPayload?.activeLayers || fc?.activeLayers || fc?.layers;
+  const normalizedActiveLayers: UnifiedLayerId[] | undefined = Array.isArray(rawActiveLayers)
+    ? (rawActiveLayers
+        .map((l: any) => (typeof l === "string" ? l : l?.active === false ? null : l?.id))
+        .filter((id: any): id is UnifiedLayerId =>
+          id === "L1" || id === "L2" || id === "L3" || id === "L4" || id === "L5" || id === "L6" || id === "L7"
+        ))
+    : undefined;
+
   const newSetup: IndicatorSetupItem = {
     id: `ind_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
     key,
     ticker,
     timeframe,
-    setupName,
+    setupName: fc?.setupName || setupName,
     direction,
     status: initialStatus,
     entryPrice: entry,
@@ -455,7 +465,7 @@ export function recordOrUpdateIndicatorSetup(key: string, setupPayload: any): In
     tp3Hit: false,
     slHit: false,
     trailingHit: false,
-    behaviorNote,
+    behaviorNote: fc?.behaviorNote || behaviorNote,
     probability: prob,
     createdAt: now.toISOString(),
     createdTimestamp: Date.now(),
@@ -468,7 +478,7 @@ export function recordOrUpdateIndicatorSetup(key: string, setupPayload: any): In
     counterTrend: Boolean(fc?.counterTrend),
     lockRole: fc?.lockRole || (fc?.counterTrend ? "ОТКАТ (контртренд, уменьшенный размер)" : "ТРЕНД"),
     expirationReason: fc?.expirationReason,
-    activeLayers: setupPayload?.activeLayers || fc?.activeLayers || fc?.layers || undefined
+    activeLayers: normalizedActiveLayers && normalizedActiveLayers.length > 0 ? normalizedActiveLayers : undefined
   };
 
   indicatorSetupsHistory.unshift(newSetup);
@@ -536,7 +546,7 @@ function enforceJournalOpposingLockArbitration(target: IndicatorSetupItem): void
  * Live Evaluator: checks pending setups against real market ticks and bars
  */
 export function evaluateIndicatorSetups(
-  priceMap: Record<string, { currentPrice: number; high?: number; low?: number }>
+  priceMap: Record<string, { currentPrice: number; high?: number; low?: number; bars?: { timeMs: number; high: number; low: number }[] }>
 ): { updated: number; wins: number; losses: number } {
   let updated = 0;
   let wins = 0;
@@ -552,8 +562,16 @@ export function evaluateIndicatorSetups(
     if (!quote || !quote.currentPrice) continue;
 
     const cur = quote.currentPrice;
-    const hi = quote.high || cur;
-    const lo = quote.low || cur;
+    let hi = quote.bars ? cur : (quote.high ?? cur);
+    let lo = quote.bars ? cur : (quote.low ?? cur);
+    if (Array.isArray(quote.bars) && quote.bars.length > 0) {
+      for (const bar of quote.bars) {
+        if (bar.timeMs >= item.createdTimestamp) {
+          if (Number.isFinite(bar.high) && bar.high > hi) hi = bar.high;
+          if (Number.isFinite(bar.low) && bar.low < lo) lo = bar.low;
+        }
+      }
+    }
 
     // Timeout: if pending for more than 48 hours without hitting target or stop
     if (now - item.createdTimestamp > 48 * 60 * 60 * 1000) {
@@ -620,8 +638,16 @@ export function evaluateIndicatorSetups(
     }
 
     // 2. Evaluate targets & stops
+    const hasDistinctTp2 = isLong
+      ? Number.isFinite(item.tp2) && item.tp2 > item.tp1 + 0.005
+      : Number.isFinite(item.tp2) && item.tp2 > 0 && item.tp2 < item.tp1 - 0.005;
+    const hasDistinctTp3 = isLong
+      ? Number.isFinite(item.tp3) && item.tp3 > (hasDistinctTp2 ? item.tp2 : item.tp1) + 0.005
+      : Number.isFinite(item.tp3) && item.tp3 > 0 && item.tp3 < (hasDistinctTp2 ? item.tp2 : item.tp1) - 0.005;
+    const beTick = Math.max(0.01, initialRisk * 0.05);
+
     if (isLong) {
-      if (hi >= item.tp3) {
+      if (hasDistinctTp3 && hi >= item.tp3) {
         item.status = "WIN_TP3";
         item.entryTriggered = true;
         item.tp1Hit = true;
@@ -636,7 +662,8 @@ export function evaluateIndicatorSetups(
         item.behaviorNote = "Идеальный трендовый импульс: взяты все 3 цели TP1, TP2 и максимальный TP3";
         wins++;
         updated++;
-      } else if (hi >= item.tp2) {
+        recordUnifiedLayerOutcome(item.activeLayers || [], "WIN");
+      } else if (hasDistinctTp2 && hi >= item.tp2) {
         item.entryTriggered = true;
         item.tp1Hit = true;
         item.tp2Hit = true;
@@ -647,25 +674,48 @@ export function evaluateIndicatorSetups(
         item.pnlR = initialRisk > 0 ? Math.round(((item.tp2 - item.entryPrice) / initialRisk) * 100) / 100 : 2.0;
         item.exitTimestamp = now;
         item.exitTimeMsk = `${timeMsk} МСК`;
-        item.behaviorNote = "Отработка импульса до институциональной цели TP2 (1.618 Fib)";
+        item.behaviorNote = "Отработка импульса до институциональной цели TP2";
         wins++;
         updated++;
+        recordUnifiedLayerOutcome(item.activeLayers || [], "WIN");
       } else if (hi >= item.tp1) {
         item.entryTriggered = true;
         item.tp1Hit = true;
-        // If trailing stop is active and price drops below trailing SL
-        if (lo <= item.activeTrailingSl && item.activeTrailingSl > item.entryPrice) {
-          item.status = "WIN_TRAILING";
-          item.trailingHit = true;
-          item.exitReason = "TRAILING";
-          item.exitPrice = item.activeTrailingSl;
-          item.pnlPercent = Math.round(((item.activeTrailingSl - item.entryPrice) / item.entryPrice) * 10000) / 100;
-          item.pnlR = initialRisk > 0 ? Math.round(((item.activeTrailingSl - item.entryPrice) / initialRisk) * 100) / 100 : 1.25;
+        if (!hasDistinctTp2) {
+          item.status = "WIN_TP1";
+          item.exitReason = "TP1";
+          item.exitPrice = item.tp1;
+          item.pnlPercent = Math.round(((item.tp1 - item.entryPrice) / item.entryPrice) * 10000) / 100;
+          item.pnlR = initialRisk > 0 ? Math.round(((item.tp1 - item.entryPrice) / initialRisk) * 100) / 100 : 1.5;
           item.exitTimestamp = now;
           item.exitTimeMsk = `${timeMsk} МСК`;
-          item.behaviorNote = "TP1 взят, остаток закрыт с прибылью по трейлинг-стопу (BE+0.15)";
+          item.behaviorNote = "Цель TP1 у ближайшего препятствия полностью отработана";
           wins++;
           updated++;
+          recordUnifiedLayerOutcome(item.activeLayers || [], "WIN");
+        } else {
+          // Move SL to BE upon hitting TP1
+          const nextBeSl = Math.round((item.entryPrice + beTick) * 100) / 100;
+          if (item.activeTrailingSl < nextBeSl) {
+            item.activeTrailingSl = nextBeSl;
+            item.trailingStageStr = "🎯 TP1 взят → Трейл в BE";
+            updated++;
+          }
+          // If trailing stop is also hit on the same/later bar
+          if (lo <= item.activeTrailingSl && item.activeTrailingSl >= item.entryPrice) {
+            item.status = "WIN_TRAILING";
+            item.trailingHit = true;
+            item.exitReason = "TRAILING";
+            item.exitPrice = item.activeTrailingSl;
+            item.pnlPercent = Math.round(((item.activeTrailingSl - item.entryPrice) / item.entryPrice) * 10000) / 100;
+            item.pnlR = initialRisk > 0 ? Math.round(((item.activeTrailingSl - item.entryPrice) / initialRisk) * 100) / 100 : 1.25;
+            item.exitTimestamp = now;
+            item.exitTimeMsk = `${timeMsk} МСК`;
+            item.behaviorNote = "TP1 взят, остаток закрыт с прибылью по трейлинг-стопу (BE)";
+            wins++;
+            updated++;
+            recordUnifiedLayerOutcome(item.activeLayers || [], "WIN");
+          }
         }
       } else if (lo <= item.activeTrailingSl) {
         item.slHit = true;
@@ -680,6 +730,7 @@ export function evaluateIndicatorSetups(
           item.pnlR = initialRisk > 0 ? Math.round(((item.activeTrailingSl - item.entryPrice) / initialRisk) * 100) / 100 : 0.8;
           item.behaviorNote = "Позиция защищена трейлинг-стопом в безубытке";
           wins++;
+          recordUnifiedLayerOutcome(item.activeLayers || [], "WIN");
         } else {
           item.status = "LOSS_SL";
           item.exitReason = "SL";
@@ -687,12 +738,13 @@ export function evaluateIndicatorSetups(
           item.pnlR = initialRisk > 0 ? Math.round(((item.activeTrailingSl - item.entryPrice) / initialRisk) * 100) / 100 : -1.0;
           item.behaviorNote = "Срабатывание защитного стоп-лосса: слом структуры на импульсе продавцов";
           losses++;
+          recordUnifiedLayerOutcome(item.activeLayers || [], "LOSS");
         }
         updated++;
       }
     } else {
       // SHORT
-      if (lo <= item.tp3) {
+      if (hasDistinctTp3 && lo <= item.tp3) {
         item.status = "WIN_TP3";
         item.entryTriggered = true;
         item.tp1Hit = true;
@@ -707,7 +759,8 @@ export function evaluateIndicatorSetups(
         item.behaviorNote = "Полное медвежье раскрытие: взяты цели TP1, TP2 и максимальный TP3";
         wins++;
         updated++;
-      } else if (lo <= item.tp2) {
+        recordUnifiedLayerOutcome(item.activeLayers || [], "WIN");
+      } else if (hasDistinctTp2 && lo <= item.tp2) {
         item.entryTriggered = true;
         item.tp1Hit = true;
         item.tp2Hit = true;
@@ -721,21 +774,43 @@ export function evaluateIndicatorSetups(
         item.behaviorNote = "Импульсный сброс цены прямо к поддержке Put Wall / TP2";
         wins++;
         updated++;
+        recordUnifiedLayerOutcome(item.activeLayers || [], "WIN");
       } else if (lo <= item.tp1) {
         item.entryTriggered = true;
         item.tp1Hit = true;
-        if (hi >= item.activeTrailingSl && item.activeTrailingSl < item.entryPrice) {
-          item.status = "WIN_TRAILING";
-          item.trailingHit = true;
-          item.exitReason = "TRAILING";
-          item.exitPrice = item.activeTrailingSl;
-          item.pnlPercent = Math.round(((item.entryPrice - item.activeTrailingSl) / item.entryPrice) * 10000) / 100;
-          item.pnlR = initialRisk > 0 ? Math.round(((item.entryPrice - item.activeTrailingSl) / initialRisk) * 100) / 100 : 1.25;
+        if (!hasDistinctTp2) {
+          item.status = "WIN_TP1";
+          item.exitReason = "TP1";
+          item.exitPrice = item.tp1;
+          item.pnlPercent = Math.round(((item.entryPrice - item.tp1) / item.entryPrice) * 10000) / 100;
+          item.pnlR = initialRisk > 0 ? Math.round(((item.entryPrice - item.tp1) / initialRisk) * 100) / 100 : 1.5;
           item.exitTimestamp = now;
           item.exitTimeMsk = `${timeMsk} МСК`;
-          item.behaviorNote = "Взят TP1, закрытие остатка с прибылью по трейлинг-стопу";
+          item.behaviorNote = "Цель TP1 у ближайшей поддержки полностью отработана";
           wins++;
           updated++;
+          recordUnifiedLayerOutcome(item.activeLayers || [], "WIN");
+        } else {
+          const nextBeSl = Math.round((item.entryPrice - beTick) * 100) / 100;
+          if (item.activeTrailingSl > nextBeSl) {
+            item.activeTrailingSl = nextBeSl;
+            item.trailingStageStr = "🎯 TP1 взят → Трейл в BE";
+            updated++;
+          }
+          if (hi >= item.activeTrailingSl && item.activeTrailingSl <= item.entryPrice) {
+            item.status = "WIN_TRAILING";
+            item.trailingHit = true;
+            item.exitReason = "TRAILING";
+            item.exitPrice = item.activeTrailingSl;
+            item.pnlPercent = Math.round(((item.entryPrice - item.activeTrailingSl) / item.entryPrice) * 10000) / 100;
+            item.pnlR = initialRisk > 0 ? Math.round(((item.entryPrice - item.activeTrailingSl) / initialRisk) * 100) / 100 : 1.25;
+            item.exitTimestamp = now;
+            item.exitTimeMsk = `${timeMsk} МСК`;
+            item.behaviorNote = "Взят TP1, закрытие остатка с прибылью по трейлинг-стопу (BE)";
+            wins++;
+            updated++;
+            recordUnifiedLayerOutcome(item.activeLayers || [], "WIN");
+          }
         }
       } else if (hi >= item.activeTrailingSl) {
         item.slHit = true;
@@ -750,6 +825,7 @@ export function evaluateIndicatorSetups(
           item.pnlR = initialRisk > 0 ? Math.round(((item.entryPrice - item.activeTrailingSl) / initialRisk) * 100) / 100 : 0.8;
           item.behaviorNote = "Позиция защищена трейлинг-стопом в безубытке";
           wins++;
+          recordUnifiedLayerOutcome(item.activeLayers || [], "WIN");
         } else {
           item.status = "LOSS_SL";
           item.exitReason = "SL";
@@ -757,6 +833,7 @@ export function evaluateIndicatorSetups(
           item.pnlR = initialRisk > 0 ? Math.round(((item.entryPrice - item.activeTrailingSl) / initialRisk) * 100) / 100 : -1.0;
           item.behaviorNote = "Срабатывание стоп-лосса: агрессивный выкуп покупателями";
           losses++;
+          recordUnifiedLayerOutcome(item.activeLayers || [], "LOSS");
         }
         updated++;
       }
@@ -867,6 +944,8 @@ export function computeIndicatorOverallStats(): IndicatorOverallStats {
   }
 
   const bySetupType: IndicatorOverallStats["bySetupType"] = {};
+  const tfRStats: Record<string, { profitR: number; lossR: number; totalR: number }> = {};
+  const tickerRStats: Record<string, { profitR: number; lossR: number; totalR: number }> = {};
 
   for (const item of effectiveItems) {
     // 1. Ticker bucket
@@ -886,6 +965,9 @@ export function computeIndicatorOverallStats(): IndicatorOverallStats {
     }
     const tBucket = byTicker[item.ticker];
     tBucket.total++;
+    if (!tickerRStats[item.ticker]) {
+      tickerRStats[item.ticker] = { profitR: 0, lossR: 0, totalR: 0 };
+    }
 
     // 2. Timeframe bucket
     if (!byTimeframe[item.timeframe]) {
@@ -905,6 +987,9 @@ export function computeIndicatorOverallStats(): IndicatorOverallStats {
     }
     const tfBucket = byTimeframe[item.timeframe];
     tfBucket.total++;
+    if (!tfRStats[item.timeframe]) {
+      tfRStats[item.timeframe] = { profitR: 0, lossR: 0, totalR: 0 };
+    }
 
     // 3. Setup type bucket
     if (!bySetupType[item.setupName]) {
@@ -927,7 +1012,7 @@ export function computeIndicatorOverallStats(): IndicatorOverallStats {
       continue;
     }
 
-    if (item.status === "NOT_TRIGGERED") {
+    if (item.status === "NOT_TRIGGERED" || item.status === "MISSED_ENTRY") {
       totalNotTriggered++;
       tBucket.notTriggered = (tBucket.notTriggered || 0) + 1;
       tfBucket.notTriggered++;
@@ -941,7 +1026,7 @@ export function computeIndicatorOverallStats(): IndicatorOverallStats {
       stBucket.wins++;
 
       const pnl = item.pnlPercent || 0;
-      const r = item.pnlR || 1.5;
+      const r = item.pnlR ?? 1.5;
       totalPnLPercent += pnl;
       tBucket.pnlPercent += pnl;
       tfBucket.pnlPercent += pnl;
@@ -949,6 +1034,10 @@ export function computeIndicatorOverallStats(): IndicatorOverallStats {
 
       grossProfitR += r;
       totalR += r;
+      tickerRStats[item.ticker].profitR += r;
+      tickerRStats[item.ticker].totalR += r;
+      tfRStats[item.timeframe].profitR += r;
+      tfRStats[item.timeframe].totalR += r;
 
       currentConsecWins++;
       if (currentConsecWins > maxConsecutiveWins) maxConsecutiveWins = currentConsecWins;
@@ -960,7 +1049,7 @@ export function computeIndicatorOverallStats(): IndicatorOverallStats {
       stBucket.losses++;
 
       const pnl = item.pnlPercent || -1.0;
-      const r = Math.abs(item.pnlR || 1.0);
+      const r = Math.abs(item.pnlR ?? 1.0);
       totalPnLPercent += pnl;
       tBucket.pnlPercent += pnl;
       tfBucket.pnlPercent += pnl;
@@ -968,6 +1057,10 @@ export function computeIndicatorOverallStats(): IndicatorOverallStats {
 
       grossLossR += r;
       totalR -= r;
+      tickerRStats[item.ticker].lossR += r;
+      tickerRStats[item.ticker].totalR -= r;
+      tfRStats[item.timeframe].lossR += r;
+      tfRStats[item.timeframe].totalR -= r;
 
       currentConsecLosses++;
       if (currentConsecLosses > maxConsecutiveLosses) maxConsecutiveLosses = currentConsecLosses;
@@ -986,18 +1079,22 @@ export function computeIndicatorOverallStats(): IndicatorOverallStats {
   for (const k of Object.keys(byTicker)) {
     const t = byTicker[k];
     const fin = t.wins + t.losses;
+    const tStat = tickerRStats[k] || { profitR: 0, lossR: 0, totalR: 0 };
     t.winRate = fin > 0 ? Math.round((t.wins / fin) * 1000) / 10 : 0;
     t.pnlPercent = Math.round(t.pnlPercent * 100) / 100;
+    t.profitFactor = tStat.lossR > 0 ? Math.round((tStat.profitR / tStat.lossR) * 100) / 100 : tStat.profitR > 0 ? 99.0 : 0;
+    t.avgR = fin > 0 ? Math.round((tStat.totalR / fin) * 100) / 100 : 0;
   }
 
   // Finalize tf rates
   for (const k of Object.keys(byTimeframe)) {
     const tf = byTimeframe[k];
     const fin = tf.wins + tf.losses;
+    const rStat = tfRStats[k] || { profitR: 0, lossR: 0, totalR: 0 };
     tf.winRate = fin > 0 ? Math.round((tf.wins / fin) * 1000) / 10 : 0;
     tf.pnlPercent = Math.round(tf.pnlPercent * 100) / 100;
-    tf.profitFactor = tf.losses > 0 ? Math.round((tf.wins * 1.8 / (tf.losses * 1.0)) * 100) / 100 : tf.wins > 0 ? 5.5 : 0;
-    tf.avgR = fin > 0 ? Math.round(((tf.wins * 1.8 - tf.losses * 1.0) / fin) * 100) / 100 : 0;
+    tf.profitFactor = rStat.lossR > 0 ? Math.round((rStat.profitR / rStat.lossR) * 100) / 100 : rStat.profitR > 0 ? 99.0 : 0;
+    tf.avgR = fin > 0 ? Math.round((rStat.totalR / fin) * 100) / 100 : 0;
   }
 
   // Finalize setup rates
@@ -1009,7 +1106,7 @@ export function computeIndicatorOverallStats(): IndicatorOverallStats {
   }
 
   const recentCompleted = indicatorSetupsHistory
-    .filter(s => s.status !== "PENDING")
+    .filter(s => s.status !== "PENDING" && s.status !== "ACTIVE")
     .slice(0, 50);
 
   return {
@@ -1089,6 +1186,7 @@ export interface UnifiedLayerWeightsFile {
   totalTrades: number;
   weights: Record<UnifiedLayerId, number>;
   stats: Record<UnifiedLayerId, UnifiedLayerStatEntry>;
+  recentHistory?: LayerTradeRecord[];
 }
 
 export const DEFAULT_UNIFIED_LAYER_WEIGHTS: Record<UnifiedLayerId, number> = {
@@ -1135,6 +1233,9 @@ export function loadUnifiedLayerWeights(): Record<UnifiedLayerId, number> {
         if (parsed.stats) {
           currentLayerStats = { ...currentLayerStats, ...parsed.stats };
         }
+        if (Array.isArray(parsed.recentHistory)) {
+          layerTradeHistory = parsed.recentHistory.slice(-200);
+        }
         return currentUnifiedWeights;
       }
     }
@@ -1169,13 +1270,15 @@ export function recalculateUnifiedLayerWeights(): Record<UnifiedLayerId, number>
     const wins = layerEvents.filter(t => t.outcome === "WIN").length;
     const losses = layerEvents.filter(t => t.outcome === "LOSS").length;
     const total = wins + losses;
-    const winRate = total > 0 ? wins / total : 0.50;
+    const winRate = total > 0 ? wins / total : (currentLayerStats[id]?.winRate ?? 0.50);
 
-    currentLayerStats[id] = {
-      wins,
-      losses,
-      winRate: Math.round(winRate * 1000) / 1000
-    };
+    if (total > 0) {
+      currentLayerStats[id] = {
+        wins,
+        losses,
+        winRate: Math.round(winRate * 1000) / 1000
+      };
+    }
 
     // Raw proportional weight relative to default
     const baseWeight = DEFAULT_UNIFIED_LAYER_WEIGHTS[id];
@@ -1213,7 +1316,8 @@ export function recalculateUnifiedLayerWeights(): Record<UnifiedLayerId, number>
       updatedAt: new Date().toISOString(),
       totalTrades: layerTradeHistory.length,
       weights: currentUnifiedWeights,
-      stats: currentLayerStats
+      stats: currentLayerStats,
+      recentHistory: layerTradeHistory.slice(-200)
     };
     fs.writeFileSync(UNIFIED_WEIGHTS_FILE, JSON.stringify(payload, null, 2), "utf-8");
   } catch (err: any) {
@@ -1283,7 +1387,8 @@ export function resetUnifiedLayerWeights(): void {
       updatedAt: new Date().toISOString(),
       totalTrades: 0,
       weights: currentUnifiedWeights,
-      stats: currentLayerStats
+      stats: currentLayerStats,
+      recentHistory: []
     };
     fs.writeFileSync(UNIFIED_WEIGHTS_FILE, JSON.stringify(payload, null, 2), "utf-8");
   } catch {}

@@ -437,10 +437,7 @@ class PropDeskForegroundRenderer implements IPrimitivePaneRenderer {
 
       // 4. ADR-бейдж в углу
       if (opts.showPropAdr && context.adr) {
-        const adr = context.adr;
-        const color = adr.usedPct > 85 ? "#ef4444" : adr.usedPct >= 70 ? "#f59e0b" : "#94a3b8";
-        const bg = adr.usedPct > 85 ? "rgba(239, 68, 68, 0.85)" : adr.usedPct >= 70 ? "rgba(245, 158, 11, 0.85)" : "rgba(30, 41, 59, 0.80)";
-        const txt = `ADR: ${adr.usedPct}% (${adr.todayRange}/${adr.adr14} п.) ${adr.usedPct >= 85 ? "⚠️" : ""}`;
+        const { txt, bg } = formatPropOverlayAdrBadge(context.adr);
 
         drawPropBadge(
           ctx,
@@ -608,3 +605,30 @@ export class PropDeskOverlayPrimitive implements ISeriesPrimitive<Time> {
     }
   }
 }
+
+export function formatPropOverlayAdrBadge(
+  adr?: { available?: boolean; adr14?: number | null; todayRange?: number; usedPct?: number | null } | null
+): { txt: string; bg: string } {
+  const adrAvailable = Boolean(
+    adr &&
+    adr.available &&
+    adr.usedPct !== null &&
+    adr.usedPct !== undefined &&
+    adr.adr14 !== null &&
+    adr.adr14 !== undefined &&
+    Number.isFinite(adr.usedPct) &&
+    Number.isFinite(adr.adr14)
+  );
+  const bg = adrAvailable
+    ? ((adr!.usedPct as number) > 85
+        ? "rgba(239, 68, 68, 0.85)"
+        : (adr!.usedPct as number) >= 70
+        ? "rgba(245, 158, 11, 0.85)"
+        : "rgba(30, 41, 59, 0.80)")
+    : "rgba(30, 41, 59, 0.85)";
+  const txt = adrAvailable
+    ? `ADR: ${adr!.usedPct}% (${adr!.todayRange}/${adr!.adr14} п.) ${(adr!.usedPct as number) >= 85 ? "⚠️" : ""}`
+    : "ADR н/д";
+  return { txt, bg };
+}
+
