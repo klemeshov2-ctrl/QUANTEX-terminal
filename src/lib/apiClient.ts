@@ -57,8 +57,6 @@ export function getAuthHeaders(): Record<string, string> {
     headers["Authorization"] = `Bearer ${token}`;
     headers["x-auth-token"] = token;
   }
-  // Admin fallback header guarantees settings and user creation never lock out
-  headers["x-admin-password"] = "AdminQuantex2026!SecureKey";
   return headers;
 }
 
@@ -96,7 +94,6 @@ export async function apiFetch<T = any>(
     if (token) {
       reqHeaders["Authorization"] = `Bearer ${token}`;
     }
-    reqHeaders["x-admin-password"] = "AdminQuantex2026!SecureKey";
   }
 
   const response = await fetch(requestUrl, {

@@ -11,7 +11,7 @@ import {
   clearGexEngineCache,
   findCallAndPutWalls,
   computeMaxPainWithRange,
-  computeZeroGammaFlip,
+  computeZeroGammaFlipWithMeta,
   roundToDecimals
 } from "./gexEngine";
 import {
@@ -267,8 +267,40 @@ export function getStabilizerMigrationLog(asset?: string, horizon?: ExpiryHorizo
 
 // In-memory cache of stabilized GEX states by `${asset}_${horizon}`
 const stabilizedCache = new Map<string, StabilizedGexRecord>();
-// Incremental strike cache map: key -> Map<strike, GexStrikeData> for fast, low-overhead updates
-const incrementalStrikeCache = new Map<string, Map<number, any>>();
+// Incremental strike cache map with source isolation & TTL (24h + expiration)
+const STRIKE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+interface IncrementalStrikeEntry {
+  data: any;
+  updatedAt: number;
+  expirationMs?: number;
+}
+interface IncrementalStrikeBucket {
+  sourceKey: string;
+  isSynthetic: boolean;
+  strikes: Map<number, IncrementalStrikeEntry>;
+}
+const incrementalStrikeCache = new Map<string, IncrementalStrikeBucket>();
+
+function normalizeSourceIdentity(source?: string): string {
+  const s = (source || "unknown").split("•")[0].trim().toLowerCase();
+  return s || "unknown";
+}
+
+function parseExpirationMs(expStr?: string): number | undefined {
+  if (!expStr) return undefined;
+  const ms = Date.parse(expStr);
+  if (!Number.isFinite(ms)) return undefined;
+  // Считаем экспирацию валидной до конца суток UTC этой даты
+  return ms + 24 * 60 * 60 * 1000;
+}
+
+function clearIncrementalStrikeCacheForBaseKey(baseKey: string): void {
+  incrementalStrikeCache.delete(baseKey);
+  const prefix = `${baseKey}::`;
+  for (const k of Array.from(incrementalStrikeCache.keys())) {
+    if (k.startsWith(prefix)) incrementalStrikeCache.delete(k);
+  }
+}
 
 /**
  * Определяет часовой пояс основной биржи актива для точного расчета смены торговой сессии (EOD Roll):
@@ -345,6 +377,18 @@ export function enrichReportWithStandardLabels(report: GexMarketReport, spotPric
   const horizon = report.horizon || "WEEK";
   const expiry = getExpirySuffix(horizon);
 
+  if (report.unavailable || !Number.isFinite(spot) || spot <= 0) {
+    return {
+      ...report,
+      unavailable: true,
+      gexQuality: "unavailable",
+      stabilized: false,
+      outOfCorridor: false,
+      flipOutOfCorridor: false,
+      painOutOfCorridor: false
+    };
+  }
+
   const cwRoleInfo = getLevelRole("CALL_WALL", report.callWall, spot, horizon);
   const pwRoleInfo = getLevelRole("PUT_WALL", report.putWall, spot, horizon);
   const flipRoleInfo = getLevelRole("GAMMA_FLIP", report.gammaFlip, spot, horizon);
@@ -382,18 +426,30 @@ export function enrichReportWithStandardLabels(report: GexMarketReport, spotPric
 
   const freshWalls = report.strikes && report.strikes.length >= 2
     ? findCallAndPutWalls(report.strikes, safeSpot, 10, 2)
-    : { callWall: report.callWall, putWall: report.putWall };
+    : { callWall: report.callWall, putWall: report.putWall, wallMethod: report.wallMethod };
 
   const freshPain = report.strikes && report.strikes.length >= 2
     ? computeMaxPainWithRange(report.strikes, safeSpot, 10, 2, freshWalls.putWall, freshWalls.callWall)
-    : { maxPain: report.maxPain, maxPainRange: report.maxPainRange };
+    : { maxPain: report.maxPain, maxPainRange: report.maxPainRange, maxPainCorridor: report.maxPainCorridor };
 
-  const freshFlip = report.strikes && report.strikes.length >= 2
-    ? computeZeroGammaFlip(report.strikes, safeSpot, 10, 2, freshWalls.putWall, freshWalls.callWall)
-    : report.gammaFlip;
+  const freshFlipMeta = report.strikes && report.strikes.length >= 2
+    ? computeZeroGammaFlipWithMeta(report.strikes, safeSpot, 10, 2, freshWalls.putWall, freshWalls.callWall, {
+        isFutures: report.optionPricingModel === "black76",
+        dealerSignModel: report.dealerSignModel ?? "standard"
+      })
+    : { gammaFlip: report.gammaFlip, flipMethod: report.flipMethod };
+  const freshFlip = freshFlipMeta.gammaFlip;
+
+  const gexQuality = report.gexQuality ?? (
+    report.isSynthetic ? "synthetic" : report.isDataStale || report.lowConfidence ? "stale" : "live"
+  );
 
   return {
     ...report,
+    gexQuality,
+    maxPainCorridor: report.maxPainCorridor ?? freshPain.maxPainCorridor,
+    flipMethod: report.flipMethod ?? freshFlipMeta.flipMethod,
+    wallMethod: report.wallMethod ?? freshWalls.wallMethod,
     stabilized: true,
     outOfCorridor,
     flipOutOfCorridor,
@@ -466,6 +522,11 @@ export async function getStabilizedGexReport(
   // Получаем свежий отчет от базового движка (или переданный override)
   const freshReport = overrideFreshReport || (await getGexReportForAsset(asset, horizon));
 
+  if (freshReport.unavailable || !Number.isFinite(freshReport.spotPrice) || freshReport.spotPrice <= 0) {
+    clearIncrementalStrikeCacheForBaseKey(key);
+    return enrichReportWithStandardLabels(freshReport, spotPrice);
+  }
+
   // 0. Packet timestamp & out-of-order arrival validation
   if (cached && freshReport) {
     const freshTimestamp = freshReport.dataTimestamp || freshReport.timestamp;
@@ -482,20 +543,46 @@ export async function getStabilizedGexReport(
     }
   }
 
-  // Incremental strike cache integration: merge changed strikes and maintain complete profile
-  if (freshReport.strikes && freshReport.strikes.length > 0) {
-    let bookMap = incrementalStrikeCache.get(key);
-    if (!bookMap) {
-      bookMap = new Map();
-      incrementalStrikeCache.set(key, bookMap);
+  // Очистка кэша страйков при переходе с реального источника на синтетический
+  const sourceId = normalizeSourceIdentity(freshReport.source);
+  const strikeCacheKey = `${key}::${sourceId}`;
+  if (cached && !cached.report.isSynthetic && freshReport.isSynthetic) {
+    clearIncrementalStrikeCacheForBaseKey(key);
+  }
+
+  // Incremental strike cache integration: изоляция по источнику, TTL 24ч и удаление истёкших экспираций
+  if (freshReport.strikes && freshReport.strikes.length > 0 && !freshReport.isSynthetic) {
+    const expMs = parseExpirationMs(freshReport.expirationDate);
+    let bucket = incrementalStrikeCache.get(strikeCacheKey);
+    if (!bucket || bucket.isSynthetic !== Boolean(freshReport.isSynthetic)) {
+      bucket = {
+        sourceKey: sourceId,
+        isSynthetic: Boolean(freshReport.isSynthetic),
+        strikes: new Map()
+      };
+      incrementalStrikeCache.set(strikeCacheKey, bucket);
+    }
+    // Прунинг устаревших по времени (24ч) и истёкших по экспирации страйков
+    for (const [strikeVal, entry] of Array.from(bucket.strikes.entries())) {
+      const ageExceeded = now - entry.updatedAt > STRIKE_CACHE_TTL_MS;
+      const expiredByDate = entry.expirationMs !== undefined && now > entry.expirationMs;
+      if (ageExceeded || expiredByDate) {
+        bucket.strikes.delete(strikeVal);
+      }
     }
     for (const s of freshReport.strikes) {
       if (s && isFinite(s.strike) && s.strike > 0) {
-        bookMap.set(s.strike, { ...s });
+        bucket.strikes.set(s.strike, {
+          data: { ...s },
+          updatedAt: now,
+          expirationMs: expMs
+        });
       }
     }
-    if (freshReport.strikes.length < bookMap.size) {
-      freshReport.strikes = Array.from(bookMap.values()).sort((a, b) => a.strike - b.strike);
+    if (freshReport.strikes.length < bucket.strikes.size) {
+      freshReport.strikes = Array.from(bucket.strikes.values())
+        .map(e => e.data)
+        .sort((a, b) => a.strike - b.strike);
     }
   }
 
@@ -585,7 +672,10 @@ export async function getStabilizedGexReport(
     const rePain = computeMaxPainWithRange(freshReport.strikes, spotPrice, minStep, 2, newPw, newCw);
     newPain = rePain.maxPain;
     newPainRange = rePain.maxPainRange;
-    newFlip = computeZeroGammaFlip(freshReport.strikes, spotPrice, minStep, 2, newPw, newCw);
+    newFlip = computeZeroGammaFlipWithMeta(freshReport.strikes, spotPrice, minStep, 2, newPw, newCw, {
+      isFutures: freshReport.optionPricingModel === "black76",
+      dealerSignModel: freshReport.dealerSignModel ?? "standard"
+    }).gammaFlip;
   }
 
   const spot = spotPrice || freshReport.spotPrice;
@@ -1154,7 +1244,7 @@ export function resetStabilizedGexCache(
           freshValues: fresh
         });
         stabilizedCache.delete(k);
-        incrementalStrikeCache.delete(k);
+        clearIncrementalStrikeCacheForBaseKey(k);
         clearedAny = true;
       }
     }

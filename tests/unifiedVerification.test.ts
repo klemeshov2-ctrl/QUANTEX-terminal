@@ -34,6 +34,7 @@ import {
   getUnifiedLayerWeightsReport,
   resetUnifiedLayerWeights
 } from "../server/indicatorStatsEngine";
+import { registerSuite } from "./helpers/vitestCompat";
 
 function generateTestCandles(count: number, basePrice = 4000): CandleLike[] {
   const candles: CandleLike[] = [];
@@ -103,6 +104,7 @@ function generateHighConfluenceData() {
   candles[69].volume = 800;
 
   const gexReport = {
+    spotPrice: 4005,
     putWall: 3998,
     callWall: 4080,
     gammaFlip: 3990,
@@ -131,10 +133,10 @@ function generateTradeableData() {
 
 function generateMacroBlockedData() {
   const { candles, gexReport } = generateTradeableData();
-  // Время 16:30 МСК (13:30 UTC) -> окно макро-новости 08:30 ET
   const macroTime = new Date("2026-11-10T13:30:00Z").getTime();
   candles[candles.length - 1].time = macroTime;
-  return { candles, gexReport };
+  const economicEvents = [{ title: "US CPI m/m", importance: "HIGH", timestampMs: macroTime }];
+  return { candles, gexReport, economicEvents, macroTime };
 }
 
 async function runVerification() {
@@ -286,13 +288,15 @@ async function runVerification() {
     assert.strictEqual(tradeableRes.permission.state, "TRADEABLE", "При согласии моделей и S>=0.70 состояние TRADEABLE");
     console.log(`  ✓ TRADEABLE: Согласие моделей -> S=${tradeableRes.permission.score.toFixed(2)}, state=${tradeableRes.permission.state}`);
 
-    // 4.3.2. BLOCKED: Новостное макро-окно блокирует торговлю
+    // 4.3.2. BLOCKED: Реальное HIGH-событие в календаре блокирует торговлю
     clearUfeAntiFlickerCache();
-    const { candles: blockedCandles, gexReport: blockedGex } = generateMacroBlockedData();
+    const { candles: blockedCandles, gexReport: blockedGex, economicEvents: blockedEvents, macroTime } = generateMacroBlockedData();
     const blockedRes = computeUnifiedForecast({
       candles: blockedCandles,
       gexReport: blockedGex,
       schedule,
+      economicEvents: blockedEvents,
+      now: macroTime,
       adrPct: 40,
       adr: { available: true, adr14: 25, todayRange: 10, usedPct: 40 },
       symbol: "TEST_BLOCKED",
@@ -367,7 +371,9 @@ async function runVerification() {
 
     // 4.3.5. АНТИ-ФЛИКЕР: Защита от дребезга TRADEABLE <-> BLOCKED
     clearUfeAntiFlickerCache();
-    const t0 = 1700000000000;
+    const { candles: spikeCandles, gexReport: spikeGex, economicEvents: spikeEvents } = generateMacroBlockedData();
+    const tSpike = spikeEvents[0].timestampMs!;
+    const t0 = tSpike - 10_000;
     const sym = "TEST_FLICKER";
 
     // Опрос 1: стабильный сетап TRADEABLE
@@ -385,19 +391,19 @@ async function runVerification() {
     });
     assert.strictEqual(f1.permission.state, "TRADEABLE", "Опрос 1 инициализирует TRADEABLE");
 
-    // Опрос 2 (+10 сек): одиночный ложный спайк блокировки (новостное окно)
-    const { candles: spikeCandles, gexReport: spikeGex } = generateMacroBlockedData();
+    // Опрос 2 (+10 сек): одиночный ложный спайк блокировки (реальное HIGH событие в календаре)
     const f2 = computeUnifiedForecast({
       candles: spikeCandles,
       gexReport: spikeGex,
       schedule,
+      economicEvents: spikeEvents,
       adrPct: 40,
       adr: { available: true, adr14: 25, todayRange: 10, usedPct: 40 },
       symbol: sym,
       timeframe: "15m",
       currentPrice: 4022,
       legacyWave: { direction: "LONG", entry: 4005, sl: 3995, tp1: 4030, tp2: 4050 },
-      now: t0 + 10000
+      now: tSpike
     });
     // Анти-фликер ДОЛЖЕН удержать прежнее состояние на 1-м спайке
     assert.strictEqual(f2.permission.state, "TRADEABLE", "Анти-фликер должен удерживать TRADEABLE на 1-м ложном спайке");
@@ -407,13 +413,14 @@ async function runVerification() {
       candles: spikeCandles,
       gexReport: spikeGex,
       schedule,
+      economicEvents: spikeEvents,
       adrPct: 40,
       adr: { available: true, adr14: 25, todayRange: 10, usedPct: 40 },
       symbol: sym,
       timeframe: "15m",
       currentPrice: 4022,
       legacyWave: { direction: "LONG", entry: 4005, sl: 3995, tp1: 4030, tp2: 4050 },
-      now: t0 + 20000
+      now: tSpike + 10000
     });
     assert.strictEqual(f3.permission.state, "TRADEABLE", "Анти-фликер удерживает TRADEABLE на 2-м опросе");
 
@@ -422,13 +429,14 @@ async function runVerification() {
       candles: spikeCandles,
       gexReport: spikeGex,
       schedule,
+      economicEvents: spikeEvents,
       adrPct: 40,
       adr: { available: true, adr14: 25, todayRange: 10, usedPct: 40 },
       symbol: sym,
       timeframe: "15m",
       currentPrice: 4022,
       legacyWave: { direction: "LONG", entry: 4005, sl: 3995, tp1: 4030, tp2: 4050 },
-      now: t0 + 30000
+      now: tSpike + 20000
     });
     assert.strictEqual(f4.permission.state, "BLOCKED", "На 3-й последовательный опрос переход в BLOCKED подтверждается");
     console.log("  ✓ Анти-фликер подтвержден: 1-2 ложных опроса отфильтрованы, 3-й опрос переключил состояние");
@@ -473,7 +481,4 @@ async function runVerification() {
   console.log("═══════════════════════════════════════════════════════════════════\n");
 }
 
-runVerification().catch(err => {
-  console.error("❌ TEST SUITE FAILED:", err);
-  process.exit(1);
-});
+registerSuite("Верификация UFE v1 и адаптации весов (unifiedVerification)", runVerification);

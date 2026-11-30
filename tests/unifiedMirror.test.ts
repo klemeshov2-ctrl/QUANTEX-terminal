@@ -31,6 +31,7 @@ import {
   buildSeniorPropTraderSystemInstruction
 } from "../server/seniorPropTraderPrompt";
 import { signJwtToken } from "../server/middlewares/auth";
+import { registerSuite } from "./helpers/vitestCompat";
 
 function makeCandles(count: number, basePrice = 4000, daysSpan = 12): CandleLike[] {
   const candles: CandleLike[] = [];
@@ -121,16 +122,21 @@ async function runTests() {
   console.log("✅ Г4: Честный расчёт ADR (4 дня vs 12 дней) OK");
 
   // Г5. Управляемый стоп (managedSl) на стадиях ST0 -> TP1 -> TP2/TRAIL
+  // После этапа 3 нейтральная синусоида без перевеса слоёв честно даёт direction="NONE",
+  // поэтому для проверки прогрессии managedSl передаём согласованный направленный сценарий.
   clearUfeAntiFlickerCache();
-  const baseGex = { callWall: 4080, putWall: 3920, gammaFlip: 3990, maxPain: 4000, regime: "POSITIVE_GAMMA" };
+  const baseGex = { callWall: 4080, putWall: 3920, gammaFlip: 3960, maxPain: 4000, regime: "POSITIVE_GAMMA" };
+  const g5Wave = { direction: "LONG" as const, entry: 3970, sl: 3955, tp1: 3995, tp2: 4025, confidence: 82 };
   const st0 = computeUnifiedForecast({
     candles: candles80,
     symbol: "XAUUSD",
     timeframe: "15m",
     gexReport: baseGex,
+    legacyWave: g5Wave,
     stateProgressionOverride: { stage: "ST0", barsSinceEntry: 0 },
     now: Date.UTC(2026, 2, 18, 13, 0, 0)
   });
+  assert.strictEqual(st0.direction, "LONG", "Направленный сценарий Г5 должен дать LONG");
   assert.strictEqual(st0.managedSl, st0.sl, "На стадии ST0 managedSl === sl");
 
   clearUfeAntiFlickerCache();
@@ -139,6 +145,7 @@ async function runTests() {
     symbol: "XAUUSD",
     timeframe: "15m",
     gexReport: baseGex,
+    legacyWave: g5Wave,
     stateProgressionOverride: { stage: "TP1", barsSinceEntry: 5 },
     now: Date.UTC(2026, 2, 18, 13, 1, 0)
   });
@@ -154,6 +161,7 @@ async function runTests() {
     symbol: "XAUUSD",
     timeframe: "15m",
     gexReport: baseGex,
+    legacyWave: g5Wave,
     stateProgressionOverride: { stage: "TRAIL", barsSinceEntry: 12 },
     now: Date.UTC(2026, 2, 18, 13, 2, 0)
   });
@@ -167,6 +175,7 @@ async function runTests() {
     symbol: "XAUUSD",
     timeframe: "15m",
     gexReport: baseGex,
+    legacyWave: g5Wave,
     stateProgressionOverride: { stage: "EXPIRED", barsSinceEntry: 35 },
     now: Date.UTC(2026, 2, 18, 14, 0, 0)
   });
@@ -470,10 +479,6 @@ async function runTests() {
   }
 
   console.log("=== [QUANTEX] ВСЕ ТЕСТЫ unifiedMirror.test.ts ПРОЙДЕНЫ УСПЕШНО! ===");
-  process.exit(0);
 }
 
-runTests().catch(err => {
-  console.error("❌ Тест провален:", err);
-  process.exit(1);
-});
+registerSuite("Серверное зеркало и ИИ-аналитик (unifiedMirror)", runTests);

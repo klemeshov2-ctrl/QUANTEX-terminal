@@ -1,7 +1,9 @@
 import fs from "fs";
 import path from "path";
+import { resolveBarOutcome } from "../src/lib/marketStructure";
+import { wilsonConfidenceInterval } from "./indicatorStatsEngine";
 
-export type ForecastStatus = "PENDING" | "WIN" | "LOSS" | "EXPIRED";
+export type ForecastStatus = "PENDING" | "WIN" | "LOSS" | "BE" | "EXPIRED";
 export type TradeDirection = "LONG" | "SHORT";
 export type ExpiryHorizonType = "DAILY_0DTE" | "WEEKLY" | "MONTHLY" | "QUARTERLY_WITCHING" | "REGULAR";
 
@@ -35,6 +37,7 @@ export interface AiForecastRecord {
   entryPrice: number;
   entryAggressive?: number;
   entryConservative?: number;
+  entryTriggered?: boolean;
   tp1: number;
   tp2: number;
   tp3?: number;
@@ -76,12 +79,19 @@ export interface AiLearnedRule {
 export interface AiLearningStats {
   totalForecasts: number;
   pendingCount: number;
+  n: number;
   winCount: number;
   lossCount: number;
+  beCount: number;
   expiredCount: number;
-  winRate: number; // e.g. 74.5%
+  winRate: number; // e.g. 74.5% (WIN vs LOSS)
+  wilsonLower: number;
+  wilsonUpper: number;
+  wilsonInterval: { lower: number; upper: number };
   profitFactor: number;
   averageR: number;
+  expectancyR: number;
+  maxDrawdownR: number;
   totalPnLPercent: number;
   scalperStats: {
     tp1Hits: number;
@@ -660,233 +670,259 @@ function applySelfLearningFromOutcome(fc: AiForecastRecord): void {
   }
 }
 
-/**
- * Background outcome evaluator: checks pending forecasts against live prices
- */
-export function evaluateForecastOutcomes(
-  priceMap: Record<string, { currentPrice: number; high?: number; low?: number; bars?: { timeMs: number; high: number; low: number }[] }>
-): {
-  updatedCount: number;
-  wins: number;
-  losses: number;
-} {
-  let updatedCount = 0;
-  let wins = 0;
-  let losses = 0;
-
-  const now = Date.now();
-  const timeMsk = new Intl.DateTimeFormat("ru-RU", {
+function formatMskTimeFromMs(tsMs: number): string {
+  return new Intl.DateTimeFormat("ru-RU", {
     timeZone: "Europe/Moscow",
     hour: "2-digit",
     minute: "2-digit",
     hour12: false
-  }).format(new Date());
+  }).format(new Date(tsMs));
+}
+
+/**
+ * Хронологический оценщик исходов прогнозов ИИ по закрытым барам после createdTimestamp
+ * с использованием общей консервативной функции resolveBarOutcome.
+ */
+export function evaluateForecastOutcomes(
+  priceMap: Record<
+    string,
+    {
+      currentPrice: number;
+      high?: number;
+      low?: number;
+      bars?: { timeMs: number; high: number; low: number; open?: number; close?: number; isClosed?: boolean }[];
+    }
+  >
+): {
+  updatedCount: number;
+  wins: number;
+  losses: number;
+  be: number;
+} {
+  let updatedCount = 0;
+  let wins = 0;
+  let losses = 0;
+  let be = 0;
+
+  const now = Date.now();
+  const timeMskNow = formatMskTimeFromMs(now);
 
   for (const fc of forecastJournal) {
     if (fc.status !== "PENDING") continue;
     if (!Number.isFinite(fc.tp1) || fc.tp1 <= 0 || !Number.isFinite(fc.sl) || fc.sl <= 0) continue;
 
-    // Check expiration: if pending for more than 48 hours without hitting TP or SL
-    if (now - fc.createdTimestamp > 48 * 60 * 60 * 1000) {
-      fc.status = "EXPIRED";
-      fc.exitTimestamp = now;
-      fc.exitTimeMsk = `${timeMsk} МСК`;
-      fc.outcomeNote = "Истек горизонт прогноза (48ч) без достижения TP или SL";
-      updatedCount++;
+    const priceInfo = priceMap[fc.ticker] || priceMap[fc.ticker.toUpperCase()];
+    const futureBars =
+      priceInfo && Array.isArray(priceInfo.bars)
+        ? priceInfo.bars
+            .filter(
+              (b) =>
+                b &&
+                Number.isFinite(b.timeMs) &&
+                b.timeMs > fc.createdTimestamp &&
+                b.isClosed !== false &&
+                Number.isFinite(b.high) &&
+                Number.isFinite(b.low)
+            )
+            .sort((a, b) => a.timeMs - b.timeMs)
+        : [];
+
+    // Без массива баров (только скаляр high/low) решение WIN/LOSS не принимаем — проверяем только 48ч тайм-аут
+    if (futureBars.length === 0) {
+      if (now - fc.createdTimestamp > 48 * 60 * 60 * 1000) {
+        fc.status = "EXPIRED";
+        fc.exitTimestamp = now;
+        fc.exitTimeMsk = `${timeMskNow} МСК`;
+        fc.outcomeNote = "Истек горизонт прогноза (48ч) без достижения TP или SL";
+        updatedCount++;
+      }
       continue;
     }
 
-    const priceInfo = priceMap[fc.ticker] || priceMap[fc.ticker.toUpperCase()];
-    if (!priceInfo || !priceInfo.currentPrice) continue;
+    const isLong = fc.direction === "LONG";
+    const entryCandidates = [fc.entryPrice, fc.entryAggressive, fc.entryConservative].filter(
+      (v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0
+    );
+    const entryMin = Math.min(...entryCandidates);
+    const entryMax = Math.max(...entryCandidates);
 
-    const curPrice = priceInfo.currentPrice;
-    let curHigh = priceInfo.bars ? curPrice : (priceInfo.high ?? curPrice);
-    let curLow = priceInfo.bars ? curPrice : (priceInfo.low ?? curPrice);
-    if (Array.isArray(priceInfo.bars) && priceInfo.bars.length > 0) {
-      for (const bar of priceInfo.bars) {
-        if (bar.timeMs >= fc.createdTimestamp) {
-          if (Number.isFinite(bar.high) && bar.high > curHigh) curHigh = bar.high;
-          if (Number.isFinite(bar.low) && bar.low < curLow) curLow = bar.low;
+    // Строжайший стоп среди sl и cancellationLevel
+    const hasValidCancel =
+      typeof fc.cancellationLevel === "number" &&
+      Number.isFinite(fc.cancellationLevel) &&
+      fc.cancellationLevel > 0 &&
+      (isLong ? fc.cancellationLevel < fc.entryPrice : fc.cancellationLevel > fc.entryPrice);
+    const cancelHitsBeforeSl =
+      hasValidCancel &&
+      (isLong ? fc.cancellationLevel! > fc.sl : fc.cancellationLevel! < fc.sl);
+    const effectiveStop = cancelHitsBeforeSl ? fc.cancellationLevel! : fc.sl;
+
+    const hasDistinctTp2 = isLong
+      ? Number.isFinite(fc.tp2) && fc.tp2 > fc.tp1 + 0.01
+      : Number.isFinite(fc.tp2) && fc.tp2 > 0 && fc.tp2 < fc.tp1 - 0.01;
+    const hasDistinctTp3 =
+      typeof fc.tp3 === "number" &&
+      Number.isFinite(fc.tp3) &&
+      fc.tp3 > 0 &&
+      (isLong
+        ? fc.tp3 > (hasDistinctTp2 ? fc.tp2 : fc.tp1) + 0.01
+        : fc.tp3 < (hasDistinctTp2 ? fc.tp2 : fc.tp1) - 0.01);
+
+    const risk = Math.max(0.1, Math.abs(fc.entryPrice - fc.sl));
+
+    for (const bar of futureBars) {
+      // 1. Вход фиксируется строго при касании зоны входа
+      if (!fc.entryTriggered) {
+        const touchedEntry = bar.low <= entryMax && bar.high >= entryMin;
+        if (!touchedEntry) {
+          const slBrokenPreEntry = isLong ? bar.low <= effectiveStop : bar.high >= effectiveStop;
+          const runawayToTp = isLong ? bar.high >= fc.tp1 : bar.low <= fc.tp1;
+          if (slBrokenPreEntry) {
+            fc.status = "EXPIRED";
+            fc.exitPrice = effectiveStop;
+            fc.exitTimestamp = bar.timeMs;
+            fc.exitTimeMsk = `${formatMskTimeFromMs(bar.timeMs)} МСК`;
+            fc.outcomeNote = "Сценарий отменён: уровень стопа/отмены пробит до активации точки входа";
+            updatedCount++;
+            break;
+          }
+          if (runawayToTp) {
+            fc.status = "EXPIRED";
+            fc.exitPrice = fc.tp1;
+            fc.exitTimestamp = bar.timeMs;
+            fc.exitTimeMsk = `${formatMskTimeFromMs(bar.timeMs)} МСК`;
+            fc.outcomeNote = "Недоход: цена достигла TP1 без активации зоны входа";
+            updatedCount++;
+            break;
+          }
+          continue;
         }
+        fc.entryTriggered = true;
+        updatedCount++;
+      }
+
+      // 2. После входа: на каждом баре стоп проверяется строго РАНЬШЕ целей через общую resolveBarOutcome
+      const outcome = resolveBarOutcome(
+        bar,
+        fc.direction,
+        effectiveStop,
+        fc.tp1,
+        hasDistinctTp2 ? fc.tp2 : null,
+        hasDistinctTp3 ? fc.tp3! : null
+      );
+
+      if (outcome.hitSl) {
+        const diff = isLong ? effectiveStop - fc.entryPrice : fc.entryPrice - effectiveStop;
+        const pnlPct = Math.round((diff / fc.entryPrice) * 10000) / 100;
+        const rawR = Math.round((diff / risk) * 100) / 100;
+        fc.exitPrice = effectiveStop;
+        fc.exitTimestamp = bar.timeMs;
+        fc.exitTimeMsk = `${formatMskTimeFromMs(bar.timeMs)} МСК`;
+        fc.pnlPercent = pnlPct;
+        fc.pnlR = cancelHitsBeforeSl ? rawR : -1.0;
+
+        if (Math.abs(fc.pnlR) < 0.1) {
+          fc.status = "BE";
+          fc.outcomeNote = `⚖️ Выход в безубытке BE (${pnlPct}%, ${fc.pnlR}R)`;
+          be++;
+        } else {
+          fc.status = "LOSS";
+          if (cancelHitsBeforeSl) {
+            fc.outcomeNote = `⚠️ Сработал ключевой уровень отмены сценария (${pnlPct}%, ${fc.pnlR}R)`;
+            fc.mistakePattern = "Пробой уровня инвалидации сценария";
+            fc.lessonLearned = "Структура сломана досрочно на ключевом барьере; выход без пересиживания.";
+          } else {
+            fc.outcomeNote = `❌ Сработал защитный стоп-лосс SL (${pnlPct}%, -1.0R)`;
+            if (isLong) {
+              if (fc.isExpiryDay) {
+                fc.mistakePattern = "Ложный пробой в день экспирации (Pinning Risk)";
+                fc.lessonLearned = "В дни экспирации (пятница/понедельник) дилеры охотятся за стопами у очевидных экстремумов. Необходимо закладывать фильтр закрытия 15м бара и не входить на хаях.";
+              } else if (fc.gexRegime === "NEGATIVE_GAMMA") {
+                fc.mistakePattern = "Вход против ускорения дилеров (-GAMMA)";
+                fc.lessonLearned = "При отрицательной гамме лонги сбиваются каскадом маржин-коллов. Требуется дождаться перехода через Zero-Gamma Flip.";
+              } else {
+                fc.mistakePattern = "Свип ликвидности перед продолжением тренда";
+                fc.lessonLearned = "Стоп был размещен слишком близко к зоне свипа; рекомендуется использовать отступ +0.2% за локальный лоу.";
+              }
+            } else {
+              if (fc.isExpiryDay) {
+                fc.mistakePattern = "Шорт в день экспирации против гравитации Max Pain";
+                fc.lessonLearned = "В день экспирации цена притягивалась к Max Pain выше уровня входа. Не шортить ниже страйка максимальной боли.";
+              } else {
+                fc.mistakePattern = "Пробой верхней границы Call Wall";
+                fc.lessonLearned = "При сильном внешнем макро-драйвере Call Wall пробивается импульсом; необходим фильтр новостного фона.";
+              }
+            }
+          }
+          losses++;
+        }
+        updatedCount++;
+        break;
+      }
+
+      if (outcome.outcome === "WIN_TP3" && fc.tp3) {
+        const diff = Math.abs(fc.tp3 - fc.entryPrice);
+        fc.status = "WIN";
+        fc.winLevel = "TP3";
+        fc.exitPrice = fc.tp3;
+        fc.exitTimestamp = bar.timeMs;
+        fc.exitTimeMsk = `${formatMskTimeFromMs(bar.timeMs)} МСК`;
+        fc.pnlPercent = Math.round((diff / fc.entryPrice) * 10000) / 100;
+        fc.pnlR = Math.round((diff / risk) * 10) / 10;
+        fc.outcomeNote = `🚀 Максимальный тейк TP3 взят (+${fc.pnlPercent}%, +${fc.pnlR}R)`;
+        fc.lessonLearned = isLong
+          ? "Импульс полностью отработал максимальное расширение Фибоначчи и опционную цель."
+          : "Шорт отработал максимальное расширение импульса к дальней поддержке.";
+        updatedCount++;
+        wins++;
+        break;
+      }
+
+      if (outcome.outcome === "WIN_TP2") {
+        const diff = Math.abs(fc.tp2 - fc.entryPrice);
+        fc.status = "WIN";
+        fc.winLevel = "TP2";
+        fc.exitPrice = fc.tp2;
+        fc.exitTimestamp = bar.timeMs;
+        fc.exitTimeMsk = `${formatMskTimeFromMs(bar.timeMs)} МСК`;
+        fc.pnlPercent = Math.round((diff / fc.entryPrice) * 10000) / 100;
+        fc.pnlR = Math.round((diff / risk) * 10) / 10;
+        fc.outcomeNote = `🏆 Полная цель TP2 достигнута (+${fc.pnlPercent}%, +${fc.pnlR}R)`;
+        fc.lessonLearned = isLong
+          ? fc.isExpiryDay
+            ? "В день экспирации удержание лонга до TP2 отработало благодаря защите стены Put Wall."
+            : "Четкий вход от уровня ликвидности привел к взятию максимального таргета."
+          : "Шорт от Call Wall в режиме +GAMMA отработал образцово.";
+        updatedCount++;
+        wins++;
+        break;
+      }
+
+      if (outcome.outcome === "WIN_TP1") {
+        const diff = Math.abs(fc.tp1 - fc.entryPrice);
+        fc.status = "WIN";
+        fc.winLevel = "TP1";
+        fc.exitPrice = fc.tp1;
+        fc.exitTimestamp = bar.timeMs;
+        fc.exitTimeMsk = `${formatMskTimeFromMs(bar.timeMs)} МСК`;
+        fc.pnlPercent = Math.round((diff / fc.entryPrice) * 10000) / 100;
+        fc.pnlR = Math.round((diff / risk) * 10) / 10;
+        fc.outcomeNote = `🎯 Тейк-профит TP1 зафиксирован (+${fc.pnlPercent}%, +${fc.pnlR}R)`;
+        fc.lessonLearned = isLong
+          ? "Первая цель TP1 успешно забрана; позиция переведена в безубыток."
+          : "Шорт забрал первичную ликвидность на TP1.";
+        updatedCount++;
+        wins++;
+        break;
       }
     }
 
-    if (fc.direction === "LONG") {
-      // 1. Check TP3 (Moon target)
-      if (fc.tp3 && curHigh >= fc.tp3) {
-        fc.status = "WIN";
-        fc.winLevel = "TP3";
-        fc.exitPrice = fc.tp3;
-        fc.exitTimestamp = now;
-        fc.exitTimeMsk = `${timeMsk} МСК`;
-        const diff = fc.tp3 - fc.entryPrice;
-        fc.pnlPercent = Math.round((diff / fc.entryPrice) * 10000) / 100;
-        const risk = Math.max(0.1, fc.entryPrice - fc.sl);
-        fc.pnlR = Math.round((diff / risk) * 10) / 10;
-        fc.outcomeNote = `🚀 Максимальный тейк TP3 взят (+${fc.pnlPercent}%, +${fc.pnlR}R)`;
-        fc.lessonLearned = "Импульс полностью отработал максимальное расширение Фибоначчи и опционную цель.";
-        updatedCount++;
-        wins++;
-      }
-      // 2. Check TP2 (only when distinct from TP1)
-      else if (fc.tp2 > fc.tp1 + 0.01 && curHigh >= fc.tp2) {
-        fc.status = "WIN";
-        fc.winLevel = "TP2";
-        fc.exitPrice = fc.tp2;
-        fc.exitTimestamp = now;
-        fc.exitTimeMsk = `${timeMsk} МСК`;
-        const diff = fc.tp2 - fc.entryPrice;
-        fc.pnlPercent = Math.round((diff / fc.entryPrice) * 10000) / 100;
-        const risk = Math.max(0.1, fc.entryPrice - fc.sl);
-        fc.pnlR = Math.round((diff / risk) * 10) / 10;
-        fc.outcomeNote = `🏆 Полная цель TP2 достигнута (+${fc.pnlPercent}%, +${fc.pnlR}R)`;
-        fc.lessonLearned = fc.isExpiryDay
-          ? "В день экспирации удержание лонга до TP2 отработало благодаря защите стены Put Wall."
-          : "Четкий вход от уровня ликвидности привел к взятию максимального таргета.";
-        updatedCount++;
-        wins++;
-      }
-      // 3. Check TP1 (if not already hit TP2 or TP3)
-      else if (curHigh >= fc.tp1 && !fc.winLevel) {
-        fc.status = "WIN";
-        fc.winLevel = "TP1";
-        fc.exitPrice = fc.tp1;
-        fc.exitTimestamp = now;
-        fc.exitTimeMsk = `${timeMsk} МСК`;
-        const diff = fc.tp1 - fc.entryPrice;
-        fc.pnlPercent = Math.round((diff / fc.entryPrice) * 10000) / 100;
-        const risk = Math.max(0.1, fc.entryPrice - fc.sl);
-        fc.pnlR = Math.round((diff / risk) * 10) / 10;
-        fc.outcomeNote = `🎯 Тейк-профит TP1 зафиксирован (+${fc.pnlPercent}%, +${fc.pnlR}R)`;
-        fc.lessonLearned = "Первая цель TP1 успешно забрана; позиция переведена в безубыток.";
-        updatedCount++;
-        wins++;
-      }
-      // 4. Check Cancellation Level
-      else if (fc.cancellationLevel && curLow <= fc.cancellationLevel) {
-        fc.status = "LOSS";
-        fc.exitPrice = fc.cancellationLevel;
-        fc.exitTimestamp = now;
-        fc.exitTimeMsk = `${timeMsk} МСК`;
-        const diff = fc.cancellationLevel - fc.entryPrice;
-        fc.pnlPercent = Math.round((diff / fc.entryPrice) * 10000) / 100;
-        fc.pnlR = -1.0;
-        fc.outcomeNote = `⚠️ Сработал ключевой уровень отмены сценария (${fc.pnlPercent}%, -1.0R)`;
-        fc.mistakePattern = "Пробой уровня инвалидации сценария";
-        fc.lessonLearned = "Структура сломана досрочно на ключевом барьере; выход без пересиживания.";
-        updatedCount++;
-        losses++;
-      }
-      // 5. Check SL
-      else if (curLow <= fc.sl) {
-        fc.status = "LOSS";
-        fc.exitPrice = fc.sl;
-        fc.exitTimestamp = now;
-        fc.exitTimeMsk = `${timeMsk} МСК`;
-        const diff = fc.sl - fc.entryPrice;
-        fc.pnlPercent = Math.round((diff / fc.entryPrice) * 10000) / 100;
-        fc.pnlR = -1.0;
-        fc.outcomeNote = `❌ Сработал защитный стоп-лосс SL (${fc.pnlPercent}%, -1.0R)`;
-
-        // Self-learning automatic error classification
-        if (fc.isExpiryDay) {
-          fc.mistakePattern = "Ложный пробой в день экспирации (Pinning Risk)";
-          fc.lessonLearned = "В дни экспирации (пятница/понедельник) дилеры охотятся за стопами у очевидных экстремумов. Необходимо закладывать фильтр закрытия 15м бара и не входить на хаях.";
-        } else if (fc.gexRegime === "NEGATIVE_GAMMA") {
-          fc.mistakePattern = "Вход против ускорения дилеров (-GAMMA)";
-          fc.lessonLearned = "При отрицательной гамме лонги сбиваются каскадом маржин-коллов. Требуется дождаться перехода через Zero-Gamma Flip.";
-        } else {
-          fc.mistakePattern = "Свип ликвидности перед продолжением тренда";
-          fc.lessonLearned = "Стоп был размещен слишком близко к зоне свипа; рекомендуется использовать отступ +0.2% за локальный лоу.";
-        }
-        updatedCount++;
-        losses++;
-      }
-    } else if (fc.direction === "SHORT") {
-      // 1. Check TP3 (Moon target)
-      if (fc.tp3 && curLow <= fc.tp3) {
-        fc.status = "WIN";
-        fc.winLevel = "TP3";
-        fc.exitPrice = fc.tp3;
-        fc.exitTimestamp = now;
-        fc.exitTimeMsk = `${timeMsk} МСК`;
-        const diff = fc.entryPrice - fc.tp3;
-        fc.pnlPercent = Math.round((diff / fc.entryPrice) * 10000) / 100;
-        const risk = Math.max(0.1, fc.sl - fc.entryPrice);
-        fc.pnlR = Math.round((diff / risk) * 10) / 10;
-        fc.outcomeNote = `🚀 Максимальный тейк TP3 взят (+${fc.pnlPercent}%, +${fc.pnlR}R)`;
-        fc.lessonLearned = "Шорт отработал максимальное расширение импульса к дальней поддержке.";
-        updatedCount++;
-        wins++;
-      }
-      // 2. Check TP2 (only when distinct from TP1)
-      else if (fc.tp2 > 0 && fc.tp2 < fc.tp1 - 0.01 && curLow <= fc.tp2) {
-        fc.status = "WIN";
-        fc.winLevel = "TP2";
-        fc.exitPrice = fc.tp2;
-        fc.exitTimestamp = now;
-        fc.exitTimeMsk = `${timeMsk} МСК`;
-        const diff = fc.entryPrice - fc.tp2;
-        fc.pnlPercent = Math.round((diff / fc.entryPrice) * 10000) / 100;
-        const risk = Math.max(0.1, fc.sl - fc.entryPrice);
-        fc.pnlR = Math.round((diff / risk) * 10) / 10;
-        fc.outcomeNote = `🏆 Полная цель TP2 достигнута (+${fc.pnlPercent}%, +${fc.pnlR}R)`;
-        fc.lessonLearned = "Шорт от Call Wall в режиме +GAMMA отработал образцово.";
-        updatedCount++;
-        wins++;
-      }
-      // 3. Check TP1
-      else if (curLow <= fc.tp1 && !fc.winLevel) {
-        fc.status = "WIN";
-        fc.winLevel = "TP1";
-        fc.exitPrice = fc.tp1;
-        fc.exitTimestamp = now;
-        fc.exitTimeMsk = `${timeMsk} МСК`;
-        const diff = fc.entryPrice - fc.tp1;
-        fc.pnlPercent = Math.round((diff / fc.entryPrice) * 10000) / 100;
-        const risk = Math.max(0.1, fc.sl - fc.entryPrice);
-        fc.pnlR = Math.round((diff / risk) * 10) / 10;
-        fc.outcomeNote = `🎯 Тейк-профит TP1 зафиксирован (+${fc.pnlPercent}%, +${fc.pnlR}R)`;
-        fc.lessonLearned = "Шорт забрал первичную ликвидность на TP1.";
-        updatedCount++;
-        wins++;
-      }
-      // 4. Check Cancellation Level
-      else if (fc.cancellationLevel && curHigh >= fc.cancellationLevel) {
-        fc.status = "LOSS";
-        fc.exitPrice = fc.cancellationLevel;
-        fc.exitTimestamp = now;
-        fc.exitTimeMsk = `${timeMsk} МСК`;
-        const diff = fc.entryPrice - fc.cancellationLevel;
-        fc.pnlPercent = Math.round((diff / fc.entryPrice) * 10000) / 100;
-        fc.pnlR = -1.0;
-        fc.outcomeNote = `⚠️ Сработал ключевой уровень отмены сценария (${fc.pnlPercent}%, -1.0R)`;
-        fc.mistakePattern = "Пробой уровня инвалидации сценария";
-        fc.lessonLearned = "Шорт инвалидирован пробоем ключевого рубежа; защитный выход исполнен.";
-        updatedCount++;
-        losses++;
-      }
-      // 5. Check SL
-      else if (curHigh >= fc.sl) {
-        fc.status = "LOSS";
-        fc.exitPrice = fc.sl;
-        fc.exitTimestamp = now;
-        fc.exitTimeMsk = `${timeMsk} МСК`;
-        const diff = fc.entryPrice - fc.sl;
-        fc.pnlPercent = Math.round((diff / fc.entryPrice) * 10000) / 100;
-        fc.pnlR = -1.0;
-        fc.outcomeNote = `❌ Сработал защитный стоп-лосс SL (${fc.pnlPercent}%, -1.0R)`;
-
-        if (fc.isExpiryDay) {
-          fc.mistakePattern = "Шорт в день экспирации против гравитации Max Pain";
-          fc.lessonLearned = "В день экспирации цена притягивалась к Max Pain выше уровня входа. Не шортить ниже страйка максимальной боли.";
-        } else {
-          fc.mistakePattern = "Пробой верхней границы Call Wall";
-          fc.lessonLearned = "При сильном внешнем макро-драйвере Call Wall пробивается импульсом; необходим фильтр новостного фона.";
-        }
-        updatedCount++;
-        losses++;
-      }
+    if (fc.status === "PENDING" && now - fc.createdTimestamp > 48 * 60 * 60 * 1000) {
+      fc.status = "EXPIRED";
+      fc.exitTimestamp = now;
+      fc.exitTimeMsk = `${timeMskNow} МСК`;
+      fc.outcomeNote = "Истек горизонт прогноза (48ч) без достижения TP или SL";
+      updatedCount++;
     }
 
     if (fc.status === "WIN" || fc.status === "LOSS") {
@@ -898,7 +934,7 @@ export function evaluateForecastOutcomes(
     persistForecastJournal();
   }
 
-  return { updatedCount, wins, losses };
+  return { updatedCount, wins, losses, be };
 }
 
 /**
@@ -909,13 +945,16 @@ export function computeAiLearningStats(): AiLearningStats {
   const pendingCount = forecastJournal.filter(f => f.status === "PENDING").length;
   const winCount = forecastJournal.filter(f => f.status === "WIN").length;
   const lossCount = forecastJournal.filter(f => f.status === "LOSS").length;
+  const beCount = forecastJournal.filter(f => f.status === "BE").length;
   const expiredCount = forecastJournal.filter(f => f.status === "EXPIRED").length;
 
   const resolvedCount = winCount + lossCount;
+  const closedCount = winCount + lossCount + beCount;
   const winRate = resolvedCount > 0 ? Math.round((winCount / resolvedCount) * 1000) / 10 : 0;
+  const wilson = wilsonConfidenceInterval(winCount, resolvedCount);
 
   const totalPnLPercent = Math.round(
-    forecastJournal.filter(f => f.status === "WIN" || f.status === "LOSS")
+    forecastJournal.filter(f => f.status === "WIN" || f.status === "LOSS" || f.status === "BE")
       .reduce((acc, f) => acc + (f.pnlPercent || 0), 0) * 100
   ) / 100;
 
@@ -927,9 +966,27 @@ export function computeAiLearningStats(): AiLearningStats {
   );
   const profitFactor = grossLosses > 0 ? Math.round((grossWins / grossLosses) * 100) / 100 : (grossWins > 0 ? 99 : 0);
 
-  const totalR = forecastJournal.filter(f => f.status === "WIN" || f.status === "LOSS")
+  const closedTrades = forecastJournal.filter(f => f.status === "WIN" || f.status === "LOSS" || f.status === "BE");
+  const totalRAll = closedTrades.reduce((acc, f) => acc + (f.pnlR || 0), 0);
+  const totalRWinLoss = forecastJournal
+    .filter(f => f.status === "WIN" || f.status === "LOSS")
     .reduce((acc, f) => acc + (f.pnlR || 0), 0);
-  const averageR = resolvedCount > 0 ? Math.round((totalR / resolvedCount) * 10) / 10 : 0;
+  const averageR = resolvedCount > 0 ? Math.round((totalRWinLoss / resolvedCount) * 100) / 100 : 0;
+  const expectancyR = closedCount > 0 ? Math.round((totalRAll / closedCount) * 1000) / 1000 : 0;
+
+  const curve = closedTrades
+    .map(f => ({ ts: f.exitTimestamp || f.createdTimestamp, r: f.pnlR || 0 }))
+    .sort((a, b) => a.ts - b.ts);
+  let eqR = 0;
+  let peakR = 0;
+  let maxDdR = 0;
+  for (const pt of curve) {
+    eqR += pt.r;
+    if (eqR > peakR) peakR = eqR;
+    const dd = peakR - eqR;
+    if (dd > maxDdR) maxDdR = dd;
+  }
+  const maxDrawdownR = Math.round(maxDdR * 100) / 100;
 
   // Expiry Day Breakdown (Friday vs Monday vs Regular)
   const fridayList = forecastJournal.filter(f => f.dayOfWeekRu.toLowerCase().includes("пятниц"));
@@ -1023,12 +1080,19 @@ export function computeAiLearningStats(): AiLearningStats {
   return {
     totalForecasts,
     pendingCount,
+    n: closedCount,
     winCount,
     lossCount,
+    beCount,
     expiredCount,
     winRate,
+    wilsonLower: wilson.lower,
+    wilsonUpper: wilson.upper,
+    wilsonInterval: wilson,
     profitFactor,
     averageR,
+    expectancyR,
+    maxDrawdownR,
     totalPnLPercent,
     scalperStats: {
       tp1Hits,

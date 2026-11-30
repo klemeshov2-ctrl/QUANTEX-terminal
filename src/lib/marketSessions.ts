@@ -407,3 +407,169 @@ export function getDeterministicPreNewsWarning(date: Date = new Date()): {
   }
   return null;
 }
+
+/**
+ * Нормализация времени свечи (секунды или миллисекунды -> миллисекунды).
+ */
+export function toMs(t: number): number {
+  if (!Number.isFinite(t) || t <= 0) return 0;
+  return t < 1e11 ? t * 1000 : t;
+}
+
+export type TradingDayAssetClass = "COMEX_FX" | "MOEX" | "CRYPTO";
+
+export interface TradingDayRule {
+  assetClass: TradingDayAssetClass;
+  timeZone: string;
+  rolloverHour: number;
+  rolloverMinute: number;
+}
+
+/**
+ * Конфиг границ торгового дня по классу инструмента:
+ * - COMEX_FX (XAUUSD и форекс-подобные активы): 17:00 America/New_York (DST-aware)
+ * - MOEX: календарный день Europe/Moscow (00:00 МСК)
+ * - CRYPTO: календарный день UTC (00:00 UTC)
+ */
+export const TRADING_DAY_CONFIG: Record<TradingDayAssetClass, TradingDayRule> = {
+  COMEX_FX: {
+    assetClass: "COMEX_FX",
+    timeZone: "America/New_York",
+    rolloverHour: 17,
+    rolloverMinute: 0
+  },
+  MOEX: {
+    assetClass: "MOEX",
+    timeZone: "Europe/Moscow",
+    rolloverHour: 0,
+    rolloverMinute: 0
+  },
+  CRYPTO: {
+    assetClass: "CRYPTO",
+    timeZone: "UTC",
+    rolloverHour: 0,
+    rolloverMinute: 0
+  }
+};
+
+export function getTradingDayConfigForSymbol(symbol?: string): TradingDayRule {
+  const s = (symbol || "").toUpperCase().trim();
+  if (s && isMoexAsset(s)) return TRADING_DAY_CONFIG.MOEX;
+  if (s && isCryptoAsset(s) && !s.includes("XAU") && !s.includes("PAXG")) {
+    return TRADING_DAY_CONFIG.CRYPTO;
+  }
+  return TRADING_DAY_CONFIG.COMEX_FX;
+}
+
+const tzFormatterCache = new Map<string, Intl.DateTimeFormat>();
+
+function getTzParts(timeMs: number, timeZone: string): {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+} {
+  let fmt = tzFormatterCache.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23"
+    });
+    tzFormatterCache.set(timeZone, fmt);
+  }
+  const parts = fmt.formatToParts(new Date(timeMs));
+  let year = 1970;
+  let month = 1;
+  let day = 1;
+  let hour = 0;
+  let minute = 0;
+  for (const p of parts) {
+    if (p.type === "year") year = Number(p.value);
+    else if (p.type === "month") month = Number(p.value);
+    else if (p.type === "day") day = Number(p.value);
+    else if (p.type === "hour") hour = Number(p.value) % 24;
+    else if (p.type === "minute") minute = Number(p.value);
+  }
+  return { year, month, day, hour, minute };
+}
+
+function addDaysYmd(year: number, month: number, day: number, deltaDays: number): string {
+  const d = new Date(Date.UTC(year, month - 1, day + deltaDays));
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(d.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${dd}`;
+}
+
+/**
+ * Ключ торгового дня "YYYY-MM-DD" с учётом часового пояса и времени ролловера инструмента.
+ * Для XAUUSD / форекс-подобных активов: 17:00 America/New_York (с автоматическим учётом DST).
+ * Для MOEX: календарный день Europe/Moscow.
+ * Для крипты: календарный день UTC.
+ */
+export function getTradingDayKey(timeMsOrSec: number, symbol?: string): string {
+  const timeMs = toMs(timeMsOrSec);
+  if (!timeMs) return "1970-01-01";
+  const rule = getTradingDayConfigForSymbol(symbol);
+  const parts = getTzParts(timeMs, rule.timeZone);
+  const minsOfDay = parts.hour * 60 + parts.minute;
+  const rolloverMins = rule.rolloverHour * 60 + rule.rolloverMinute;
+  const shiftDay = rolloverMins > 0 && minsOfDay >= rolloverMins ? 1 : 0;
+  return addDaysYmd(parts.year, parts.month, parts.day, shiftDay);
+}
+
+/**
+ * UTC-время (в миллисекундах) начала торгового дня `dayKey` ("YYYY-MM-DD") для заданного символа.
+ */
+export function getTradingDayStartUtcMs(dayKey: string, symbol?: string): number {
+  const [yStr, mStr, dStr] = dayKey.split("-");
+  const y = Number(yStr);
+  const m = Number(mStr);
+  const d = Number(dStr);
+  if (!Number.isFinite(y) || !Number.isFinite(m) || !Number.isFinite(d)) return 0;
+
+  const rule = getTradingDayConfigForSymbol(symbol);
+  if (rule.assetClass === "CRYPTO") {
+    return Date.UTC(y, m - 1, d, 0, 0, 0, 0);
+  }
+  if (rule.assetClass === "MOEX") {
+    return Date.UTC(y, m - 1, d, 0, 0, 0, 0) - 3 * 3600_000;
+  }
+
+  // COMEX_FX: начало дня dayKey — это 17:00 America/New_York предыдущей календарной даты
+  const prevUtcAnchor = Date.UTC(y, m - 1, d - 1, 0, 0, 0, 0);
+  const targetLocalMs = Date.UTC(y, m - 1, d - 1, rule.rolloverHour, rule.rolloverMinute, 0, 0);
+  // Стартовая оценка смещения EST (-5h)
+  let guessUtc = targetLocalMs + 5 * 3600_000;
+  for (let iter = 0; iter < 3; iter++) {
+    const p = getTzParts(guessUtc, rule.timeZone);
+    const localAtGuess = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, 0, 0);
+    const diff = targetLocalMs - localAtGuess;
+    if (diff === 0) break;
+    guessUtc += diff;
+  }
+  return Number.isFinite(guessUtc) ? guessUtc : prevUtcAnchor + 22 * 3600_000;
+}
+
+/**
+ * Возвращает ключ торгового дня (с учётом ролловера инструмента) и минуты в МСК.
+ */
+export function getTimeInTradingZone(
+  time: number,
+  symbol?: string
+): { dayKey: string; mskMins: number } {
+  const timeMs = toMs(time);
+  const mskMs = timeMs + 3 * 3600 * 1000;
+  const d = new Date(mskMs);
+  return {
+    dayKey: getTradingDayKey(timeMs, symbol),
+    mskMins: d.getUTCHours() * 60 + d.getUTCMinutes()
+  };
+}
+

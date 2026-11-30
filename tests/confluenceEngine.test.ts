@@ -14,19 +14,22 @@ import {
   detectLiquidityPools,
   sixLayers,
   computeConfluenceSetup,
+  clearCllSetupStore,
   CandleLike
 } from "../src/lib/confluenceEngine";
 import { getSessionSchedule } from "../src/lib/marketSessions";
+import { registerSuite } from "./helpers/vitestCompat";
 
 function assert(condition: boolean, msg: string) {
   if (!condition) {
     console.error(`❌ FAIL: ${msg}`);
-    process.exit(1);
+    throw new Error(msg);
   } else {
     console.log(`✅ PASS: ${msg}`);
   }
 }
 
+registerSuite("Этап 3: Confluence Liquidity Ladder (CLL)", () => {
 console.log("=== RUNNING CONFLUENCE LIQUIDITY LADDER (CLL) TESTS ===");
 
 const testDate = new Date("2026-11-10T12:00:00Z"); // 15:00 MSK (London session active)
@@ -56,63 +59,44 @@ function createBaseCandles(count = 60, basePrice = 4000): CandleLike[] {
   console.log("\n--- Тест (а): Полный 6/6 Confluence (S=1.0, LONG) ---");
   const candles: CandleLike[] = [];
 
-  // 1. Initial bars forming an EQH target at 4050 (indices 10 & 25) and EQL at 3990 (indices 8 & 18)
-  for (let i = 0; i < 40; i++) {
+  // 1. Восходящая волновая структура с неснятым EQH (цель TP1) и свежим свипом EQL (бар 58)
+  for (let i = 0; i < 70; i++) {
+    let c = 4000;
+    if (i < 10) c = 3996 - i * 0.7;
+    else if (i < 20) c = 3989 + (i - 10) * 1.9;
+    else if (i < 32) c = 4008 - (i - 20) * 1.1;
+    else if (i < 38) c = 3995 + (i - 32) * 3.0;
+    else if (i < 44) c = 4013 - (i - 38) * 3.1;
+    else if (i < 50) c = 3995 + (i - 44) * 3.0;
+    else if (i < 58) c = 4013 - (i - 50) * 1.6;
+    else c = 3998 + (i - 58) * 0.25;
+
     candles.push({
       time: 1700000000000 + i * 900000,
-      open: 4000,
-      high: 4003,
-      low: 3996,
-      close: 4001,
-      volume: 200
+      open: c - 0.5,
+      high: c + 2.5,
+      low: c - 2.5,
+      close: c + 0.5,
+      volume: i >= 59 ? 1200 : (i >= 36 && i <= 52 ? 1100 : 300)
     });
   }
-  // EQL swing 1 at index 8 and swing 2 at index 18
-  candles[8].low = 3990.0;
-  candles[18].low = 3990.1;
+  candles[10].low = 3986.0;
+  candles[20].high = 4010.0;
+  candles[32].low = 3993.0;
+  candles[38].high = 4014.0;
+  candles[44].low = 3993.1;
+  candles[50].high = 4014.1;
 
-  // EQH swing 1 at index 10: high 4050
-  candles[10].high = 4050.0;
-  candles[10].open = 4040.0;
-  candles[10].close = 4045.0;
-  // EQH swing 2 at index 25: high 4050.20
-  candles[25].high = 4050.2;
-  candles[25].open = 4040.0;
-  candles[25].close = 4045.0;
-
-  // 2. Bar with EQL sweep at 3990 (index 30)
-  candles[30].low = 3985.0; // swept previous lows
-  candles[30].close = 3998.0;
-
-  // 3. Dense volume accumulation around 4000 (forming POC and VAL at ~4000)
-  for (let i = 40; i < 70; i++) {
-    const dist = Math.abs(4000 - (3998 + (i % 5)));
-    candles.push({
-      time: 1700000000000 + i * 900000,
-      open: 3998,
-      high: 4004,
-      low: 3996,
-      close: 4001,
-      volume: Math.round(500 + 1500 * Math.exp(-((dist * dist) / 50)))
-    });
-  }
-
-  // 4. Bullish absorption candle at index 68 (heavy volume, small body, long lower wick)
-  candles[68].open = 3998.0;
-  candles[68].high = 4003.0;
-  candles[68].low = 3990.0;
-  candles[68].close = 4000.5;
-  candles[68].volume = 4000;
-
-  // 5. Bullish OB candle at index 69
-  candles[69].open = 4000.5;
-  candles[69].high = 4006.0;
-  candles[69].low = 3999.0;
-  candles[69].close = 4005.0;
-  candles[69].volume = 800;
+  // Свежий свип EQL (бар 58, 11 баров от конца <= 20)
+  candles[58] = { ...candles[58], open: 3999, high: 4001, low: 3990.5, close: 3999.5, volume: 900 };
+  // Медвежья свеча OB + бычья свеча поглощения на индексе 68
+  candles[67] = { ...candles[67], open: 4000.5, high: 4001.5, low: 3998.5, close: 3999.0, volume: 800 };
+  candles[68] = { ...candles[68], open: 3999.0, high: 4003.0, low: 3996.5, close: 4001.5, volume: 4500 };
+  candles[69] = { ...candles[69], open: 4001.5, high: 4003.0, low: 3999.8, close: 4001.8, volume: 1200 };
 
   const gexReport = {
-    putWall: 3998,
+    spotPrice: 4001.8,
+    putWall: 3999,
     callWall: 4080,
     gammaFlip: 3990,
     regime: "+GAMMA (Mean Reversion)"
@@ -123,10 +107,10 @@ function createBaseCandles(count = 60, basePrice = 4000): CandleLike[] {
     gexReport,
     schedule,
     adrPct: 40,
-    currentPrice: 4002
+    currentPrice: 4001.8
   });
 
-  assert(setup.status === "ST1_ACTIVE" || setup.status === "ST0_PENDING", `Status is valid active/pending (got ${setup.status})`);
+  assert(setup.status === "ST1_ACTIVE" || setup.status === "ST0_PENDING", `Status is valid active/pending (got ${setup.status}, reason=${setup.expireReason})`);
   assert(setup.direction === "LONG", `Direction is LONG (got ${setup.direction})`);
   assert(setup.score >= 0.70, `Confluence Score S >= 0.70 (got ${setup.score})`);
   assert(setup.activeLayers.length >= 4, `Active layers >= 4 (got ${setup.activeLayers.length})`);
@@ -146,7 +130,7 @@ function createBaseCandles(count = 60, basePrice = 4000): CandleLike[] {
   const candles = createBaseCandles(40, 4000);
 
   // GEX wall far away, no absorption, no sweeps
-  const emptyGex = { putWall: 3500, callWall: 4500, gammaFlip: 3800 };
+  const emptyGex = { spotPrice: 4000, putWall: 3500, callWall: 4500, gammaFlip: 3800 };
 
   // Set time to quiet Asia hours where L6 is not active
   const nightDate = new Date("2026-11-10T01:00:00Z"); // 04:00 MSK (Asia, no killzone)
@@ -169,6 +153,7 @@ function createBaseCandles(count = 60, basePrice = 4000): CandleLike[] {
 // -------------------------------------------------------------
 {
   console.log("\n--- Тест (в): Защита стопа за EQL-пулом ---");
+  clearCllSetupStore("test_v");
   const candles = createBaseCandles(50, 4000);
 
   // Place EQL pool around 3995.0
@@ -180,6 +165,7 @@ function createBaseCandles(count = 60, basePrice = 4000): CandleLike[] {
   candles[49].close = 4006;
 
   const gexReport = {
+    spotPrice: 4005,
     putWall: 4002,
     callWall: 4060,
     gammaFlip: 3998,
@@ -204,41 +190,77 @@ function createBaseCandles(count = 60, basePrice = 4000): CandleLike[] {
 }
 
 // -------------------------------------------------------------
-// Тест (г): Тень за SL и возврат ≤ 2 баров → активируется B-SWEEP
+// Тест (г): Последовательное развитие без заглядывания в будущее (Этап 3.8):
+// Шаг 1: фиксация сетапа на баре lastIdx - 1 (setupBarTime)
+// Шаг 2: закрытие нового бара с тенью за SL и возвратом -> B-SWEEP
 // -------------------------------------------------------------
 {
   console.log("\n--- Тест (г): Активация B-SWEEP при ложном свипе стопа ---");
-  const candles = createBaseCandles(50, 4000);
-  candles[8].low = 3990;
-  candles[18].low = 3990.2;
+  clearCllSetupStore("test_g");
+  // Формируем объёмный баланс (POC ~4004, VAL ~4001) и свип EQL (3994 -> 3993.5) в пределах maxRiskAtr перед поглощением
+  const candles = createBaseCandles(50, 4003);
+  for (let i = 15; i < 38; i++) {
+    candles[i].volume = 1200;
+  }
+  candles[8].low = 3994;
+  candles[18].low = 3994.2;
+  candles[38].open = 4001;
+  candles[38].high = 4003;
+  candles[38].low = 3993.5; // свежий свип EQL за 10 баров до setupBarTime
+  candles[38].close = 4001;
+  candles[38].volume = 1400;
 
-  // Make an active setup, then last bar wicks past 3990 (tentative SL) but closes at 3997
+  for (let i = 39; i < 47; i++) {
+    candles[i].open = 4001;
+    candles[i].high = 4003;
+    candles[i].low = 3999;
+    candles[i].close = 4001;
+  }
+
   const lastIdx = candles.length - 1;
-  candles[lastIdx - 1].open = 4002;
-  candles[lastIdx - 1].high = 4004;
-  candles[lastIdx - 1].low = 3998;
-  candles[lastIdx - 1].close = 4001; // entry touch
+  candles[lastIdx - 2].open = 4001.5;
+  candles[lastIdx - 2].close = 3999.5;
+  candles[lastIdx - 2].low = 3998.5;
+  candles[lastIdx - 2].volume = 700;
+  candles[lastIdx - 1].open = 3999.5;
+  candles[lastIdx - 1].high = 4003.5;
+  candles[lastIdx - 1].low = 3997.5;
+  candles[lastIdx - 1].close = 4001.0; // вход и фиксация сетапа
+  candles[lastIdx - 1].volume = 3500;
 
-  // Sweep bar (1 bar ago): wicked deep, closed high
-  candles[lastIdx].open = 4001;
-  candles[lastIdx].high = 4003;
+  // Sweep bar (следующий закрытый бар после setupBarTime): касается входа, снимает SL и возвращается выше SL
+  candles[lastIdx].open = 4000.5;
+  candles[lastIdx].high = 4002.5;
   candles[lastIdx].low = 3986; // wick below SL
-  candles[lastIdx].close = 3997; // closed back inside
+  candles[lastIdx].close = 3999; // closed back inside above SL
 
   const gexReport = {
+    spotPrice: 4001,
     putWall: 4000,
     callWall: 4060,
     gammaFlip: 3992,
     regime: "+GAMMA"
   };
 
-  const setup = computeConfluenceSetup({
-    candles,
+  // Шаг 1: фиксируем сетап на закрытии бара lastIdx - 1
+  const initialSetup = computeConfluenceSetup({
+    candles: candles.slice(0, lastIdx),
     gexReport,
     schedule,
-    currentPrice: 3997
+    currentPrice: 4001,
+    cacheScope: "test_g"
   });
 
+  // Шаг 2: поступает следующий закрытый бар со снятием SL и возвратом
+  const setup = computeConfluenceSetup({
+    candles,
+    gexReport: { ...gexReport, spotPrice: 3997 },
+    schedule,
+    currentPrice: 3997,
+    cacheScope: "test_g"
+  });
+
+  assert(setup.entryMid === initialSetup.entryMid && setup.sl === initialSetup.sl, "Уровни сетапа зафиксированы и не перерисованы");
   assert(setup.planB !== null, "Plan B exists");
   if (setup.planB) {
     assert(setup.planB.type === "B-SWEEP", `Plan B type is B-SWEEP (got ${setup.planB.type})`);
@@ -247,35 +269,71 @@ function createBaseCandles(count = 60, basePrice = 4000): CandleLike[] {
 }
 
 // -------------------------------------------------------------
-// Тест (д): Цена ушла к TP1 без входа → B-MISS ретест-сетап
+// Тест (д): Последовательное развитие без look-ahead (Этап 3.8):
+// Шаг 1: фиксация сетапа до импульса (bar 33)
+// Шаг 2: цена уходит к TP1 на барах 34..49 без касания входа -> B-MISS / EXPIRED
 // -------------------------------------------------------------
 {
   console.log("\n--- Тест (д): Пропуск входа и уход к TP1 -> B-MISS ---");
-  const candles = createBaseCandles(50, 4000);
-  candles[8].low = 3990;
-  candles[18].low = 3990.2;
-  candles[25].low = 3986;
-  candles[25].close = 3999;
+  clearCllSetupStore("test_d");
+  const candles = createBaseCandles(50, 4003);
+  for (let i = 10; i < 25; i++) {
+    candles[i].volume = 1200;
+  }
+  candles[8].low = 3994;
+  candles[18].low = 3994.2;
+  candles[25].open = 4001;
+  candles[25].high = 4003;
+  candles[25].low = 3993.5;
+  candles[25].close = 4001;
+  for (let i = 26; i < 33; i++) {
+    candles[i].open = 4001;
+    candles[i].high = 4003;
+    candles[i].low = 3999;
+    candles[i].close = 4001;
+  }
+  candles[32].open = 4001.5;
+  candles[32].close = 3999.5;
+  candles[32].low = 3998.5;
+  candles[32].volume = 700;
+  candles[33].open = 3999.5;
+  candles[33].high = 4003.0;
+  candles[33].low = 3997.5;
+  candles[33].close = 4001.0;
+  candles[33].volume = 3500;
 
-  // Bars 34 to 49 run up without ever entering entry zone [3998..4002]
+  // Bars 34 to 49 run up without ever entering entry zone [3997..4002]
   for (let i = 34; i < 50; i++) {
+    candles[i].open = 4018;
     candles[i].low = 4015;
     candles[i].high = 4038;
     candles[i].close = 4035;
   }
 
   const gexReport = {
+    spotPrice: 4001,
     putWall: 4000,
     callWall: 4050,
     gammaFlip: 3995,
     regime: "+GAMMA"
   };
 
-  const setup = computeConfluenceSetup({
-    candles,
+  // Шаг 1: фиксируем сетап на баре 33 до ухода цены
+  computeConfluenceSetup({
+    candles: candles.slice(0, 34),
     gexReport,
     schedule,
-    currentPrice: 4035
+    currentPrice: 4002,
+    cacheScope: "test_d"
+  });
+
+  // Шаг 2: проверяем уход цены без входа на барах 34..49
+  const setup = computeConfluenceSetup({
+    candles,
+    gexReport: { ...gexReport, spotPrice: 4035 },
+    schedule,
+    currentPrice: 4035,
+    cacheScope: "test_d"
   });
 
   assert(setup.status === "EXPIRED" || setup.planB?.type === "B-MISS", `Setup is EXPIRED or Plan B is B-MISS (status=${setup.status}, planB=${setup.planB?.type})`);
@@ -286,9 +344,11 @@ function createBaseCandles(count = 60, basePrice = 4000): CandleLike[] {
 // -------------------------------------------------------------
 {
   console.log("\n--- Тест (е): ADR 90% -> Скальп-режим (TP2/TP3 скрыты) ---");
+  clearCllSetupStore("test_e");
   const candles = createBaseCandles(60, 4000);
 
   const gexReport = {
+    spotPrice: 4002,
     putWall: 3998,
     callWall: 4060,
     gammaFlip: 3995,
@@ -300,7 +360,8 @@ function createBaseCandles(count = 60, basePrice = 4000): CandleLike[] {
     gexReport,
     schedule,
     adrPct: 90, // ADR > 85%
-    currentPrice: 4002
+    currentPrice: 4002,
+    cacheScope: "test_e"
   });
 
   assert(setup.isScalpMode === true, "isScalpMode is true when ADR >= 85%");
@@ -313,3 +374,4 @@ function createBaseCandles(count = 60, basePrice = 4000): CandleLike[] {
 }
 
 console.log("\n🎉 ALL CONFLUENCE LIQUIDITY LADDER (CLL) TESTS PASSED SUCCESSFULLY!");
+});

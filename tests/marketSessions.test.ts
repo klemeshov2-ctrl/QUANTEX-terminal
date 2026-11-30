@@ -1,14 +1,16 @@
 import { getUsSeason, getUkSeason, getSessionSchedule } from "../src/lib/marketSessions";
+import { registerSuite } from "./helpers/vitestCompat";
 
 function assert(condition: boolean, msg: string) {
   if (!condition) {
     console.error(`❌ FAIL: ${msg}`);
-    process.exit(1);
+    throw new Error(msg);
   } else {
     console.log(`✅ PASS: ${msg}`);
   }
 }
 
+registerSuite("Этап 2: расписание торговых сессий (marketSessions)", () => {
 console.log("=== RUNNING MARKET SESSIONS TIME ENGINE TESTS ===");
 
 // 1. 2026-11-10 -> Winter season US and UK
@@ -71,3 +73,4 @@ console.log("=== RUNNING MARKET SESSIONS TIME ENGINE TESTS ===");
 }
 
 console.log("🎉 ALL MARKET SESSIONS TESTS PASSED SUCCESSFULLY!");
+});

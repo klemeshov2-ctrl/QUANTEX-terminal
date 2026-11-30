@@ -10,7 +10,22 @@
  * 6. Свинг-структура (HH/HL/LH/LL, BOS, тренд)
  */
 
-import { getSessionSchedule, SessionSchedule } from "../src/lib/marketSessions";
+import {
+  getSessionSchedule,
+  SessionSchedule,
+  toMs,
+  getTradingDayKey,
+  getTradingDayStartUtcMs,
+  getTimeInTradingZone,
+  getTradingDayConfigForSymbol
+} from "../src/lib/marketSessions";
+import {
+  computeVolumeProfile as sharedComputeVolumeProfile,
+  detectLiquidityPools as sharedDetectLiquidityPools,
+  computeStructureSwings as sharedComputeStructureSwings,
+  MARKET_STRUCTURE_CONFIG
+} from "../src/lib/marketStructure";
+export { toMs };
 
 export interface CandleLike {
   time: number;
@@ -111,126 +126,14 @@ export interface PropDeskContext {
 }
 
 /**
- * 1. Volume Profile (POC, VAH, VAL 70%)
+ * 1. Volume Profile (POC, VAH, VAL 70%) — единая реализация из src/lib/marketStructure.ts
  */
 export function computeVolumeProfile(
   candles: CandleLike[],
-  lookback: number = 200,
-  binsCount: number = 48
+  lookback: number = MARKET_STRUCTURE_CONFIG.vpDefaultLookback,
+  binsCount: number = MARKET_STRUCTURE_CONFIG.vpBinsPropContext
 ): VolumeProfileResult | null {
-  if (!candles || candles.length < 10) return null;
-
-  const slice = candles.slice(-lookback);
-  let minLow = Infinity;
-  let maxHigh = -Infinity;
-  let totalVolume = 0;
-
-  for (const c of slice) {
-    if (c.low < minLow) minLow = c.low;
-    if (c.high > maxHigh) maxHigh = c.high;
-    totalVolume += c.volume || 1;
-  }
-
-  if (!isFinite(minLow) || !isFinite(maxHigh) || maxHigh <= minLow || totalVolume <= 0) {
-    return null;
-  }
-
-  const binStep = (maxHigh - minLow) / binsCount;
-  const binVols = new Float64Array(binsCount);
-
-  for (const c of slice) {
-    const vol = c.volume || 1;
-    // Распределяем объем свечи по бинам, которые она перекрывает
-    const startIdx = Math.max(0, Math.min(binsCount - 1, Math.floor((c.low - minLow) / binStep)));
-    const endIdx = Math.max(0, Math.min(binsCount - 1, Math.floor((c.high - minLow) / binStep)));
-    const span = Math.max(1, endIdx - startIdx + 1);
-    const volPerBin = vol / span;
-
-    for (let i = startIdx; i <= endIdx; i++) {
-      binVols[i] += volPerBin;
-    }
-  }
-
-  // Находим POC (бино с максимальным объемом)
-  let maxBinIdx = 0;
-  let maxBinVol = -1;
-  for (let i = 0; i < binsCount; i++) {
-    if (binVols[i] > maxBinVol) {
-      maxBinVol = binVols[i];
-      maxBinIdx = i;
-    }
-  }
-
-  const poc = Number((minLow + (maxBinIdx + 0.5) * binStep).toFixed(2));
-  const pocVolumePct = Number(((maxBinVol / totalVolume) * 100).toFixed(1));
-
-  // Value Area (70% от общего объема, расширение от POC)
-  const targetVaVol = totalVolume * 0.7;
-  let vaVol = binVols[maxBinIdx];
-  let upIdx = maxBinIdx;
-  let downIdx = maxBinIdx;
-
-  while (vaVol < targetVaVol && (upIdx < binsCount - 1 || downIdx > 0)) {
-    const nextUpVol = upIdx < binsCount - 1 ? binVols[upIdx + 1] : -1;
-    const nextDownVol = downIdx > 0 ? binVols[downIdx - 1] : -1;
-
-    if (nextUpVol >= nextDownVol && nextUpVol >= 0) {
-      upIdx++;
-      vaVol += nextUpVol;
-    } else if (nextDownVol >= 0) {
-      downIdx--;
-      vaVol += nextDownVol;
-    } else {
-      break;
-    }
-  }
-
-  const vah = Number((minLow + (upIdx + 1) * binStep).toFixed(2));
-  const val = Number((minLow + downIdx * binStep).toFixed(2));
-
-  const bins = [];
-  for (let i = 0; i < binsCount; i++) {
-    bins.push({
-      price: Number((minLow + (i + 0.5) * binStep).toFixed(2)),
-      volume: Number(binVols[i].toFixed(1))
-    });
-  }
-
-  return {
-    poc,
-    vah,
-    val,
-    pocVolumePct,
-    totalVolume: Math.round(totalVolume),
-    bins
-  };
-}
-
-/**
- * Нормализация метки времени свечи (секунды или миллисекунды -> миллисекунды)
- */
-export function toMs(t: number): number {
-  if (!isFinite(t) || t <= 0) return 0;
-  return t < 1e11 ? t * 1000 : t;
-}
-
-/**
- * Вспомогательное получение времени в МСК (минуты от 00:00 и день YYYY-MM-DD)
- */
-function getMskTimeInfo(time: number): { dayKey: string; mskMins: number } {
-  const timeMs = toMs(time);
-  // MSK = UTC+3 круглый год
-  const mskMs = timeMs + 3 * 3600 * 1000;
-  const d = new Date(mskMs);
-  const y = d.getUTCFullYear();
-  const m = (d.getUTCMonth() + 1).toString().padStart(2, "0");
-  const day = d.getUTCDate().toString().padStart(2, "0");
-  const h = d.getUTCHours();
-  const mins = d.getUTCMinutes();
-  return {
-    dayKey: `${y}-${m}-${day}`,
-    mskMins: h * 60 + mins
-  };
+  return sharedComputeVolumeProfile(candles, lookback, binsCount);
 }
 
 /**
@@ -238,7 +141,8 @@ function getMskTimeInfo(time: number): { dayKey: string; mskMins: number } {
  */
 export function computeSessionLevels(
   candles: CandleLike[],
-  schedule: SessionSchedule
+  schedule: SessionSchedule,
+  symbol: string = "XAUUSD"
 ): SessionLevelsResult {
   if (!candles || candles.length === 0) {
     return {
@@ -265,10 +169,10 @@ export function computeSessionLevels(
   const nyStart = parseMskMins(schedule.usOpenMsk);
   const nyEnd = parseMskMins(schedule.usCloseMsk); // 00:00 = 1440 mins or 23:00 = 1380 mins
 
-  // Группируем по дням МСК для вычисления PDH / PDL
+  // Группируем по торговому дню инструмента для вычисления PDH / PDL
   const daysMap = new Map<string, { high: number; low: number; candles: CandleLike[] }>();
   for (const c of candles) {
-    const { dayKey } = getMskTimeInfo(c.time);
+    const { dayKey } = getTimeInTradingZone(c.time, symbol);
     let d = daysMap.get(dayKey);
     if (!d) {
       d = { high: -Infinity, low: Infinity, candles: [] };
@@ -297,7 +201,7 @@ export function computeSessionLevels(
     const sessionCandles: CandleLike[] = [];
 
     for (const c of sub) {
-      const { mskMins } = getMskTimeInfo(c.time);
+      const { mskMins } = getTimeInTradingZone(c.time, symbol);
       let inSession = false;
       if (endMin > startMin) {
         inSession = mskMins >= startMin && mskMins < endMin;
@@ -324,7 +228,7 @@ export function computeSessionLevels(
     }
 
     const lastCandle = [...candles].reverse().find(c => toMs(c.time) > 0) || candles[candles.length - 1];
-    const { mskMins: nowMins } = getMskTimeInfo(lastCandle.time);
+    const { mskMins: nowMins } = getTimeInTradingZone(lastCandle.time, symbol);
     let active = false;
     if (endMin > startMin) {
       active = nowMins >= startMin && nowMins < endMin;
@@ -357,155 +261,32 @@ export function computeSessionLevels(
 }
 
 /**
- * 3. Liquidity Pools (EQH, EQL, PDH, PDL, ASIA_H, ASIA_L, swept)
+ * 3. Liquidity Pools (EQH, EQL, PDH, PDL, ASIA_H, ASIA_L, swept) — единая реализация из src/lib/marketStructure.ts
  */
 export function detectLiquidityPools(
   candles: CandleLike[],
-  tolPct: number = 0.0008,
-  sessionLevels?: SessionLevelsResult | null
+  tolPct: number = MARKET_STRUCTURE_CONFIG.poolDefaultTolerance,
+  sessionLevels?: SessionLevelsResult | null,
+  symbol: string = "XAUUSD"
 ): LiquidityPool[] {
-  if (!candles || candles.length < 20) return [];
-
-  const pools: LiquidityPool[] = [];
-  const n = candles.length;
-
-  // Фракталы 5/5
-  const swingHighs: Array<{ price: number; idx: number; time: number }> = [];
-  const swingLows: Array<{ price: number; idx: number; time: number }> = [];
-
-  for (let i = 5; i < n - 5; i++) {
-    const cur = candles[i];
-    let isSh = true;
-    let isSl = true;
-
-    for (let k = 1; k <= 5; k++) {
-      if (candles[i - k].high >= cur.high || candles[i + k].high >= cur.high) isSh = false;
-      if (candles[i - k].low <= cur.low || candles[i + k].low <= cur.low) isSl = false;
-    }
-
-    if (isSh) swingHighs.push({ price: cur.high, idx: i, time: cur.time });
-    if (isSl) swingLows.push({ price: cur.low, idx: i, time: cur.time });
-  }
-
-  // Детекция EQH (Equal Highs)
-  for (let i = 0; i < swingHighs.length; i++) {
-    for (let j = i + 1; j < swingHighs.length; j++) {
-      const sh1 = swingHighs[i];
-      const sh2 = swingHighs[j];
-      const diff = Math.abs(sh1.price - sh2.price) / Math.max(sh1.price, sh2.price);
-      if (diff <= tolPct) {
-        const poolPrice = Number(((sh1.price + sh2.price) / 2).toFixed(2));
-        // Проверяем, снят ли пул последующими свечами
-        let swept = false;
-        let sweptTime: number | undefined;
-        for (let k = sh2.idx + 1; k < n; k++) {
-          if (candles[k].high > poolPrice) {
-            swept = true;
-            sweptTime = candles[k].time;
-            break;
-          }
-        }
-        pools.push({
-          id: `eqh-${sh1.time}-${sh2.time}`,
-          type: "EQH",
-          price: poolPrice,
-          swept,
-          formedTime: sh2.time,
-          sweptTime,
-          label: `⚡EQH ${poolPrice}`
-        });
-      }
-    }
-  }
-
-  // Детекция EQL (Equal Lows)
-  for (let i = 0; i < swingLows.length; i++) {
-    for (let j = i + 1; j < swingLows.length; j++) {
-      const sl1 = swingLows[i];
-      const sl2 = swingLows[j];
-      const diff = Math.abs(sl1.price - sl2.price) / Math.max(sl1.price, sl2.price);
-      if (diff <= tolPct) {
-        const poolPrice = Number(((sl1.price + sl2.price) / 2).toFixed(2));
-        let swept = false;
-        let sweptTime: number | undefined;
-        for (let k = sl2.idx + 1; k < n; k++) {
-          if (candles[k].low < poolPrice) {
-            swept = true;
-            sweptTime = candles[k].time;
-            break;
-          }
-        }
-        pools.push({
-          id: `eql-${sl1.time}-${sl2.time}`,
-          type: "EQL",
-          price: poolPrice,
-          swept,
-          formedTime: sl2.time,
-          sweptTime,
-          label: `⚡EQL ${poolPrice}`
-        });
-      }
-    }
-  }
-
-  // Добавляем сессионные пулы ликвидности
-  if (sessionLevels) {
-    const lastClose = candles[n - 1].close;
-
-    if (sessionLevels.pdh !== null) {
-      const p = sessionLevels.pdh;
-      const swept = candles.slice(-40).some(c => c.high > p);
-      pools.push({
-        id: `pdh-${p}`,
-        type: "PDH",
-        price: p,
-        swept,
-        formedTime: candles[0].time,
-        label: `⚡PDH ${p}`
-      });
-    }
-
-    if (sessionLevels.pdl !== null) {
-      const p = sessionLevels.pdl;
-      const swept = candles.slice(-40).some(c => c.low < p);
-      pools.push({
-        id: `pdl-${p}`,
-        type: "PDL",
-        price: p,
-        swept,
-        formedTime: candles[0].time,
-        label: `⚡PDL ${p}`
-      });
-    }
-
-    if (sessionLevels.asia?.high) {
-      const p = sessionLevels.asia.high;
-      const swept = candles.slice(-40).some(c => c.high > p);
-      pools.push({
-        id: `asia-h-${p}`,
-        type: "ASIA_H",
-        price: p,
-        swept,
-        formedTime: candles[0].time,
-        label: `⚡ASIA_H ${p}`
-      });
-    }
-
-    if (sessionLevels.asia?.low) {
-      const p = sessionLevels.asia.low;
-      const swept = candles.slice(-40).some(c => c.low < p);
-      pools.push({
-        id: `asia-l-${p}`,
-        type: "ASIA_L",
-        price: p,
-        swept,
-        formedTime: candles[0].time,
-        label: `⚡ASIA_L ${p}`
-      });
-    }
-  }
-
-  return pools;
+  const raw = sharedDetectLiquidityPools(candles, {
+    tolerance: tolPct,
+    fractalWidth: MARKET_STRUCTURE_CONFIG.fractalPropContextWidth,
+    symbol,
+    sessionLevels: sessionLevels || null,
+    maxAgeBars: MARKET_STRUCTURE_CONFIG.maxAgeBars,
+    sweepFreshBars: MARKET_STRUCTURE_CONFIG.sweepFreshBars,
+    maxPoolsOutput: MARKET_STRUCTURE_CONFIG.maxPoolsOutput
+  });
+  return raw.filter(
+    (p): p is LiquidityPool =>
+      p.type === "EQH" ||
+      p.type === "EQL" ||
+      p.type === "PDH" ||
+      p.type === "PDL" ||
+      p.type === "ASIA_H" ||
+      p.type === "ASIA_L"
+  );
 }
 
 /**
@@ -521,8 +302,8 @@ export function computeOrderFlow(candles: CandleLike[]): OrderFlowResult | null 
   for (let i = 0; i < n; i++) {
     const c = candles[i];
     const range = Math.max(0.0001, c.high - c.low);
-    // Синтетическая дельта свечи по соотношению верхнего и нижнего фитилей
-    const delta = (c.volume || 1) * (((c.close - c.low) - (c.high - c.close)) / range);
+    // Прокси-дельта свечи по положению закрытия (при отсутствии тиковых данных по сделкам)
+    const delta = (c.volume > 0 ? c.volume : 0) * (((c.close - c.low) - (c.high - c.close)) / range);
     barDeltas.push(delta);
     cvd += delta;
   }
@@ -546,15 +327,15 @@ export function computeOrderFlow(candles: CandleLike[]): OrderFlowResult | null 
   let deltaDivergence: "BULLISH" | "BEARISH" | "NONE" = "NONE";
   let divergenceDetails: string | undefined;
 
-  // Медвежья дивергенция: цена сделала Higher High (HH), а дельта сделала Lower High (LH)
+  // Медвежья дивергенция: цена сделала Higher High (HH), а прокси-дельта сделала Lower High (LH)
   if (maxPriceLast10 > maxPricePrev10 && maxDeltaLast10 < maxDeltaPrev10) {
     deltaDivergence = "BEARISH";
-    divergenceDetails = `Медвежья дивергенция: цена обновила хай (${maxPriceLast10.toFixed(2)} > ${maxPricePrev10.toFixed(2)}), но пик дельты затухает (${Math.round(maxDeltaLast10)} < ${Math.round(maxDeltaPrev10)}). Признак ложного пробоя и истощения покупателей.`;
+    divergenceDetails = `Медвежья дивергенция (прокси-дельта): цена обновила хай (${maxPriceLast10.toFixed(2)} > ${maxPricePrev10.toFixed(2)}), но пик прокси-дельты затухает (${Math.round(maxDeltaLast10)} < ${Math.round(maxDeltaPrev10)}).`;
   }
-  // Бычья дивергенция: цена сделала Lower Low (LL), а дельта сделала Higher Low (HL)
+  // Бычья дивергенция: цена сделала Lower Low (LL), а прокси-дельта сделала Higher Low (HL)
   else if (minPriceLast10 < minPricePrev10 && minDeltaLast10 > minDeltaPrev10) {
     deltaDivergence = "BULLISH";
-    divergenceDetails = `Бычья дивергенция: цена обновила лоу (${minPriceLast10.toFixed(2)} < ${minPricePrev10.toFixed(2)}), но дельта показала растущее дно (${Math.round(minDeltaLast10)} > ${Math.round(minDeltaPrev10)}). Признак скрытого лимитного набора.`;
+    divergenceDetails = `Бычья дивергенция (прокси-дельта): цена обновила лоу (${minPriceLast10.toFixed(2)} < ${minPricePrev10.toFixed(2)}), но прокси-дельта показала растущее дно (${Math.round(minDeltaLast10)} > ${Math.round(minDeltaPrev10)}).`;
   }
 
   // Детекция поглощения (Absorption):
@@ -593,18 +374,23 @@ export function computeOrderFlow(candles: CandleLike[]): OrderFlowResult | null 
 /**
  * 5. ADR (Average Daily Range 14 дней, used today, usedPct)
  */
-export function computeAdr(candles: CandleLike[]): AdrResult | null {
+export function computeAdr(candles: CandleLike[], symbol: string = "XAUUSD"): AdrResult | null {
   if (!candles || candles.length < 20) return null;
 
-  // Группируем по дням МСК
-  const daysMap = new Map<string, { high: number; low: number }>();
+  // Группируем по торговому дню с учётом символа и DST
+  const daysMap = new Map<string, { high: number; low: number; firstBarMs: number }>();
+  const timesMs: number[] = [];
   for (const c of candles) {
-    const { dayKey } = getMskTimeInfo(c.time);
+    const tMs = toMs(c.time);
+    if (tMs <= 0) continue;
+    timesMs.push(tMs);
+    const dayKey = getTradingDayKey(tMs, symbol);
     let d = daysMap.get(dayKey);
     if (!d) {
-      d = { high: -Infinity, low: Infinity };
+      d = { high: -Infinity, low: Infinity, firstBarMs: tMs };
       daysMap.set(dayKey, d);
     }
+    if (tMs < d.firstBarMs) d.firstBarMs = tMs;
     if (c.high > d.high) d.high = c.high;
     if (c.low < d.low) d.low = c.low;
   }
@@ -612,14 +398,38 @@ export function computeAdr(candles: CandleLike[]): AdrResult | null {
   const sortedDays = Array.from(daysMap.keys()).sort();
   if (sortedDays.length === 0) return null;
 
+  // Оценка шага баров (отличаем внутридневные окна от дневных свечей 1d)
+  const sortedTimes = timesMs.slice().sort((a, b) => a - b);
+  const deltas: number[] = [];
+  for (let i = 1; i < sortedTimes.length; i++) {
+    const dt = sortedTimes[i] - sortedTimes[i - 1];
+    if (dt > 0) deltas.push(dt);
+  }
+  deltas.sort((a, b) => a - b);
+  const medianStepMs = deltas.length > 0 ? deltas[Math.floor(deltas.length / 2)] : 0;
+
   const currentDayKey = sortedDays[sortedDays.length - 1];
   const currentDay = daysMap.get(currentDayKey)!;
   const todayRange = Number(Math.max(0, currentDay.high - currentDay.low).toFixed(2));
 
   // Предыдущие завершённые дни (без текущего незаконченного дня)
-  const prevDays = sortedDays.slice(0, sortedDays.length - 1);
+  let prevDays = sortedDays.slice(0, sortedDays.length - 1);
 
-  // Требуется строго >= 10 полных дневных корзин МСК; иначе adr.available = false, usedPct = null
+  // Для внутридневного окна исключаем первый неполный день, если его первая свеча началась заметно позже начала торгового дня
+  if (prevDays.length > 0 && medianStepMs > 0 && medianStepMs < 12 * 3600_000) {
+    const firstDayKey = prevDays[0];
+    const firstDayData = daysMap.get(firstDayKey);
+    const dayStartMs = getTradingDayStartUtcMs(firstDayKey, symbol);
+    const rule = getTradingDayConfigForSymbol(symbol);
+    // На MOEX основная торговля открывается с 07:00 МСК (+7 ч от 00:00 МСК)
+    const sessionOpenOffsetMs = rule.assetClass === "MOEX" ? 7 * 3600_000 : 0;
+    const toleranceMs = Math.max(medianStepMs * 1.5, 90 * 60_000);
+    if (firstDayData && dayStartMs > 0 && firstDayData.firstBarMs > dayStartMs + sessionOpenOffsetMs + toleranceMs) {
+      prevDays = prevDays.slice(1);
+    }
+  }
+
+  // Требуется строго >= 10 полных дневных корзин; иначе adr.available = false, usedPct = null
   if (prevDays.length < 10) {
     return {
       available: false,
@@ -658,85 +468,10 @@ export function computeAdr(candles: CandleLike[]): AdrResult | null {
 }
 
 /**
- * 6. Свинг-структура (HH/HL/LH/LL, BOS, тренд)
+ * 6. Свинг-структура (HH/HL/LH/LL, BOS, тренд) — единая реализация из src/lib/marketStructure.ts
  */
 export function computeStructureSwings(candles: CandleLike[], len: number = 5): StructureResult | null {
-  if (!candles || candles.length < len * 2 + 5) return null;
-
-  const n = candles.length;
-  const rawSwings: Array<{ time: number; price: number; isHigh: boolean }> = [];
-
-  for (let i = len; i < n - len; i++) {
-    const cur = candles[i];
-    let isHigh = true;
-    let isLow = true;
-
-    for (let k = 1; k <= len; k++) {
-      if (candles[i - k].high >= cur.high || candles[i + k].high >= cur.high) isHigh = false;
-      if (candles[i - k].low <= cur.low || candles[i + k].low <= cur.low) isLow = false;
-    }
-
-    if (isHigh) rawSwings.push({ time: cur.time, price: cur.high, isHigh: true });
-    else if (isLow) rawSwings.push({ time: cur.time, price: cur.low, isHigh: false });
-  }
-
-  if (rawSwings.length < 2) return null;
-
-  // Оставляем последние 6 свингов
-  const last6 = rawSwings.slice(-6);
-  const swings: StructureSwing[] = [];
-
-  for (let i = 0; i < last6.length; i++) {
-    const cur = last6[i];
-    // Ищем предыдущий свинг того же типа
-    let prevSame: { price: number } | null = null;
-    for (let j = i - 1; j >= 0; j--) {
-      if (last6[j].isHigh === cur.isHigh) {
-        prevSame = last6[j];
-        break;
-      }
-    }
-
-    let type: "HH" | "HL" | "LH" | "LL";
-    if (cur.isHigh) {
-      type = !prevSame || cur.price >= prevSame.price ? "HH" : "LH";
-    } else {
-      type = !prevSame || cur.price >= prevSame.price ? "HL" : "LL";
-    }
-
-    swings.push({
-      time: cur.time,
-      price: Number(cur.price.toFixed(2)),
-      type,
-      isHigh: cur.isHigh
-    });
-  }
-
-  // Оценка тренда по последним свингам
-  const highs = swings.filter(s => s.isHigh);
-  const lows = swings.filter(s => !s.isHigh);
-  let trend: "BULLISH" | "BEARISH" | "SIDEWAYS" = "SIDEWAYS";
-
-  const lastHigh = highs[highs.length - 1];
-  const lastLow = lows[lows.length - 1];
-
-  if (lastHigh?.type === "HH" && lastLow?.type === "HL") {
-    trend = "BULLISH";
-  } else if (lastHigh?.type === "LH" && lastLow?.type === "LL") {
-    trend = "BEARISH";
-  }
-
-  const lastBos = trend === "BULLISH"
-    ? `BOS ВВЕРХ (выше ${lastHigh?.price || ""})`
-    : trend === "BEARISH"
-    ? `BOS ВНИЗ (ниже ${lastLow?.price || ""})`
-    : null;
-
-  return {
-    swings,
-    trend,
-    lastBos
-  };
+  return sharedComputeStructureSwings(candles, len);
 }
 
 /**
@@ -782,6 +517,16 @@ export function buildPropContext(
 
   const schedule = scheduleOverride || getSessionSchedule(date);
 
+  const usableGexReport =
+    gexReport &&
+    !gexReport.isSynthetic &&
+    !gexReport.isDataStale &&
+    !gexReport.lowConfidence &&
+    !gexReport.unavailable &&
+    Number(gexReport.spotPrice) > 0
+      ? gexReport
+      : null;
+
   if (!candles || candles.length < 50) {
     return {
       available: false,
@@ -796,15 +541,16 @@ export function buildPropContext(
       orderFlow: null,
       adr: null,
       structure: null,
-      gex: gexReport
+      gex: usableGexReport
     };
   }
 
+  const effSymbol = symbol || "XAUUSD";
   const volumeProfile = computeVolumeProfile(candles);
-  const sessionLevels = computeSessionLevels(candles, schedule);
-  const liquidityPools = detectLiquidityPools(candles, 0.0008, sessionLevels);
+  const sessionLevels = computeSessionLevels(candles, schedule, effSymbol);
+  const liquidityPools = detectLiquidityPools(candles, MARKET_STRUCTURE_CONFIG.poolDefaultTolerance, sessionLevels, effSymbol);
   const orderFlow = computeOrderFlow(candles);
-  const adr = computeAdr(candles);
+  const adr = computeAdr(candles, effSymbol);
   const structure = computeStructureSwings(candles, 5);
 
   return {
@@ -819,6 +565,6 @@ export function buildPropContext(
     orderFlow,
     adr,
     structure,
-    gex: gexReport
+    gex: usableGexReport
   };
 }

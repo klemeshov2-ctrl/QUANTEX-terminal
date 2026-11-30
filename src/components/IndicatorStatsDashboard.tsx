@@ -36,7 +36,17 @@ export interface UnifiedLayerWeightsReport {
   updatedAt: string;
   totalTrades: number;
   weights: Record<string, number>;
-  stats: Record<string, { wins: number; losses: number; winRate: number }>;
+  stats: Record<string, {
+    wins: number;
+    losses: number;
+    n?: number;
+    winRate: number;
+    smoothedWinRate?: number;
+    baselineP0?: number;
+    marginalDelta?: number | null;
+    weightFrozen?: boolean;
+    attributionNote?: string;
+  }>;
 }
 
 export type IndicatorSetupStatus =
@@ -46,6 +56,7 @@ export type IndicatorSetupStatus =
   | "WIN_TP2"
   | "WIN_TP3"
   | "WIN_TRAILING"
+  | "BE"
   | "LOSS_SL"
   | "NOT_TRIGGERED"
   | "MISSED_ENTRY"
@@ -91,13 +102,21 @@ export interface IndicatorSetupItem {
 export interface IndicatorOverallStats {
   totalSetups: number;
   activePending: number;
+  n?: number;
+  winLossN?: number;
   totalWins: number;
   totalLosses: number;
+  totalBe?: number;
   totalNotTriggered: number;
   totalExpired: number;
   winRate: number;
+  wilsonLower?: number;
+  wilsonUpper?: number;
+  wilsonInterval?: { lower: number; upper: number };
   profitFactor: number;
   avgRMultiple: number;
+  expectancyR?: number;
+  maxDrawdownR?: number;
   totalPnLPercent: number;
   maxConsecutiveWins: number;
   maxConsecutiveLosses: number;
@@ -268,8 +287,9 @@ export const IndicatorStatsDashboard: React.FC<IndicatorStatsDashboardProps> = (
     if (filterTicker !== "ALL" && s.ticker !== filterTicker) return false;
     if (filterStatus !== "ALL") {
       if (filterStatus === "WIN" && !s.status.startsWith("WIN")) return false;
+      if (filterStatus === "BE" && s.status !== "BE") return false;
       if (filterStatus === "LOSS" && s.status !== "LOSS_SL") return false;
-      if (filterStatus === "PENDING" && s.status !== "PENDING") return false;
+      if (filterStatus === "PENDING" && s.status !== "PENDING" && s.status !== "ACTIVE") return false;
       if (filterStatus === "NOT_TRIGGERED" && s.status !== "NOT_TRIGGERED") return false;
       if (filterStatus === "MISSED_ENTRY" && s.status !== "MISSED_ENTRY") return false;
     }
@@ -410,18 +430,20 @@ export const IndicatorStatsDashboard: React.FC<IndicatorStatsDashboardProps> = (
               <span className="text-xl sm:text-2xl md:text-3xl font-mono font-black text-white">
                 {currentTfData ? `${currentTfData.winRate}%` : `${stats?.winRate ?? 0}%`}
               </span>
-              <span className="text-[10px] sm:text-[11px] font-bold text-emerald-400">
-                {((currentTfData ? currentTfData.wins + currentTfData.losses : (stats?.totalWins || 0) + (stats?.totalLosses || 0)) > 0)
-                  ? `${((currentTfData?.winRate ?? stats?.winRate ?? 0) - 50) >= 0 ? "+" : ""}${((currentTfData?.winRate ?? stats?.winRate ?? 0) - 50).toFixed(1)}% к случайному`
+              <span className="text-[10px] sm:text-[11px] font-mono font-bold text-cyan-300">
+                {!currentTfData && stats?.wilsonLower !== undefined && stats?.wilsonUpper !== undefined && (stats?.winLossN ?? 0) > 0
+                  ? `ДИ [${stats.wilsonLower}–${stats.wilsonUpper}%]`
+                  : ((currentTfData ? currentTfData.wins + currentTfData.losses : (stats?.totalWins || 0) + (stats?.totalLosses || 0)) > 0)
+                  ? `n=${currentTfData ? currentTfData.wins + currentTfData.losses : stats?.n ?? 0}`
                   : "ожидание закрытий"}
               </span>
             </div>
             <div className="text-[10px] text-gray-400 mt-1 truncate">
-              Успешное взятие TP1 / TP2 / Trailing Stop
+              WIN/(WIN+LOSS) • BE: {stats?.totalBe ?? 0} • n={stats?.n ?? 0}
             </div>
           </div>
 
-          {/* Card 2: Profit Factor & Avg R */}
+          {/* Card 2: Profit Factor & Expectancy R */}
           <div className="bg-[#0e1322] border border-emerald-500/30 rounded-xl p-2.5 sm:p-3 flex flex-col justify-between shadow-sm">
             <div className="flex items-center justify-between text-gray-400 text-xs">
               <span className="font-bold flex items-center gap-1 text-[11px] sm:text-xs">
@@ -429,15 +451,15 @@ export const IndicatorStatsDashboard: React.FC<IndicatorStatsDashboardProps> = (
                 <span>Профит-Фактор</span>
               </span>
               <span className="text-[9.5px] font-mono text-emerald-400 bg-emerald-500/10 px-1.5 py-0.2 rounded border border-emerald-500/30">
-                {currentTfData ? `R ${currentTfData.avgR}R` : `R ${stats?.avgRMultiple ?? 0}R`}
+                {currentTfData ? `R ${currentTfData.avgR}R` : `E=${stats?.expectancyR ?? stats?.avgRMultiple ?? 0}R`}
               </span>
             </div>
             <div className="flex items-baseline gap-2 mt-1">
               <span className="text-xl sm:text-2xl md:text-3xl font-mono font-black text-emerald-400">
                 {currentTfData ? `${currentTfData.profitFactor}` : `${stats?.profitFactor ?? 0}`}
               </span>
-              <span className="text-[10px] sm:text-[11px] font-bold text-gray-400">
-                Коэфф. прибыли
+              <span className="text-[10px] sm:text-[11px] font-mono font-bold text-gray-400">
+                DD: {stats?.maxDrawdownR ?? 0}R
               </span>
             </div>
             <div className="text-[10px] text-gray-400 mt-1 truncate">
@@ -610,6 +632,7 @@ export const IndicatorStatsDashboard: React.FC<IndicatorStatsDashboardProps> = (
                   >
                     <option value="ALL">Все статусы</option>
                     <option value="WIN">Победы (TP1 / TP2 / Trailing)</option>
+                    <option value="BE">Безубыток (BE)</option>
                     <option value="LOSS">Стопы (LOSS SL)</option>
                     <option value="PENDING">В работе (PENDING)</option>
                     <option value="NOT_TRIGGERED">Не исполнен (сменился сетап)</option>
@@ -627,6 +650,7 @@ export const IndicatorStatsDashboard: React.FC<IndicatorStatsDashboardProps> = (
             <div className="space-y-2.5">
               {filteredHistory.map(setup => {
                 const isWin = setup.status.startsWith("WIN");
+                const isBe = setup.status === "BE";
                 const isLoss = setup.status === "LOSS_SL";
                 const isPending = setup.status === "PENDING";
                 const isNotTriggered = setup.status === "NOT_TRIGGERED";
@@ -683,6 +707,10 @@ export const IndicatorStatsDashboard: React.FC<IndicatorStatsDashboardProps> = (
                             <CheckCircle className="h-3 w-3" />
                             <span>{setup.status === "WIN_TRAILING" ? "WIN (ТРЕЙЛИНГ)" : setup.status.replace("_", " ")}</span>
                           </span>
+                        ) : isBe ? (
+                          <span className="px-2 py-0.5 rounded bg-slate-500/20 text-slate-200 border border-slate-400/40 font-bold text-[10.5px] flex items-center gap-1">
+                            <span>БЕЗУБЫТОК (BE)</span>
+                          </span>
                         ) : isLoss ? (
                           <span className="px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/40 font-bold text-[10.5px] flex items-center gap-1">
                             <XCircle className="h-3 w-3" />
@@ -706,7 +734,7 @@ export const IndicatorStatsDashboard: React.FC<IndicatorStatsDashboardProps> = (
                         )}
 
                         <span className={`font-mono font-black text-xs sm:text-sm ${
-                          isWin ? "text-emerald-400" : isLoss ? "text-rose-400" : (isNotTriggered || isMissedEntry) ? "text-gray-400" : "text-cyan-300"
+                          isWin ? "text-emerald-400" : isBe ? "text-slate-300" : isLoss ? "text-rose-400" : (isNotTriggered || isMissedEntry) ? "text-gray-400" : "text-cyan-300"
                         }`}>
                           {setup.pnlPercent !== undefined ? (
                             <span>{setup.pnlPercent >= 0 ? `+${setup.pnlPercent}%` : `${setup.pnlPercent}%`} ({setup.pnlR}R)</span>
@@ -919,7 +947,7 @@ export const IndicatorStatsDashboard: React.FC<IndicatorStatsDashboardProps> = (
                       Самообучение 7 слоёв UFE v1 (Адаптивные веса)
                     </h3>
                     <p className="text-[11px] text-gray-400">
-                      Автоматический пересчёт весов L1–L7 по исходам закрытых сетапов (коридор 5%–30%, сумма 100%)
+                      Байесовское сглаживание (k=20 от безубытка p0=1/(1+R)), заморозка весов при n&lt;30, приблизительная атрибуция (marginal), коридор 5%–30%
                     </p>
                   </div>
                   <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
@@ -938,8 +966,8 @@ export const IndicatorStatsDashboard: React.FC<IndicatorStatsDashboardProps> = (
                     { id: "L7", name: "Legacy Wave" }
                   ].map(layer => {
                     const w = layerWeights.weights?.[layer.id] ?? 0;
-                    const st = layerWeights.stats?.[layer.id] ?? { wins: 0, losses: 0, winRate: 0.5 };
-                    const trades = st.wins + st.losses;
+                    const st = layerWeights.stats?.[layer.id] ?? { wins: 0, losses: 0, winRate: 0.4, weightFrozen: true };
+                    const trades = st.n ?? (st.wins + st.losses);
                     return (
                       <div key={layer.id} className="bg-[#070a12] border border-gray-800 rounded-xl p-2.5 space-y-1">
                         <div className="flex items-center justify-between">
@@ -952,7 +980,7 @@ export const IndicatorStatsDashboard: React.FC<IndicatorStatsDashboardProps> = (
                         </div>
                         <div className="flex items-center justify-between text-[9.5px] font-mono text-gray-400 pt-0.5">
                           <span>{st.wins}W/{st.losses}L</span>
-                          <span>{trades > 0 ? `${Math.round(st.winRate * 100)}%` : "50% базовый"}</span>
+                          <span>{trades >= 30 ? `${Math.round(st.winRate * 100)}%` : `заморож. (${trades}/30)`}</span>
                         </div>
                       </div>
                     );

@@ -45,7 +45,7 @@ export interface AiForecastItem {
   tp3?: number;
   sl: number;
   cancellationLevel?: number;
-  status: "PENDING" | "WIN" | "LOSS" | "EXPIRED";
+  status: "PENDING" | "WIN" | "LOSS" | "BE" | "EXPIRED";
   exitPrice?: number;
   exitTimestamp?: number;
   exitTimeMsk?: string;
@@ -77,12 +77,18 @@ export interface AiLearnedRuleItem {
 export interface AiLearningStatsData {
   totalForecasts: number;
   pendingCount: number;
+  n?: number;
   winCount: number;
   lossCount: number;
+  beCount?: number;
   expiredCount: number;
   winRate: number;
+  wilsonLower?: number;
+  wilsonUpper?: number;
   profitFactor: number;
   averageR: number;
+  expectancyR?: number;
+  maxDrawdownR?: number;
   totalPnLPercent: number;
   scalperStats?: {
     tp1Hits: number;
@@ -408,7 +414,11 @@ export const AiLearningDashboard: React.FC<AiLearningDashboardProps> = ({
             </div>
             <div className="text-[10px] text-gray-500 mt-1 flex items-center gap-1">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-              <span>По закрытым прогнозам</span>
+              <span>
+                {stats?.wilsonLower !== undefined && stats?.wilsonUpper !== undefined && (stats?.winCount || 0) + (stats?.lossCount || 0) > 0
+                  ? `ДИ Вильсона 95%: [${stats.wilsonLower}–${stats.wilsonUpper}%]`
+                  : "По закрытым прогнозам"}
+              </span>
             </div>
           </div>
           <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-400">
@@ -416,7 +426,7 @@ export const AiLearningDashboard: React.FC<AiLearningDashboardProps> = ({
           </div>
         </div>
 
-        {/* KPI 2: Profit Factor & PnL */}
+        {/* KPI 2: Profit Factor & Expectancy */}
         <div className="p-3 rounded-xl bg-[#0f1422] border border-gray-800 flex items-center justify-between">
           <div>
             <span className="text-[10px] font-mono uppercase text-gray-400 block font-bold">
@@ -431,7 +441,7 @@ export const AiLearningDashboard: React.FC<AiLearningDashboardProps> = ({
               </span>
             </div>
             <div className="text-[10px] text-gray-500 mt-1">
-              Средний результат: <span className="font-mono text-gray-300 font-bold">{(stats?.averageR ?? 0) >= 0 ? `+${stats?.averageR ?? 0}R` : `${stats?.averageR}R`}</span>
+              E={stats?.expectancyR ?? stats?.averageR ?? 0}R • DD={stats?.maxDrawdownR ?? 0}R
             </div>
           </div>
           <div className="p-2.5 rounded-xl bg-cyan-500/10 border border-cyan-500/20 text-cyan-400">
@@ -455,6 +465,8 @@ export const AiLearningDashboard: React.FC<AiLearningDashboardProps> = ({
             </div>
             <div className="text-[10px] text-gray-400 mt-1 flex items-center gap-2 font-mono">
               <span className="text-emerald-400 font-bold">{stats?.winCount || 0} WIN</span>
+              <span>•</span>
+              <span className="text-slate-300 font-bold">{stats?.beCount || 0} BE</span>
               <span>•</span>
               <span className="text-rose-400 font-bold">{stats?.lossCount || 0} LOSS</span>
               <span>•</span>
@@ -570,6 +582,7 @@ export const AiLearningDashboard: React.FC<AiLearningDashboardProps> = ({
                 <option value="ALL">Все статусы</option>
                 <option value="PENDING">⏳ В рынке (PENDING)</option>
                 <option value="WIN">🏆 Победы (WIN)</option>
+                <option value="BE">⚖️ Безубыток (BE)</option>
                 <option value="LOSS">❌ Стопы (LOSS)</option>
                 <option value="EXPIRED">⏱️ Истекшие (EXPIRED)</option>
               </select>
@@ -619,6 +632,7 @@ export const AiLearningDashboard: React.FC<AiLearningDashboardProps> = ({
               {filteredForecasts.map(fc => {
                 const isLong = fc.direction === "LONG";
                 const isWin = fc.status === "WIN";
+                const isBe = fc.status === "BE";
                 const isLoss = fc.status === "LOSS";
                 const isPending = fc.status === "PENDING";
 
@@ -628,6 +642,8 @@ export const AiLearningDashboard: React.FC<AiLearningDashboardProps> = ({
                     className={`p-3 rounded-xl border transition relative overflow-hidden ${
                       isWin
                         ? "bg-emerald-950/20 border-emerald-500/30 hover:border-emerald-500/60"
+                        : isBe
+                        ? "bg-slate-900/40 border-slate-500/30 hover:border-slate-400/60"
                         : isLoss
                         ? "bg-rose-950/20 border-rose-500/30 hover:border-rose-500/60"
                         : isPending
@@ -717,6 +733,8 @@ export const AiLearningDashboard: React.FC<AiLearningDashboardProps> = ({
                           className={`px-2.5 py-1 rounded-lg text-xs font-mono font-extrabold flex items-center gap-1.5 ${
                             isWin
                               ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/50"
+                              : isBe
+                              ? "bg-slate-500/20 text-slate-200 border border-slate-400/50"
                               : isLoss
                               ? "bg-rose-500/20 text-rose-300 border border-rose-500/50"
                               : isPending
@@ -730,6 +748,8 @@ export const AiLearningDashboard: React.FC<AiLearningDashboardProps> = ({
                           <span>
                             {isWin
                               ? `WIN ${fc.winLevel || "TP1"} (+${fc.pnlPercent}%, +${fc.pnlR}R)`
+                              : isBe
+                              ? `BE (${fc.pnlPercent ?? 0}%, ${fc.pnlR ?? 0}R)`
                               : isLoss
                               ? `LOSS (${fc.pnlPercent}%, -1.0R)`
                               : isPending

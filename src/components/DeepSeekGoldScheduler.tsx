@@ -38,6 +38,7 @@ import {
   TrendingUp
 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
+import { getAuthHeaders, getStoredJwtToken } from "../lib/apiClient";
 
 interface ScheduleCalendarSlot {
   id: string;
@@ -260,7 +261,9 @@ export const DeepSeekGoldScheduler: React.FC = () => {
 
   const fetchSubscribers = async () => {
     try {
-      const res = await fetch("/api/telegram/subscribers");
+      if (!getStoredJwtToken()) return;
+      const res = await fetch("/api/telegram/subscribers", { headers: getAuthHeaders() });
+      if (!res.ok) return;
       const data = await res.json();
       if (data.subscribers) {
         setSubscribers(data.subscribers);
@@ -273,7 +276,7 @@ export const DeepSeekGoldScheduler: React.FC = () => {
     try {
       const res = await fetch("/api/telegram/subscribers/action", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(),
         body: JSON.stringify({ chatId, action })
       });
       const data = await res.json();
@@ -293,7 +296,7 @@ export const DeepSeekGoldScheduler: React.FC = () => {
     try {
       const res = await fetch("/api/telegram/subscribers/add", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(),
         body: JSON.stringify({
           chatId: manualChatId.trim(),
           username: manualUsername.trim(),
@@ -320,7 +323,7 @@ export const DeepSeekGoldScheduler: React.FC = () => {
     try {
       await fetch("/api/telegram/subscribers/toggle-approval", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(),
         body: JSON.stringify({ requireApproval: enabledVal })
       });
     } catch {}
@@ -373,7 +376,7 @@ export const DeepSeekGoldScheduler: React.FC = () => {
     try {
       fetchSubscribers();
       fetchDualMarketData();
-      const cfgRes = await fetch("/api/gold/schedule-config");
+      const cfgRes = await fetch("/api/gold/schedule-config", { headers: getAuthHeaders() });
       const cfgData = await cfgRes.json();
       if (cfgData.config) {
         populateFormFromConfig(cfgData.config);
@@ -391,7 +394,7 @@ export const DeepSeekGoldScheduler: React.FC = () => {
     setIsLoadingDualMarket(true);
     try {
       const url = forceFresh ? `/api/gold/dual-market?fresh=1&_t=${Date.now()}` : "/api/gold/dual-market";
-      const res = await fetch(url);
+      const res = await fetch(url, { headers: getAuthHeaders() });
       const data = await res.json();
       if (data.success && data.data) {
         setDualMarketData(data.data);
@@ -408,7 +411,7 @@ export const DeepSeekGoldScheduler: React.FC = () => {
     setIsTriggeringDualAnalysis(true);
     setDualAnalysisNotice(null);
     try {
-      const res = await fetch("/api/gold/run-dual-analysis", { method: "POST" });
+      const res = await fetch("/api/gold/run-dual-analysis", { method: "POST", headers: getAuthHeaders() });
       const data = await res.json();
       if (data.success && data.report) {
         setDualAnalysisNotice("✓ Двухрыночный анализ (OANDA + MOEX) со скриптом успешно сформирован и отправлен в Telegram!");
@@ -432,7 +435,7 @@ export const DeepSeekGoldScheduler: React.FC = () => {
     try {
       const res = await fetch("/api/gold/news/test-followup", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(),
         body: JSON.stringify({
           scenario,
           delayMinutes: postNewsDelayMinutes
@@ -458,7 +461,7 @@ export const DeepSeekGoldScheduler: React.FC = () => {
   const pollLiveReportsAndNews = async () => {
     try {
       fetchSubscribers();
-      const repRes = await fetch("/api/gold/reports");
+      const repRes = await fetch("/api/gold/reports", { headers: getAuthHeaders() });
       const repData = await repRes.json();
       if (repData.reports) {
         setReports(repData.reports);
@@ -467,14 +470,14 @@ export const DeepSeekGoldScheduler: React.FC = () => {
         }
       }
 
-      const newsRes = await fetch("/api/gold/news");
+      const newsRes = await fetch("/api/gold/news", { headers: getAuthHeaders() });
       const newsData = await newsRes.json();
       if (newsData.news) {
         setNews(newsData.news);
       }
 
       // Poll pending follow-ups
-      const fuRes = await fetch("/api/gold/news/pending-followups");
+      const fuRes = await fetch("/api/gold/news/pending-followups", { headers: getAuthHeaders() });
       const fuData = await fuRes.json();
       if (fuData.pending) {
         setPendingFollowups(fuData.pending);
@@ -545,7 +548,7 @@ export const DeepSeekGoldScheduler: React.FC = () => {
 
       const res = await fetch("/api/gold/schedule-config", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(),
         body: JSON.stringify(payload)
       });
       const data = await res.json();
@@ -600,7 +603,7 @@ export const DeepSeekGoldScheduler: React.FC = () => {
     try {
       const res = await fetch("/api/gold/verify-tradingview-link", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(),
         body: JSON.stringify({ url: tradingViewChartUrl.trim() })
       });
       const data = await res.json();
@@ -629,7 +632,7 @@ export const DeepSeekGoldScheduler: React.FC = () => {
     try {
       const res = await fetch("/api/gold/test-telegram", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(),
         body: JSON.stringify({
           telegramBotToken: telegramBotToken.trim(),
           telegramChatId: telegramChatId.trim()
@@ -653,7 +656,7 @@ export const DeepSeekGoldScheduler: React.FC = () => {
     try {
       const res = await fetch("/api/gold/trigger-analysis", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(),
         body: JSON.stringify({
           triggerType: macroEventNotice ? "MACRO_EVENT" : "MANUAL",
           macroEvent: macroEventNotice,
@@ -676,7 +679,7 @@ export const DeepSeekGoldScheduler: React.FC = () => {
     setIsRefreshingNews(true);
     setNewsFeedback(null);
     try {
-      const res = await fetch("/api/gold/news/refresh", { method: "POST" });
+      const res = await fetch("/api/gold/news/refresh", { method: "POST", headers: getAuthHeaders() });
       const data = await res.json();
       if (data.news) {
         setNews(data.news);
@@ -694,7 +697,7 @@ export const DeepSeekGoldScheduler: React.FC = () => {
     setIsTestingNewsAlert(true);
     setNewsFeedback(null);
     try {
-      const res = await fetch("/api/gold/news/test-alert", { method: "POST" });
+      const res = await fetch("/api/gold/news/test-alert", { method: "POST", headers: getAuthHeaders() });
       const data = await res.json();
       if (data.success) {
         setNewsFeedback({ text: "✅ " + data.message });
@@ -731,7 +734,7 @@ export const DeepSeekGoldScheduler: React.FC = () => {
     try {
       const res = await fetch("/api/gold/publish-news", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(),
         body: JSON.stringify({
           title: newNewsTitle,
           impact: newNewsImpact,
@@ -815,7 +818,7 @@ export const DeepSeekGoldScheduler: React.FC = () => {
     try {
       const res = await fetch("/api/auth/change-password", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(),
         body: JSON.stringify({ currentPassword: currentPass, newPassword: newPass })
       });
       const data = await res.json();

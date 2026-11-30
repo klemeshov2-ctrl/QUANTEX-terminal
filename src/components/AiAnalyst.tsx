@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { Candlestick, IndicatorSettings } from "../types";
 import { computeAllIndicators } from "../lib/chartGenerator";
+import { getAuthHeaders } from "../lib/apiClient";
 
 interface ChatMessage {
   id: string;
@@ -145,7 +146,7 @@ export default function AiAnalyst({
 
       const response = await fetch(`/api/analyze-chart?t=${Date.now()}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(),
         cache: "no-store",
         body: JSON.stringify(payload),
       });

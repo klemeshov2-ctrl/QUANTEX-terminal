@@ -8,6 +8,8 @@
 
 import type { GexMarketReport } from "../../server/gexEngine";
 import { getExpirySuffix } from "./gexLabels";
+import { getAuthHeaders, getStoredJwtToken } from "./apiClient";
+import { atrWilderSeries, normPdf, computeOptionCharmPerDay } from "./indicators";
 
 export interface Candle {
   time: number;
@@ -389,6 +391,7 @@ export type SetupLifecycleStatus =
   | "ACTIVE"
   | "SCALP"
   | "NO_SETUP"
+  | "DEGRADED"
   | "EXPIRED"
   | "WIN_TP1"
   | "WIN_TP2"
@@ -649,9 +652,10 @@ export function setAnchoredForecastCacheItem(key: string, item: AnchoredForecast
 function deleteCorruptedSetupFromStorage(key: string): void {
   anchoredForecastCache.delete(key);
   lastSyncedSignatureMap.delete(key);
-  if (typeof window !== "undefined" && typeof fetch === "function") {
+  if (typeof window !== "undefined" && typeof fetch === "function" && getStoredJwtToken()) {
     fetch(`/api/indicator/setups?key=${encodeURIComponent(key)}&t=${Date.now()}`, {
       method: "DELETE",
+      headers: getAuthHeaders(),
       cache: "no-store"
     }).catch(() => {});
   }
@@ -662,7 +666,7 @@ function syncSetupToServer(key: string, item: AnchoredForecastItem): void {
     deleteCorruptedSetupFromStorage(key);
     return;
   }
-  if (typeof window === "undefined") return;
+  if (typeof window === "undefined" || !getStoredJwtToken()) return;
   const fc = item.forecast;
   const sig = `v${CURRENT_FORECAST_MATH_VERSION}_${item.anchorCandleTime}_${fc.p1Entry}_${fc.p2Tp1}_${fc.p3Tp2}_${fc.leg1Hit}_${fc.leg2Hit}_${fc.leg3Hit}_${fc.trailingStageIdx}_${fc.isPlanBActive}`;
   if (lastSyncedSignatureMap.get(key) === sig) return;
@@ -670,7 +674,7 @@ function syncSetupToServer(key: string, item: AnchoredForecastItem): void {
 
   fetch(`/api/indicator/setups?t=${Date.now()}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: getAuthHeaders(),
     cache: "no-store",
     body: JSON.stringify({ key, item })
   }).catch(() => {});
@@ -683,7 +687,7 @@ export async function hydrateSetupsFromServer(injectedSetups?: Record<string, an
     if (injectedSetups && typeof injectedSetups === "object") {
       setupsMap = injectedSetups;
     } else if (typeof window !== "undefined" && typeof fetch === "function") {
-      const res = await fetch(`/api/indicator/setups?t=${Date.now()}`, { cache: "no-store" });
+      const res = await fetch(`/api/indicator/setups?t=${Date.now()}`, { headers: getAuthHeaders(), cache: "no-store" });
       if (!res.ok) return false;
       const data = await res.json();
       if (data && data.setups && typeof data.setups === "object") {
@@ -730,7 +734,7 @@ export async function hydrateSetupsFromServer(injectedSetups?: Record<string, an
   return false;
 }
 
-if (typeof window !== "undefined") {
+if (typeof window !== "undefined" && getStoredJwtToken()) {
   hydrateSetupsFromServer();
 }
 
@@ -739,8 +743,8 @@ export function resetIndicatorForecast(symbol?: string, tf?: string): void {
     const key = `${symbol}_${tf}`;
     anchoredForecastCache.delete(key);
     lastSyncedSignatureMap.delete(key);
-    if (typeof window !== "undefined") {
-      fetch(`/api/indicator/setups?key=${encodeURIComponent(key)}&t=${Date.now()}`, { method: "DELETE", cache: "no-store" }).catch(() => {});
+    if (typeof window !== "undefined" && getStoredJwtToken()) {
+      fetch(`/api/indicator/setups?key=${encodeURIComponent(key)}&t=${Date.now()}`, { method: "DELETE", headers: getAuthHeaders(), cache: "no-store" }).catch(() => {});
     }
   } else if (symbol) {
     for (const key of Array.from(anchoredForecastCache.keys())) {
@@ -749,14 +753,14 @@ export function resetIndicatorForecast(symbol?: string, tf?: string): void {
         lastSyncedSignatureMap.delete(key);
       }
     }
-    if (typeof window !== "undefined") {
-      fetch(`/api/indicator/setups?symbol=${encodeURIComponent(symbol)}&t=${Date.now()}`, { method: "DELETE", cache: "no-store" }).catch(() => {});
+    if (typeof window !== "undefined" && getStoredJwtToken()) {
+      fetch(`/api/indicator/setups?symbol=${encodeURIComponent(symbol)}&t=${Date.now()}`, { method: "DELETE", headers: getAuthHeaders(), cache: "no-store" }).catch(() => {});
     }
   } else {
     anchoredForecastCache.clear();
     lastSyncedSignatureMap.clear();
-    if (typeof window !== "undefined") {
-      fetch(`/api/indicator/setups?t=${Date.now()}`, { method: "DELETE", cache: "no-store" }).catch(() => {});
+    if (typeof window !== "undefined" && getStoredJwtToken()) {
+      fetch(`/api/indicator/setups?t=${Date.now()}`, { method: "DELETE", headers: getAuthHeaders(), cache: "no-store" }).catch(() => {});
     }
   }
 }
@@ -1581,20 +1585,21 @@ function findCandleIndexByTime(candles: Candle[], targetTime: number | undefined
 // ============================================================================
 
 export function f_norm_pdf(x: number): number {
-  return (1.0 / Math.sqrt(2.0 * Math.PI)) * Math.exp(-0.5 * x * x);
+  return normPdf(x);
 }
 
 export function f_calc_gamma(S: number, K: number, sigma: number, T: number): number {
   if (S <= 0 || K <= 0 || sigma <= 0 || T <= 0) return 0.0;
   const d1 = (Math.log(S / K) + (sigma * sigma * 0.5) * T) / (sigma * Math.sqrt(T));
-  return f_norm_pdf(d1) / (S * sigma * Math.sqrt(T));
+  return normPdf(d1) / (S * sigma * Math.sqrt(T));
 }
 
-export function f_calc_charm(S: number, K: number, sigma: number, T: number): number {
-  if (S <= 0 || K <= 0 || sigma <= 0 || T <= 0) return 0.0;
-  const d1 = (Math.log(S / K) + (sigma * sigma * 0.5) * T) / (sigma * Math.sqrt(T));
-  const d2 = d1 - sigma * Math.sqrt(T);
-  return (-f_norm_pdf(d1) * d2) / (2.0 * T);
+/**
+ * Единая реализация Charm (изменение дельты за 1 календарный день при убывании времени до экспирации):
+ * делегирует `computeOptionCharmPerDay` из `./indicators` (согласовано с `server/gexEngine.ts`).
+ */
+export function f_calc_charm(S: number, K: number, sigma: number, T: number, isFutures = false): number {
+  return computeOptionCharmPerDay(S, K, T, sigma, true, 0.0, { isFutures });
 }
 
 export function f_round_step(pr: number, atrV?: number): number {
@@ -1729,21 +1734,7 @@ export function calcRSI(closes: number[], length: number): number[] {
 }
 
 export function calcATR(candles: Candle[], length = 14): number[] {
-  const trs: number[] = [];
-  for (let i = 0; i < candles.length; i++) {
-    if (i === 0) {
-      trs.push(candles[0].high - candles[0].low);
-    } else {
-      const prevClose = candles[i - 1].close;
-      const tr = Math.max(
-        candles[i].high - candles[i].low,
-        Math.abs(candles[i].high - prevClose),
-        Math.abs(candles[i].low - prevClose)
-      );
-      trs.push(tr);
-    }
-  }
-  return calcEMA(trs, length);
+  return atrWilderSeries(candles, length);
 }
 
 // ta.pivothigh(high, left, right): returns high of candle [i - right] if highest in [i-left-right ... i]
@@ -2277,7 +2268,9 @@ export function evaluateSuperIndicator(
   const volumes = candles.map(c => c.volume);
 
   const atrs = calcATR(candles, 14);
-  const atrVal = atrs[n - 1] || (lastCandle.high - lastCandle.low) || 1.0;
+  const rawLastAtr = atrs[n - 1];
+  const hasValidAtr = Number.isFinite(rawLastAtr) && rawLastAtr > 0;
+  const atrVal = hasValidAtr ? rawLastAtr : NaN;
 
   const ema200 = calcEMA(closes, 200);
   const trendLineVal = ema200[n - 1] || close;
@@ -2430,7 +2423,8 @@ export function evaluateSuperIndicator(
   }
 
   // 4. S&R Zones (Liq ST 5, Liq IT 15, Liq LT 35) matching Pine scriptSuper.txt
-  const srZones: SrZone[] = computePineSrZones(candles, highs, lows, atrVal, deltas);
+  const safeMetricAtr = hasValidAtr ? atrVal : 0;
+  const srZones: SrZone[] = hasValidAtr ? computePineSrZones(candles, highs, lows, safeMetricAtr, deltas) : [];
 
   // 5. Order Blocks (OB) & Fair Value Gaps (FVG)
   const bullObBoxes: BoxItem[] = [];
@@ -2590,9 +2584,11 @@ export function evaluateSuperIndicator(
     if (ext.expectedMove95) {
       expectedMove95 = { low: ext.expectedMove95.low, high: ext.expectedMove95.high };
     }
-    if (ext.dealerGreeks?.charm) charmDrift = ext.dealerGreeks.charm;
+    if (ext.dealerGreeks?.charm != null && Number.isFinite(ext.dealerGreeks.charm)) {
+      charmDrift = ext.dealerGreeks.charm;
+    }
     if (ext.pcrOi) pcrVal = ext.pcrOi;
-    if (ext.realizedVol30d && ext.impliedVolAvg) {
+    if (ext.realizedVol30d != null && ext.realizedVol30d > 0 && ext.impliedVolAvg) {
       rvIvVal = Math.round((ext.realizedVol30d / ext.impliedVolAvg) * 100) / 100;
     }
     if (ext.strikes && ext.strikes.length > 0) {
@@ -3299,8 +3295,15 @@ export function evaluateSuperIndicator(
     forecast.lockRole = forecast.counterTrend ? "ОТКАТ (контртренд, уменьшенный размер)" : "ТРЕНД";
   }
 
+  if (!hasValidAtr) {
+    forecast.status = "DEGRADED";
+    forecast.hasValidSetup = false;
+  }
+
   // Apply MAE-Guard for losing locks
-  const maeGuard = evaluateMaeGuard(forecast, close, atrVal);
+  const maeGuard = hasValidAtr
+    ? evaluateMaeGuard(forecast, close, atrVal)
+    : { isUnderThreat: false, maeBadge: "", maeRecommendation: "" };
   forecast.isUnderThreat = maeGuard.isUnderThreat;
   forecast.maeBadge = maeGuard.maeBadge;
   forecast.maeRecommendation = maeGuard.maeRecommendation;
@@ -3308,7 +3311,7 @@ export function evaluateSuperIndicator(
   // 9. Signal Generation
   let buySig = false;
   let sellSig = false;
-  if (options?.showSignals) {
+  if (options?.showSignals && hasValidAtr) {
     if (isBull && (deltaCurrent > 0 || isLowSweep) && (rsi14Val >= 48 || isBos)) {
       buySig = true;
     }
@@ -3318,7 +3321,7 @@ export function evaluateSuperIndicator(
   }
 
   // 10. HUD Generation (f_render_hud 1:1)
-  const hud = generateHudData(symbol, tf, close, atrVal, gex, forecast, deltaCurrent, cvdValue, isExtremeDelta, dow);
+  const hud = generateHudData(symbol, tf, close, hasValidAtr ? atrVal : 0.1, gex, forecast, deltaCurrent, cvdValue, isExtremeDelta, dow);
 
   return {
     params: p,
@@ -3378,7 +3381,7 @@ export function evaluateSetupRange(
   targetEndIdx: number,
   candles: Candle[],
   atrs?: number[],
-  atrVal: number = 10,
+  atrVal: number = NaN,
   tfSec: number = 900,
   trendStateByBar?: string[],
   isBull: boolean = item.forecast.isBull,
@@ -3389,7 +3392,8 @@ export function evaluateSetupRange(
   const entryWaitBars = tfSec >= 86400 ? 4 : tfSec >= 3600 ? 6 : 8;
   const maxSetupBars = tfSec >= 86400 ? 6 : tfSec >= 14400 ? 8 : tfSec >= 3600 ? 10 : 12;
   const anchorCandle = candles[anchorIdx];
-  const anchorAtr = (atrs && atrs[anchorIdx]) || atrVal;
+  const rawAnchorAtr = atrs ? atrs[anchorIdx] : NaN;
+  const anchorAtr = Number.isFinite(rawAnchorAtr) && rawAnchorAtr > 0 ? rawAnchorAtr : atrVal;
   const lastClose = candles[targetEndIdx]?.close ?? prev.startPrice;
 
   let currentEntry = prev.p1Entry;
@@ -4043,6 +4047,15 @@ export function generateHudData(
 // 🎯 QUANT GEX PROBABILITY ENGINE (ВЕРОЯТНОСТНЫЙ ДВИЖОК ПРОГНОЗА ЦЕНЫ)
 // ============================================================================
 
+export interface ScenarioCalibrationBucket {
+  bucketLabel: string;
+  minScore: number;
+  maxScore: number;
+  sampleSize: number;
+  wins: number;
+  historicalFrequencyPct: number | null;
+}
+
 export interface GexProbabilityEngineInput {
   spotPrice: number;
   callWall: number;
@@ -4054,6 +4067,7 @@ export interface GexProbabilityEngineInput {
   rv: number; // Realized Volatility (%)
   normalTotalVolume?: number; // Baseline normal volume for comparison
   maxPain?: number;
+  empiricalCalibration?: ScenarioCalibrationBucket[];
 }
 
 export interface GexProbabilityFactorBreakdown {
@@ -4064,15 +4078,32 @@ export interface GexProbabilityFactorBreakdown {
 }
 
 export interface GexProbabilityEngineOutput {
+  /** Сценарные баллы (модельная оценка, нормировка 0–100, не калиброванная вероятность) */
+  scenarioScores: {
+    long: number;
+    short: number;
+    flat: number;
+    total: number;
+    dominant: "LONG" | "SHORT" | "FLAT";
+  };
+  /** Совместимые числовые алиасы долей сценарных баллов (0–100) */
   probabilityLong: number;
   probabilityShort: number;
   probabilityFlat: number;
   recommendation: string;
-  confidenceScore: number;
-  // Additional rich diagnostics for the top-of-page visual forecast chart
+  /** Калиброванная историческая частота исходов (только при n >= 30), иначе null */
+  confidenceScore: number | null;
+  calibration: {
+    bucketLabel: string;
+    sampleSize: number;
+    historicalFrequencyPct: number | null;
+    displayText: string;
+  };
+  isCalibrated: boolean;
   dominantScenario: "LONG" | "SHORT" | "FLAT";
   sweepRiskActive: boolean;
-  sweepProbability: number;
+  /** Эмпирическая частота sweep: null при отсутствии исторической выборки */
+  sweepProbability: number | null;
   distToCallWallPts: number;
   distToPutWallPts: number;
   distToCallWallPct: number;
@@ -4099,10 +4130,11 @@ export function calculateGexProbabilityEngine(
     iv,
     rv,
     normalTotalVolume = 35000,
-    maxPain
+    maxPain,
+    empiricalCalibration
   } = input;
 
-  // 1. Базовая система баллов: 50 баллов за нейтральный рынок каждому вектору
+  // 1. Базовая система баллов: 50 баллов за нейтральный рынок каждому вектору (модельная оценка)
   let scoreLong = 50;
   let scoreShort = 50;
   let scoreFlat = 50;
@@ -4113,71 +4145,65 @@ export function calculateGexProbabilityEngine(
   // 2. Положение Spot относительно Zero-Flip (+20 баллов)
   const isBelowFlip = spotPrice < zeroFlip;
   if (isBelowFlip) {
-    // Spot < Zero Flip: +20 баллов к сценарию "Тренд" (SHORT bias / отрицательная гамма)
     scoreShort += 20;
     factors.push({
       label: `Spot ($${spotPrice.toFixed(1)}) < Zero-Flip ($${zeroFlip})`,
-      impactText: "+20 баллов к Тренду вниз (SHORT bias, дилеры в -GEX продают по рынку)",
+      impactText: "+20 баллов к SHORT-сценарию (отрицательная гамма дилеров, модельная оценка)",
       bias: "SHORT",
       points: 20
     });
   } else {
-    // Spot >= Zero Flip: +20 баллов к "Боковик/Отскок" (LONG bias / положительная гамма)
     scoreLong += 20;
     scoreFlat += 15;
     factors.push({
-      label: `Spot ($${spotPrice.toFixed(1)}) > Zero-Flip ($${zeroFlip})`,
-      impactText: "+20 баллов к Отскоку / Боковику (LONG bias, дилеры в +GEX выкупают проливы)",
+      label: `Spot ($${spotPrice.toFixed(1)}) >= Zero-Flip ($${zeroFlip})`,
+      impactText: "+20 баллов к LONG / Отскоку (положительная гамма дилеров, модельная оценка)",
       bias: "LONG",
       points: 20
     });
   }
 
-  // 3. Расстояние до стен (Put Wall и Call Wall) в пунктах и процентах (до +30 баллов)
+  // 3. Расстояние до стен (Put Wall и Call Wall) (до +30 баллов)
   const corridorRange = Math.max(1, callWall - putWall);
   const distToPutWallPts = Math.round((spotPrice - putWall) * 10) / 10;
   const distToCallWallPts = Math.round((callWall - spotPrice) * 10) / 10;
   const distToPutWallPct = Math.round(((spotPrice - putWall) / Math.max(1, spotPrice)) * 10000) / 100;
   const distToCallWallPct = Math.round(((callWall - spotPrice) / Math.max(1, spotPrice)) * 10000) / 100;
 
-  // Нормализованная позиция внутри коридора [0 = на Put Wall, 1 = на Call Wall]
   const posInCorridor = Math.max(0, Math.min(1, (spotPrice - putWall) / corridorRange));
 
   if (posInCorridor <= 0.32) {
-    // Чем ближе Spot к Put Wall, тем выше вероятность отскока вверх (+30 баллов к LONG)
     const proximityWeight = Math.max(0.45, 1 - posInCorridor / 0.35);
     const putBonus = Math.round(30 * proximityWeight);
     scoreLong += putBonus;
     factors.push({
       label: `Близость к поддержке Put Wall ($${putWall}, дист. $${Math.abs(distToPutWallPts).toFixed(1)} / ${Math.abs(distToPutWallPct).toFixed(2)}%)`,
-      impactText: `+${putBonus} баллов к LONG (высокая плотность путов — зона алгоритмического отскока вверх)`,
+      impactText: `+${putBonus} баллов к LONG-сценарию (зона высокой плотности путов, модельная оценка)`,
       bias: "LONG",
       points: putBonus
     });
   } else if (posInCorridor >= 0.68) {
-    // Чем ближе Spot к Call Wall, тем выше вероятность отката вниз (+30 баллов к SHORT)
     const proximityWeight = Math.max(0.45, (posInCorridor - 0.65) / 0.35);
     const callBonus = Math.round(30 * Math.min(1, proximityWeight));
     scoreShort += callBonus;
     factors.push({
       label: `Близость к потолку Call Wall ($${callWall}, дист. $${Math.abs(distToCallWallPts).toFixed(1)} / ${Math.abs(distToCallWallPct).toFixed(2)}%)`,
-      impactText: `+${callBonus} баллов к SHORT (барьер хеджирования коллов — высокая вероятность отбоя вниз)`,
+      impactText: `+${callBonus} баллов к SHORT-сценарию (барьер хеджирования коллов, модельная оценка)`,
       bias: "SHORT",
       points: callBonus
     });
   } else {
-    // Цена в середине коридора — усиление бокового сценария и притяжения к Max Pain
     const flatBonus = 22;
     scoreFlat += flatBonus;
     factors.push({
       label: `Баланс в центре коридора ($${putWall} – $${callWall})`,
-      impactText: `+${flatBonus} балла к Боковику (равноудаленность от стен, тяга к Max Pain $${maxPain || Math.round((callWall + putWall) / 2)})`,
+      impactText: `+${flatBonus} балла к боковому сценарию (притяжение к Max Pain $${maxPain || Math.round((callWall + putWall) / 2)}, модельная оценка)`,
       bias: "FLAT",
       points: flatBonus
     });
   }
 
-  // 4. Учет внутридневного объема (Total Call Volume + Total Put Volume) (+10 баллов к пробою ближайшего барьера)
+  // 4. Учет внутридневного объема (Total Call Volume + Total Put Volume) (+10 баллов)
   const totalVol = Math.max(0, totalCallVolume + totalPutVolume);
   const effectiveBaselineVol = Math.max(5000, normalTotalVolume);
   const isHighVolume = totalVol >= effectiveBaselineVol * 1.15 || Math.abs(totalCallVolume - totalPutVolume) / Math.max(1, totalVol) > 0.22;
@@ -4185,20 +4211,18 @@ export function calculateGexProbabilityEngine(
   const closerToCallWall = Math.abs(callWall - spotPrice) <= Math.abs(spotPrice - putWall);
   if (isHighVolume) {
     if (closerToCallWall) {
-      // Ближайший барьер — Call Wall: повышенный объем увеличивает шанс пробоя вверх (+10 к LONG)
       scoreLong += 10;
       factors.push({
         label: `Аномальный опционный Volume (${totalVol.toLocaleString()} контр.) у верхнего барьера`,
-        impactText: `+10 баллов к пробою Call Wall вверх (давление потока на снос стопов за $${callWall})`,
+        impactText: `+10 баллов к тесту Call Wall вверх ($${callWall}, модельная оценка)`,
         bias: "LONG",
         points: 10
       });
     } else {
-      // Ближайший барьер — Put Wall: повышенный объем увеличивает шанс пробоя вниз (+10 к SHORT)
       scoreShort += 10;
       factors.push({
         label: `Аномальный опционный Volume (${totalVol.toLocaleString()} контр.) у нижнего барьера`,
-        impactText: `+10 баллов к пробою Put Wall вниз (агрессивный поток усиливает тест $${putWall})`,
+        impactText: `+10 баллов к тесту Put Wall вниз ($${putWall}, модельная оценка)`,
         bias: "SHORT",
         points: 10
       });
@@ -4218,7 +4242,6 @@ export function calculateGexProbabilityEngine(
   const sweepRiskActive = ivRvSpread >= 1.5;
   if (sweepRiskActive) {
     sweepBonus = 10;
-    // При высоком IV > RV цена часто делает ложный прокол ближайшей стены (Sweep) и разворачивается обратно к центру
     if (closerToCallWall) {
       scoreShort += 10;
     } else {
@@ -4226,93 +4249,122 @@ export function calculateGexProbabilityEngine(
     }
     factors.push({
       label: `IV (${iv.toFixed(1)}%) > RV (${rv.toFixed(1)}%) на +${ivRvSpread.toFixed(1)}%`,
-      impactText: `+10 баллов к сценарию «Пробой и ложный вынос (Liquidity Sweep)» за ближайшим уровнем`,
+      impactText: `+10 баллов к сценарию «Пробой и ложный вынос (Liquidity Sweep)»`,
       bias: "SWEEP",
       points: 10
     });
   } else if (ivRvSpread <= -1.0) {
-    // IV < RV: опционы дешевые, идет устойчивое трендовое движение
     if (isBelowFlip) scoreShort += 8;
     else scoreLong += 8;
     factors.push({
       label: `IV (${iv.toFixed(1)}%) < RV (${rv.toFixed(1)}%) (${ivRvSpread.toFixed(1)}%)`,
-      impactText: `+8 баллов к продолжению чистого направленного движения без ложных запилов`,
+      impactText: `+8 баллов к направленному сценарию при низкой подразумеваемой волатильности`,
       bias: isBelowFlip ? "SHORT" : "LONG",
       points: 8
     });
   }
 
-  // 6. Нормализация баллов в проценты вероятности (сумма = 100%)
+  // 6. Нормализация сценарных баллов (шкала 0..100, не является вероятностью без калибровки)
   const totalRaw = Math.max(1, scoreLong + scoreShort + scoreFlat);
-  let probabilityLong = Math.round((scoreLong / totalRaw) * 100);
-  let probabilityShort = Math.round((scoreShort / totalRaw) * 100);
-  let probabilityFlat = 100 - probabilityLong - probabilityShort;
+  let normLong = Math.round((scoreLong / totalRaw) * 100);
+  let normShort = Math.round((scoreShort / totalRaw) * 100);
+  let normFlat = 100 - normLong - normShort;
 
-  if (probabilityFlat < 5) {
-    const diff = 5 - probabilityFlat;
-    probabilityFlat = 5;
-    if (probabilityLong >= probabilityShort) probabilityLong -= diff;
-    else probabilityShort -= diff;
+  if (normFlat < 5) {
+    const diff = 5 - normFlat;
+    normFlat = 5;
+    if (normLong >= normShort) normLong -= diff;
+    else normShort -= diff;
   }
 
-  // Определение доминирующего сценария и индекса уверенности (Confidence Score)
-  const sortedProbs = [
-    { type: "LONG" as const, val: probabilityLong },
-    { type: "SHORT" as const, val: probabilityShort },
-    { type: "FLAT" as const, val: probabilityFlat }
+  const sortedScores = [
+    { type: "LONG" as const, val: normLong },
+    { type: "SHORT" as const, val: normShort },
+    { type: "FLAT" as const, val: normFlat }
   ].sort((a, b) => b.val - a.val);
 
-  const dominantScenario = sortedProbs[0].type;
-  const spreadTopTwo = sortedProbs[0].val - sortedProbs[1].val;
-  const confidenceScore = Math.max(54, Math.min(94, Math.round(58 + spreadTopTwo * 1.15 + (sweepRiskActive ? 4 : 0))));
-  const sweepProbability = sweepRiskActive
-    ? Math.min(82, Math.round(52 + ivRvSpread * 4.5 + (isHighVolume ? 10 : 0)))
-    : Math.max(18, Math.round(25 + Math.max(0, ivRvSpread) * 4));
+  const dominantScenario = sortedScores[0].type;
+  const dominantScore = sortedScores[0].val;
 
-  // 7. Генерация понятного вердикта-рекомендации на русском языке
+  const scenarioScores = {
+    long: normLong,
+    short: normShort,
+    flat: normFlat,
+    total: normLong + normShort + normFlat,
+    dominant: dominantScenario
+  };
+
+  // Поиск калибровки в корзинах (требование аудита: показывать частоту только при n >= 30)
+  const matchedBucket = Array.isArray(empiricalCalibration)
+    ? empiricalCalibration.find(b => dominantScore >= b.minScore && dominantScore <= b.maxScore)
+    : undefined;
+  const isCalibrated = Boolean(matchedBucket && matchedBucket.sampleSize >= 30 && matchedBucket.historicalFrequencyPct !== null);
+  const calibration = matchedBucket
+    ? {
+        bucketLabel: matchedBucket.bucketLabel,
+        sampleSize: matchedBucket.sampleSize,
+        historicalFrequencyPct: isCalibrated ? matchedBucket.historicalFrequencyPct : null,
+        displayText: isCalibrated
+          ? `Историческая частота: ${matchedBucket.historicalFrequencyPct!.toFixed(1)}% (n=${matchedBucket.sampleSize})`
+          : `н/д (мало данных: n=${matchedBucket.sampleSize}/30)`
+      }
+    : {
+        bucketLabel: `${dominantScore >= 70 ? "70+" : dominantScore >= 55 ? "55–69" : dominantScore >= 40 ? "40–54" : "<40"} б.`,
+        sampleSize: 0,
+        historicalFrequencyPct: null,
+        displayText: "н/д (мало данных)"
+      };
+
+  const confidenceScore = isCalibrated ? matchedBucket!.historicalFrequencyPct : null;
+  const sweepProbability: number | null = null;
+
+  // 7. Текст вердикта (честная терминология «модельный балл», без выдачи за калиброванную вероятность)
   const mpTarget = maxPain || Math.round((callWall + putWall) / 2);
   let recommendation = "";
 
   if (dominantScenario === "LONG") {
     if (posInCorridor <= 0.35) {
-      recommendation = `Приоритет LONG (${probabilityLong}%): Цена находится в зоне притяжения поддержки Put Wall ($${putWall}) при ${
-        isBelowFlip ? "контртрендовом отскоке" : "положительной гамме (+GEX)"
-      }. Ожидается алгоритмический откуп маркетмейкерами с целью возврата к балансу $${mpTarget} и верхней границе $${callWall}.${
+      recommendation = `Сценарий LONG (модельный балл ${normLong}/100): Цена у поддержки Put Wall ($${putWall}) в режиме ${
+        isBelowFlip ? "контртрендового отскока" : "положительной гаммы (+GEX, модельная оценка)"
+      }. Ориентиры: баланс $${mpTarget} и верхняя граница $${callWall}.${
         sweepRiskActive
-          ? ` Внимание: так как IV > RV (+${ivRvSpread.toFixed(1)}%), вероятен предварительный ложный закол (Sweep) под $${putWall} перед разворотом вверх.`
+          ? ` Внимание: при IV > RV (+${ivRvSpread.toFixed(1)}%) возможен предварительный закол (Sweep) под $${putWall}.`
           : ""
       }`;
     } else {
-      recommendation = `Приоритет LONG (${probabilityLong}%): Котировки удерживаются выше рубежа Zero-Flip ($${zeroFlip}) в режиме положительной гаммы (+GEX), а повышенный поток объемов поддерживает движение к потолку Call Wall ($${callWall}).${
+      recommendation = `Сценарий LONG (модельный балл ${normLong}/100): Котировки выше Zero-Flip ($${zeroFlip}) в режиме положительной гаммы (+GEX, модельная оценка), поток объёмов направлен к Call Wall ($${callWall}).${
         sweepRiskActive
-          ? ` Учитывайте повышенную IV (${iv.toFixed(1)}%): при подходе к $${callWall} возможен ложный вынос стопов (Sweep) с последующим откатом.`
+          ? ` При повышенной IV (${iv.toFixed(1)}%) у $${callWall} возможен ложный вынос (Sweep).`
           : ""
       }`;
     }
   } else if (dominantScenario === "SHORT") {
     if (isBelowFlip) {
-      recommendation = `Приоритет SHORT (${probabilityShort}%): Цена торгуется под границей Zero-Flip ($${zeroFlip}) в зоне отрицательной гаммы (-GEX). Дилеры хеджируют дельту продажами по тренду, ускоряя импульс вниз к поддержке Put Wall ($${putWall}).${
+      recommendation = `Сценарий SHORT (модельный балл ${normShort}/100): Цена под границей Zero-Flip ($${zeroFlip}) в зоне отрицательной гаммы (-GEX, модельная оценка). Ориентир снижения — Put Wall ($${putWall}).${
         sweepRiskActive
-          ? ` Из-за превышения IV над RV (+${ivRvSpread.toFixed(1)}%) возможен резкий снос стопов (Sweep) под $${putWall}.`
+          ? ` При IV > RV (+${ivRvSpread.toFixed(1)}%) возможен резкий вынос (Sweep) под $${putWall}.`
           : ""
       }`;
     } else {
-      recommendation = `Приоритет SHORT / Откат от потолка (${probabilityShort}%): Цена подошла вплотную к сопротивлению Call Wall ($${callWall}, дистанция $${Math.abs(distToCallWallPts).toFixed(1)}). Маркетмейкеры сдерживают рост продажами базового актива — ожидается откат к магниту Max Pain ($${mpTarget}).${
+      recommendation = `Сценарий SHORT / Откат (модельный балл ${normShort}/100): Цена у сопротивления Call Wall ($${callWall}, дист. $${Math.abs(distToCallWallPts).toFixed(1)}). Модель допускает откат к Max Pain ($${mpTarget}).${
         sweepRiskActive
-          ? ` Высокий спред IV > RV (+${ivRvSpread.toFixed(1)}%) указывает на риск ложного прокола (Sweep) чуть выше $${callWall} перед разворотом вниз.`
+          ? ` Спред IV > RV (+${ivRvSpread.toFixed(1)}%) указывает на риск ложного прокола выше $${callWall}.`
           : ""
       }`;
     }
   } else {
-    recommendation = `Приоритет БОКОВИК / Возврат к среднему (${probabilityFlat}%): Цена сбалансирована выше Zero-Flip ($${zeroFlip}) в центральной части коридора $${putWall}–$${callWall}. Дилеры гасят волатильность, стягивая котировки к магниту экспирации Max Pain ($${mpTarget}). Оптимальна работа от границ диапазона.`;
+    recommendation = `Сценарий БОКОВИК (модельный балл ${normFlat}/100): Цена сбалансирована выше Zero-Flip ($${zeroFlip}) внутри $${putWall}–$${callWall}, ориентир — магнит Max Pain ($${mpTarget}).`;
   }
 
   return {
-    probabilityLong,
-    probabilityShort,
-    probabilityFlat,
+    scenarioScores,
+    probabilityLong: normLong,
+    probabilityShort: normShort,
+    probabilityFlat: normFlat,
     recommendation,
     confidenceScore,
+    calibration,
+    isCalibrated,
     dominantScenario,
     sweepRiskActive,
     sweepProbability,
@@ -4349,17 +4401,84 @@ export function createSetupLevelsForBar(
   barIdx?: number,
   externalGexReport?: Partial<GexReportCalculated> | null
 ): SetupLevelsResult {
-  const safeCandles = Array.isArray(candles) && candles.length > 0
-    ? candles
-    : [{ time: Math.floor(Date.now() / 1000), open: 4050, high: 4062, low: 4042, close: 4055, volume: 1000 }];
-  const targetIdx = typeof barIdx === "number" && barIdx >= 0 && barIdx < safeCandles.length
+  if (!Array.isArray(candles) || candles.length === 0) {
+    return {
+      status: "DEGRADED",
+      direction: "NONE",
+      isBull: true,
+      hasValidSetup: false,
+      startPrice: 0,
+      p1Entry: 0,
+      invalidLevelSl: 0,
+      p2Tp1: 0,
+      p3Tp2: 0,
+      p5Tp3: 0,
+      rrTp1: 0,
+      rrTp2: 0,
+      rrTp3: 0,
+      prob: 0,
+      entrySourceTag: "[DEGRADED: нет свечей]",
+      slSourceTag: "",
+      tp1SourceTag: "",
+      tp2SourceTag: "",
+      tp3SourceTag: "",
+      setupName: "DEGRADED (нет свечей)",
+      leg1Hit: false,
+      leg2Hit: false,
+      leg3Hit: false,
+      slAfterTp1Hit: false,
+      counterTrend: false,
+      trailingStageStr: "DEGRADED",
+      activeTrailingSl: 0,
+      altTp1: 0,
+      altTp2: 0,
+      altTp3: 0,
+      atrVal: NaN
+    } as unknown as SetupLevelsResult;
+  }
+  const targetIdx = typeof barIdx === "number" && barIdx >= 0 && barIdx < candles.length
     ? barIdx
-    : safeCandles.length - 1;
-  const sliced = safeCandles.slice(0, targetIdx + 1);
+    : candles.length - 1;
+  const sliced = candles.slice(0, targetIdx + 1);
   const lastC = sliced[sliced.length - 1];
-  const close = lastC.close > 0 ? lastC.close : 4050;
+  const close = lastC.close > 0 ? lastC.close : 0;
   const atrs = calcATR(sliced, 14);
-  const rawAtr = atrs[atrs.length - 1] || Math.abs(lastC.high - lastC.low) || close * 0.004;
+  const rawAtr = atrs[atrs.length - 1];
+  if (!Number.isFinite(rawAtr) || rawAtr <= 0 || close <= 0) {
+    return {
+      status: "DEGRADED",
+      direction: "NONE",
+      isBull: true,
+      hasValidSetup: false,
+      startPrice: close,
+      p1Entry: close,
+      invalidLevelSl: close,
+      p2Tp1: close,
+      p3Tp2: close,
+      p5Tp3: close,
+      rrTp1: 0,
+      rrTp2: 0,
+      rrTp3: 0,
+      prob: 0,
+      entrySourceTag: "[DEGRADED: мало свечей для ATR]",
+      slSourceTag: "",
+      tp1SourceTag: "",
+      tp2SourceTag: "",
+      tp3SourceTag: "",
+      setupName: "DEGRADED (< 15 свечей для ATR)",
+      leg1Hit: false,
+      leg2Hit: false,
+      leg3Hit: false,
+      slAfterTp1Hit: false,
+      counterTrend: false,
+      trailingStageStr: "DEGRADED",
+      activeTrailingSl: close,
+      altTp1: close,
+      altTp2: close,
+      altTp3: close,
+      atrVal: NaN
+    } as unknown as SetupLevelsResult;
+  }
   const atrVal = Math.max(close * 0.001, rawAtr);
   const closes = sliced.map(c => c.close);
   const ema50 = calcEMA(closes, Math.min(50, Math.max(2, closes.length)));

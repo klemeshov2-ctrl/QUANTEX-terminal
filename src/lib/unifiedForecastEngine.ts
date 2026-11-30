@@ -44,10 +44,16 @@ import {
   computeVolumeProfile,
   detectLiquidityPools,
   VolumeProfileResult,
-  LiquidityPoolItem
+  LiquidityPoolItem,
+  EconomicCalendarEvent,
+  GexQuality,
+  resolveGexQuality
 } from "./confluenceEngine";
-import { getSessionSchedule, SessionSchedule } from "./marketSessions";
-import { calcATR } from "./pineSuperIndicatorEngine";
+import { getSessionSchedule, SessionSchedule, toMs } from "./marketSessions";
+import { atrWilder, RISK_LIMITS } from "./indicators";
+import { computeIndependentTrendFilter, MARKET_STRUCTURE_CONFIG } from "./marketStructure";
+
+export type { EconomicCalendarEvent, GexQuality };
 
 export type UnifiedPermissionState =
   | "TRADEABLE"
@@ -84,6 +90,9 @@ export interface UnifiedPermission {
   primaryReason: string;
   unblockTrigger: string;
   score: number;
+  scoreLong?: number;
+  scoreShort?: number;
+  scoreNet?: number;
   activeLayers: UnifiedLayer[];
   allLayers: UnifiedLayer[];
   arbiterNote: string;
@@ -103,6 +112,9 @@ export interface UnifiedForecastResult {
   timeframe: string;
   timestamp: number;
   direction: "LONG" | "SHORT" | "NONE";
+  scoreLong?: number;
+  scoreShort?: number;
+  scoreNet?: number;
   entryZone: [number, number];
   entryMid: number;
   sl: number;
@@ -142,6 +154,11 @@ export interface UnifiedForecastResult {
   nextSetup?: UnifiedForecastResult | null;
   invariantValid: boolean;
   dualPlan?: DualPlanResult | null;
+  gexQuality?: GexQuality;
+  gates?: {
+    newsUnknown?: boolean;
+    newsBlock?: boolean;
+  };
 }
 
 export interface UnifiedForecastParams {
@@ -168,13 +185,18 @@ export interface UnifiedForecastParams {
     confidence?: number;
     status?: string;
   } | null;
-  dynamicWeights?: Record<UnifiedLayerId, number>;
+  dynamicWeights?: Partial<Record<UnifiedLayerId, number>>;
   now?: number;
+  economicEvents?: EconomicCalendarEvent[] | null;
   stateProgressionOverride?: {
     stage: "ST0" | "ST1" | "TP1" | "TP2" | "TRAIL" | "EXPIRED" | "STOP";
     barsSinceEntry: number;
   };
   skipStateTracking?: boolean;
+  /** true если последняя свеча закрыта (по умолчанию true); false — исключить формирующуюся свечу */
+  lastBarClosed?: boolean;
+  /** Изоляция ключей анти-фликера и истории между сессиями/тестами */
+  cacheScope?: string;
 }
 
 // Дефолтные веса 7 слоёв UFE v1 (сумма = 1.00)
@@ -188,16 +210,58 @@ export const DEFAULT_UFE_WEIGHTS: Record<UnifiedLayerId, number> = {
   L7: 0.10  // Legacy Wave (Pine Engine)
 };
 
+export function normalizeUfeWeights(
+  partial?: Partial<Record<UnifiedLayerId, number>> | null
+): Record<UnifiedLayerId, number> {
+  const merged: Record<UnifiedLayerId, number> = { ...DEFAULT_UFE_WEIGHTS };
+  if (partial && typeof partial === "object") {
+    for (const k of Object.keys(DEFAULT_UFE_WEIGHTS) as UnifiedLayerId[]) {
+      const v = partial[k];
+      if (typeof v === "number" && Number.isFinite(v) && v >= 0) {
+        merged[k] = v;
+      }
+    }
+  }
+  const sum = Object.values(merged).reduce((s, v) => s + v, 0);
+  if (!(sum > 0)) return { ...DEFAULT_UFE_WEIGHTS };
+  const out = { ...merged };
+  for (const k of Object.keys(out) as UnifiedLayerId[]) {
+    out[k] = Number((merged[k] / sum).toFixed(6));
+  }
+  return out;
+}
+
+const CACHE_TTL_MS = 24 * 3600_000;
+const CACHE_MAX_ENTRIES = 500;
+
 // Хранилище истории состояний UFE
-const stateHistoryMap = new Map<string, Array<{ state: UnifiedPermissionState; timestamp: number }>>();
+const stateHistoryMap = new Map<string, { items: Array<{ state: UnifiedPermissionState; timestamp: number }>; updatedAt: number }>();
+
+function pruneMapByTtl<V extends { updatedAt?: number }>(map: Map<string, V>, now: number): void {
+  for (const [k, v] of map.entries()) {
+    if (typeof v.updatedAt === "number" && now - v.updatedAt > CACHE_TTL_MS) {
+      map.delete(k);
+    }
+  }
+  if (map.size > CACHE_MAX_ENTRIES) {
+    const excess = map.size - CACHE_MAX_ENTRIES;
+    let count = 0;
+    for (const k of map.keys()) {
+      map.delete(k);
+      if (++count >= excess) break;
+    }
+  }
+}
 
 export function recordStateHistory(key: string, state: UnifiedPermissionState, now: number): Array<{ state: UnifiedPermissionState; timestamp: number }> {
-  let hist = stateHistoryMap.get(key) || [];
+  pruneMapByTtl(stateHistoryMap, now);
+  const existing = stateHistoryMap.get(key);
+  let hist = existing ? [...existing.items] : [];
   if (hist.length === 0 || hist[hist.length - 1].state !== state) {
     hist.push({ state, timestamp: now });
     if (hist.length > 5) hist = hist.slice(-5);
-    stateHistoryMap.set(key, hist);
   }
+  stateHistoryMap.set(key, { items: hist, updatedAt: now });
   return hist;
 }
 
@@ -329,12 +393,14 @@ interface AntiFlickerEntry {
   candidateState: UnifiedPermissionState;
   candidateCount: number;
   lastTransitionTime: number;
+  updatedAt: number;
 }
 
 const antiFlickerCache = new Map<string, AntiFlickerEntry>();
 
 export function clearUfeAntiFlickerCache(): void {
   antiFlickerCache.clear();
+  stateHistoryMap.clear();
 }
 
 /**
@@ -345,17 +411,21 @@ function applyAntiFlicker(
   rawState: UnifiedPermissionState,
   now: number
 ): UnifiedPermissionState {
+  pruneMapByTtl(antiFlickerCache, now);
   let entry = antiFlickerCache.get(key);
   if (!entry) {
     entry = {
       lastState: rawState,
       candidateState: rawState,
       candidateCount: 1,
-      lastTransitionTime: now
+      lastTransitionTime: now,
+      updatedAt: now
     };
     antiFlickerCache.set(key, entry);
     return rawState;
   }
+
+  entry.updatedAt = now;
 
   if (rawState === entry.lastState) {
     entry.candidateState = rawState;
@@ -385,11 +455,22 @@ function applyAntiFlicker(
  * Главный метод UFE v1: computeUnifiedForecast
  */
 export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedForecastResult {
+  const rawCandles = params.candles || [];
+  const candles =
+    params.lastBarClosed === false && rawCandles.length > 1
+      ? rawCandles.slice(0, -1)
+      : rawCandles;
+  const lastCandle = candles.length > 0 ? candles[candles.length - 1] : null;
+  const lastRawCandle = rawCandles.length > 0 ? rawCandles[rawCandles.length - 1] : null;
+  const lastClosedTimeMs = lastCandle && toMs(lastCandle.time) > 0 ? toMs(lastCandle.time) : 0;
+
+  const resolvedNow = typeof params.now === "number"
+    ? params.now
+    : (lastClosedTimeMs > 0 ? lastClosedTimeMs : Date.now());
+
   const {
-    candles,
     gexReport,
-    schedule = getSessionSchedule(new Date()),
-    adrPct = 50,
+    schedule = getSessionSchedule(new Date(resolvedNow)),
     adr = null,
     symbol = "XAUUSD",
     timeframe = "15m",
@@ -397,46 +478,56 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
     tickSize = 0.01,
     legacyWave = null,
     dynamicWeights,
-    now = Date.now(),
+    economicEvents,
     stateProgressionOverride,
-    skipStateTracking = false
+    skipStateTracking = false,
+    cacheScope = "default"
   } = params;
+  const now = resolvedNow;
 
-  const weights = { ...DEFAULT_UFE_WEIGHTS, ...(dynamicWeights || {}) };
-  const lastCandle = candles && candles.length > 0 ? candles[candles.length - 1] : null;
-  const spot = currentPrice ?? (lastCandle ? lastCandle.close : 4000);
+  const weights = normalizeUfeWeights(dynamicWeights);
+  const spot = currentPrice ?? (lastRawCandle ? lastRawCandle.close : (lastCandle ? lastCandle.close : 0));
 
-  // Расчет ATR
-  let atr = 15;
-  if (candles && candles.length >= 14) {
-    const atrArr = calcATR(candles as any, 14);
-    atr = atrArr[atrArr.length - 1] || 15;
-  }
-  if (!isFinite(atr) || atr <= 0) atr = 15;
+  // Проверка качества GEX: синтетический/устаревший/разреженный GEX не допускается к прогнозу
+  const gexQuality: GexQuality = resolveGexQuality(gexReport);
+  const usableGex = gexQuality === "live" ? gexReport : null;
 
-  const key = `${symbol}_${timeframe}`;
+  // Расчет ATR по Уайлдеру без выдуманных констант (при < 15 свечей -> NaN -> DEGRADED)
+  const rawAtr = candles && candles.length >= 15 ? atrWilder(candles, 14) : NaN;
+  const hasValidAtr = Number.isFinite(rawAtr) && rawAtr > 0;
+  const atr = hasValidAtr ? rawAtr : NaN;
 
-  // Вычисляем профиль объема (адаптивное окно для старших ТФ) и пулы для всех режимов
+  const anchorSuffix = lastClosedTimeMs > 0 ? `_${lastClosedTimeMs}` : "";
+  const historyKey = `${cacheScope}::${symbol}_${timeframe}${anchorSuffix}`;
+  const flickerKey = `${cacheScope}::${symbol}_${timeframe}`;
+
+  // Вычисляем профиль объема (адаптивное окно для старших ТФ) и пулы для всех режимов по закрытым барам
   const vpLookback = timeframe === "1d" ? 40 : timeframe === "4h" ? 60 : timeframe === "1h" ? 100 : 200;
   const vp = candles && candles.length >= 20 ? computeVolumeProfile(candles, vpLookback) : null;
-  const rawPools = candles && candles.length >= 20 ? detectLiquidityPools(candles) : [];
+  const rawPoolsAll = candles && candles.length >= 20 ? detectLiquidityPools(candles, 0.0008, symbol) : [];
+  const rawPools = rawPoolsAll.filter(p => (p.barsSinceFormed ?? 0) <= MARKET_STRUCTURE_CONFIG.maxAgeBars);
   const poolsChips = deduplicatePoolsForChips(rawPools, spot);
 
-  // 1. ПРОВЕРКА РЕЖИМА DEGRADED (< 50 свечей)
-  if (!candles || candles.length < 50) {
-    const hasWave = legacyWave?.direction === "LONG" || legacyWave?.direction === "SHORT";
+  // 1. ПРОВЕРКА РЕЖИМА DEGRADED (< 50 свечей или нет валидного ATR)
+  if (!candles || candles.length < 50 || !hasValidAtr) {
+    const hasWave = hasValidAtr && (legacyWave?.direction === "LONG" || legacyWave?.direction === "SHORT");
     if (!hasWave) {
+      const degradedReason = !hasValidAtr
+        ? "Недостаточно свечей для расчёта ATR(14) (< 15 свечей)"
+        : "Недостаточно данных (< 50 свечей) и нет подтверждённого Wave";
       const degradedNoWavePerm: UnifiedPermission = {
         state: "DEGRADED",
-        reasons: ["Недостаточно данных (< 50 свечей) и нет подтверждённого Wave"],
-        primaryReason: "Недостаточно свечей и нет Wave",
-        unblockTrigger: "Накопление 50 баров истории или появление Wave-сетапа",
+        reasons: [degradedReason],
+        primaryReason: !hasValidAtr ? "ATR недоступен (< 15 свечей)" : "Недостаточно свечей и нет Wave",
+        unblockTrigger: !hasValidAtr
+          ? "Накопление минимум 15 баров истории для расчёта ATR(14)"
+          : "Накопление 50 баров истории или появление Wave-сетапа",
         score: 0,
         activeLayers: [],
         allLayers: [],
-        arbiterNote: "DEGRADED: недостаточно данных и нет Wave (лестница не строится)"
+        arbiterNote: "DEGRADED: недостаточно данных (лестница не строится)"
       };
-      const hist = recordStateHistory(key, "DEGRADED", now);
+      const hist = recordStateHistory(historyKey, "DEGRADED", now);
       return {
         symbol,
         timeframe,
@@ -464,7 +555,12 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
         scheduleLabel: schedule?.labelRu || "Regular",
         stateHistoryLast5: hist,
         nextSetup: null,
-        invariantValid: true
+        invariantValid: true,
+        gexQuality,
+        gates: {
+          newsUnknown: !Array.isArray(economicEvents),
+          newsBlock: false
+        }
       };
     }
 
@@ -510,7 +606,7 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
     };
 
     const invValid = validateLadderInvariant(legDir, entryMid, sl, tp1Price, tp2Price, tp3Price);
-    const hist = recordStateHistory(key, "DEGRADED", now);
+    const hist = recordStateHistory(historyKey, "DEGRADED", now);
 
     return {
       symbol,
@@ -539,7 +635,12 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
       scheduleLabel: schedule?.labelRu || "Regular",
       stateHistoryLast5: hist,
       nextSetup: null,
-      invariantValid: invValid
+      invariantValid: invValid,
+      gexQuality,
+      gates: {
+        newsUnknown: !Array.isArray(economicEvents),
+        newsBlock: false
+      }
     };
   }
 
@@ -550,20 +651,25 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
 
   const cllSetup = computeConfluenceSetup({
     candles,
-    gexReport,
+    gexReport: usableGex,
     schedule,
     adrPct: effectiveAdrPct,
     symbol,
     timeframe,
     currentPrice: spot,
-    tickSize
+    tickSize,
+    economicEvents,
+    now,
+    lastBarClosed: true,
+    skipSetupPersistence: skipStateTracking,
+    cacheScope
   });
 
-  // Преобразуем слои CLL в UnifiedLayers с весами UFE
+  // Преобразуем слои CLL в UnifiedLayers с весами UFE (L6 — нейтральный модулятор)
   const cllLayers: UnifiedLayer[] = cllSetup.allLayers.map(l => ({
     id: l.id as UnifiedLayerId,
     name: l.name,
-    bias: l.bias,
+    bias: l.id === "L6" ? "NEUTRAL" : l.bias,
     zone: l.zone,
     weight: weights[l.id as UnifiedLayerId] || l.weight,
     tag: l.tag,
@@ -574,9 +680,9 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
   // 3. ДОБАВЛЕНИЕ СЛОЯ L7 (Legacy Wave)
   const legDir = legacyWave?.direction || "NONE";
   const cllDir = cllSetup.direction;
-  const targetDir = cllDir !== "NONE" ? cllDir : (legDir !== "NONE" ? legDir : "LONG");
+  const targetDir = cllDir !== "NONE" ? cllDir : legDir;
 
-  const l7Active = legDir !== "NONE" && (legDir === targetDir);
+  const l7Active = legDir !== "NONE" && (targetDir === "NONE" || legDir === targetDir);
   const l7Zone: [number, number] = legacyWave?.entry
     ? [legacyWave.entry - 0.15 * atr, legacyWave.entry + 0.15 * atr]
     : [spot - 0.15 * atr, spot + 0.15 * atr];
@@ -595,12 +701,34 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
   };
 
   const allLayers = [...cllLayers, l7Layer];
-  const activeLayers = allLayers.filter(l => l.active);
 
-  // Суммарный score 7 слоёв
-  const totalScore = Math.min(1.0, activeLayers.reduce((sum, l) => sum + l.weight, 0));
+  // Чистый перевес направленных слоёв L1..L5, L7; L6 — нейтральный модулятор уверенности
+  let ufeLongW = 0;
+  let ufeShortW = 0;
+  const ufeLongLayers: UnifiedLayer[] = [];
+  const ufeShortLayers: UnifiedLayer[] = [];
+  let ufeL6Bonus = 0;
 
-  // 4. ПРАВИЛА АРБИТРАЖА И ГОЛОСОВАНИЯ
+  for (const layer of allLayers) {
+    if (!layer.active) continue;
+    if (layer.id === "L6" || layer.bias === "NEUTRAL") {
+      if (layer.id === "L6") ufeL6Bonus += layer.weight;
+      continue;
+    }
+    if (layer.bias === "LONG") {
+      ufeLongW += layer.weight;
+      ufeLongLayers.push(layer);
+    } else if (layer.bias === "SHORT") {
+      ufeShortW += layer.weight;
+      ufeShortLayers.push(layer);
+    }
+  }
+
+  const scoreLong = Number(ufeLongW.toFixed(2));
+  const scoreShort = Number(ufeShortW.toFixed(2));
+  const scoreNet = Number(Math.abs(ufeLongW - ufeShortW).toFixed(2));
+
+  // 4. ПРАВИЛА АРБИТРАЖА И ГОЛОСОВАНИЯ (без системного уклона в LONG)
   let decidedDirection: "LONG" | "SHORT" | "NONE" = cllDir;
   let arbiterNote = "Согласие моделей (CLL + Wave)";
   let isModelConflict = false;
@@ -615,15 +743,15 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
     } else if (cllSetup.score >= 0.70 && cllSetup.score < 0.80) {
       decidedDirection = cllDir;
       isModelConflict = true;
-      arbiterNote = `Конфликт моделей: CLL (${cllDir}) vs Wave (${legDir}) при S=${totalScore.toFixed(2)}`;
+      arbiterNote = `Конфликт моделей: CLL (${cllDir}) vs Wave (${legDir})`;
       modelConflictTrigger = cllDir === "LONG"
         ? `Пробой максимума ${cllSetup.entryZone[1].toFixed(2)} или свип ${cllSetup.entryZone[0].toFixed(2)}`
         : `Пробой минимума ${cllSetup.entryZone[0].toFixed(2)} или свип ${cllSetup.entryZone[1].toFixed(2)}`;
     } else {
-      const gexRegime = gexReport?.regime || "";
+      const gexRegime = usableGex?.regime || "";
       const isGexWaveShift =
-        (legDir === "LONG" && (gexRegime.includes("BULL") || (gexReport?.callWall && spot > gexReport.callWall))) ||
-        (legDir === "SHORT" && (gexRegime.includes("BEAR") || (gexReport?.putWall && spot < gexReport.putWall)));
+        (legDir === "LONG" && (gexRegime.includes("BULL") || (usableGex?.callWall && spot > usableGex.callWall))) ||
+        (legDir === "SHORT" && (gexRegime.includes("BEAR") || (usableGex?.putWall && spot < usableGex.putWall)));
 
       if (isGexWaveShift) {
         decidedDirection = legDir;
@@ -640,8 +768,108 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
     decidedDirection = cllDir;
     arbiterNote = legDir === cllDir ? "Согласие моделей (CLL + Wave)" : "CLL активен";
   } else {
-    decidedDirection = "LONG";
-    arbiterNote = "Нейтральный рынок: дефолтная сетка ликвидности";
+    decidedDirection = "NONE";
+    arbiterNote = "Нейтральный рынок / паритет весов — направление не определено";
+  }
+
+  // Направленные слои выбранной стороны; totalScore учитывает чистый перевес + нейтральный модулятор L6
+  const winningSideLayers =
+    decidedDirection === "LONG"
+      ? ufeLongLayers
+      : decidedDirection === "SHORT"
+      ? ufeShortLayers
+      : [];
+  const l6ModLayer = allLayers.find(l => l.id === "L6" && l.active);
+  const activeLayers =
+    decidedDirection !== "NONE" && l6ModLayer
+      ? [...winningSideLayers, l6ModLayer]
+      : winningSideLayers;
+
+  const totalScore =
+    decidedDirection === "NONE"
+      ? 0
+      : Math.min(1.0, Number((scoreNet + (scoreNet > 0 ? ufeL6Bonus : 0)).toFixed(2)));
+
+  // Если направление не определено -> BLOCKED при newsBlock, иначе честный CONDITIONAL / NONE без вымышленной LONG-лестницы
+  if (decidedDirection === "NONE") {
+    const isScalpNeutral = Boolean(isAdrAvailable && adrUsed !== null && adrUsed >= 85);
+    const isNewsBlockedNeutral = Boolean(cllSetup.gates.newsBlock);
+    const rawNeutralState: UnifiedPermissionState = isNewsBlockedNeutral ? "BLOCKED" : "CONDITIONAL";
+    const finalNeutralState = skipStateTracking
+      ? rawNeutralState
+      : applyAntiFlicker(flickerKey, rawNeutralState, now);
+    const neutralHist = skipStateTracking
+      ? (stateHistoryMap.get(historyKey)?.items || [])
+      : recordStateHistory(historyKey, finalNeutralState, now);
+
+    return {
+      symbol,
+      timeframe,
+      timestamp: now,
+      direction: "NONE",
+      scoreLong,
+      scoreShort,
+      scoreNet,
+      entryZone: [spot, spot],
+      entryMid: Number(spot.toFixed(2)),
+      sl: Number(spot.toFixed(2)),
+      managedSl: Number(spot.toFixed(2)),
+      riskR: 0,
+      riskAtrRatio: 0,
+      atr: Number(atr.toFixed(2)),
+      tp1: { price: 0, tag: "[NO_SETUP]", r: 0 },
+      tp2: null,
+      tp3: null,
+      planB: null,
+      permission: {
+        state: finalNeutralState,
+        reasons: isNewsBlockedNeutral
+          ? [cllSetup.gates.newsDetails || "Новостное макро-окно (высокая волатильность)"]
+          : ["Паритет или недостаточный перевес слоёв — ожидание направления"],
+        reasonsDetailed: isNewsBlockedNeutral
+          ? [
+              {
+                code: "NEWS_WINDOW",
+                text: cllSetup.gates.newsDetails || "Новостное макро-окно",
+                unblockTrigger: "Истечение окна ±15 мин от выхода новости"
+              }
+            ]
+          : [
+              {
+                code: "NEUTRAL_MARKET",
+                text: "Нейтральный рынок / паритет LONG и SHORT",
+                unblockTrigger: "Появление перевеса слоёв и импульсного BOS"
+              }
+            ],
+        primaryReason: isNewsBlockedNeutral ? "Новостное окно" : "Нейтральный рынок (нет направления)",
+        unblockTrigger: isNewsBlockedNeutral
+          ? "Истечение окна ±15 мин от выхода новости"
+          : "Ожидание подтверждения направления",
+        score: totalScore,
+        scoreLong,
+        scoreShort,
+        scoreNet,
+        activeLayers: [],
+        allLayers,
+        arbiterNote
+      },
+      stateProgression: stateProgressionOverride || { stage: "ST0", barsSinceEntry: 0 },
+      isScalpMode: isScalpNeutral,
+      cllSetup,
+      legacyWave,
+      poolsChips,
+      vp,
+      adr: adr || { available: false, adr14: null, todayRange: 0, usedPct: null },
+      scheduleLabel: schedule?.labelRu || "Regular",
+      stateHistoryLast5: neutralHist,
+      nextSetup: null,
+      invariantValid: true,
+      gexQuality,
+      gates: {
+        newsUnknown: cllSetup.gates.newsUnknown,
+        newsBlock: cllSetup.gates.newsBlock
+      }
+    };
   }
 
   // 5. ПОСТРОЕНИЕ ПОЛНОЙ ГАРАНТИРОВАННОЙ ЛЕСТНИЦЫ С СОБЛЮДЕНИЕМ НАПРАВЛЕНИЯ
@@ -653,28 +881,30 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
   let tp3: ConfluenceTarget | null = null;
   let noRealTarget = false;
 
-  const minRiskAllowed = Math.max(4 * tickSize, 0.25 * atr);
-  const maxRiskAllowed = Math.max(minRiskAllowed * 1.05, 1.6 * atr);
+  const minRiskAllowed = Math.max(4 * tickSize, RISK_LIMITS.minAtr * atr);
+  const maxRiskAllowed = Math.max(minRiskAllowed * 1.05, RISK_LIMITS.getMaxAtr(timeframe) * atr);
   const buffer = Math.max(0.25 * atr, 5 * tickSize);
 
+  const isHtfUfe = timeframe === "1h" || timeframe === "4h" || timeframe === "1d";
+
   const wallCap: number | null =
-    decidedDirection === "LONG" && gexReport?.callWall && isFinite(gexReport.callWall) && Number(gexReport.callWall) > 0
-      ? Number(gexReport.callWall) + atr
-      : decidedDirection === "SHORT" && gexReport?.putWall && isFinite(gexReport.putWall) && Number(gexReport.putWall) > 0
-      ? Number(gexReport.putWall) - atr
+    decidedDirection === "LONG" && usableGex?.callWall && isFinite(usableGex.callWall) && Number(usableGex.callWall) > 0
+      ? Number(usableGex.callWall) + atr
+      : decidedDirection === "SHORT" && usableGex?.putWall && isFinite(usableGex.putWall) && Number(usableGex.putWall) > 0
+      ? Number(usableGex.putWall) - atr
       : null;
 
-  // Сбор реальных структурных уровней для таргетов (GEX + VP + Liquidity Pools)
+  // Сбор реальных структурных уровней для таргетов (GEX + VP + актуальные неснятые пулы <= maxAgeBars)
   const realLevels: Array<{ price: number; tag: string }> = [];
   const pushRealLevel = (p: any, tag: string) => {
     const n = Number(p);
     if (isFinite(n) && n > 0) realLevels.push({ price: n, tag });
   };
-  if (gexReport) {
-    pushRealLevel(gexReport.callWall, `[CW ${Number(gexReport.callWall).toFixed(0)}]`);
-    pushRealLevel(gexReport.putWall, `[PW ${Number(gexReport.putWall).toFixed(0)}]`);
-    pushRealLevel(gexReport.maxPain, "[Magnet]");
-    pushRealLevel(gexReport.gammaFlip, "[Flip]");
+  if (usableGex) {
+    pushRealLevel(usableGex.callWall, `[CW ${Number(usableGex.callWall).toFixed(0)}]`);
+    pushRealLevel(usableGex.putWall, `[PW ${Number(usableGex.putWall).toFixed(0)}]`);
+    pushRealLevel(usableGex.maxPain, "[Magnet]");
+    pushRealLevel(usableGex.gammaFlip, "[Flip]");
   }
   if (vp) {
     pushRealLevel(vp.poc, "[POC]");
@@ -682,7 +912,7 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
     pushRealLevel(vp.val, "[VAL]");
   }
   for (const p of rawPools) {
-    if (!p.swept && isFinite(p.price) && p.price > 0) {
+    if (!p.swept && isFinite(p.price) && p.price > 0 && (p.barsSinceFormed ?? 0) <= MARKET_STRUCTURE_CONFIG.maxAgeBars) {
       pushRealLevel(p.price, `[${p.type}]`);
     }
   }
@@ -694,9 +924,11 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
   ): { price: number; tag: string; foundReal: boolean } => {
     const isLong = dir === "LONG";
     const minDistPrice = isLong ? eMid + 1.5 * baseR : eMid - 1.5 * baseR;
+    const maxTp1Dist = isHtfUfe ? Math.max(3.2 * baseR, 3.2 * atr) : Math.max(5.0 * baseR, 6.2 * atr);
 
     const validReal = realLevels
       .filter(lvl => {
+        if (Math.abs(lvl.price - eMid) > maxTp1Dist + 1e-4) return false;
         if (isLong) {
           if (lvl.price < minDistPrice - 1e-4) return false;
           if (wallCap !== null && lvl.price > wallCap + 1e-4) return false;
@@ -727,7 +959,7 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
     const minTp2Price = isLong
       ? Math.max(eMid + 2.6 * baseR, tp1Price + 0.8 * atr)
       : Math.min(eMid - 2.6 * baseR, tp1Price - 0.8 * atr);
-    const maxTp2Dist = Math.max(4.8 * baseR, 5.5 * atr);
+    const maxTp2Dist = isHtfUfe ? Math.max(3.8 * baseR, 3.8 * atr) : Math.max(4.8 * baseR, 5.5 * atr);
     const maxTp2Price = isLong ? eMid + maxTp2Dist : eMid - maxTp2Dist;
 
     if (wallCap !== null && ((isLong && minTp2Price > wallCap + 1e-4) || (!isLong && minTp2Price < wallCap - 1e-4))) {
@@ -936,8 +1168,8 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
   const riskAtrRatio = riskR / atr;
 
   // 2.6 Ограничитель раннера TP3: cap min(6R, 3*ATR, |CW-PW|) И wall cap (CW+1ATR / PW-1ATR)
-  const gexCorridor = (gexReport?.callWall && gexReport?.putWall && isFinite(gexReport.callWall) && isFinite(gexReport.putWall))
-    ? Math.abs(Number(gexReport.callWall) - Number(gexReport.putWall))
+  const gexCorridor = (usableGex?.callWall && usableGex?.putWall && isFinite(usableGex.callWall) && isFinite(usableGex.putWall))
+    ? Math.abs(Number(usableGex.callWall) - Number(usableGex.putWall))
     : 0.05 * spot;
   const maxRunnerDist = Math.min(6 * riskR, 3 * atr, gexCorridor);
 
@@ -1086,16 +1318,18 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
       primaryReason = "ADR >= 85% исчерпан";
       unblockTrigger = "Откат от экстремума дня либо новая сессия";
     }
-  } else if (totalScore < 0.70 || activeLayers.length < 4) {
+  } else if (totalScore < 0.70 || winningSideLayers.length < 3 || scoreNet < 0.35) {
     rawState = "CONDITIONAL";
-    reasons.push(`Score S=${totalScore.toFixed(2)} (<0.70) или активных слоёв ${activeLayers.length}/7 (нужно >=4)`);
+    reasons.push(
+      `Score S=${totalScore.toFixed(2)} (net=${scoreNet.toFixed(2)}) или направленных слоёв ${winningSideLayers.length} (нужно S>=0.70, >=3 направленных слоёв)`
+    );
     reasonsDetailed.push({
       code: "INSUFFICIENT_CONFLUENCE",
-      text: `Score S=${totalScore.toFixed(2)} (<0.70) или слоёв ${activeLayers.length}/7`,
-      unblockTrigger: "Ждать свип пула или подтверждение дельты"
+      text: `Score S=${totalScore.toFixed(2)}, net=${scoreNet.toFixed(2)}, слоёв ${winningSideLayers.length}`,
+      unblockTrigger: "Ждать свип пула или подтверждение прокси-дельты"
     });
-    primaryReason = `Недостаточно подтверждений (${activeLayers.length}/7 слоёв)`;
-    unblockTrigger = "Ждать свип пула или подтверждение дельты";
+    primaryReason = `Недостаточно подтверждений (${winningSideLayers.length} напр. слоёв, S=${totalScore.toFixed(2)})`;
+    unblockTrigger = "Ждать свип пула или подтверждение прокси-дельты";
   } else if (!l1GexActive && !cllLayers.find(l => l.id === "L2")?.active) {
     rawState = "CONDITIONAL";
     reasons.push("Отсутствует подтверждение институциональных уровней (L1 GEX или L2 VP)");
@@ -1115,10 +1349,9 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
     tp3 = null;
   }
 
-  // 8. УПРАВЛЯЕМЫЙ СТОП (managedSl)
+  // 8. УПРАВЛЯЕМЫЙ СТОП (managedSl) — единственное место перевода в БУ
   let managedSl = sl;
   if (stage === "TP1" || cllSetup.status === "TP1_HIT") {
-    // BE + 0.15R
     managedSl = decidedDirection === "LONG"
       ? Number((entryMid + 0.15 * riskR).toFixed(2))
       : Number((entryMid - 0.15 * riskR).toFixed(2));
@@ -1151,10 +1384,10 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
   }
 
   // 10. ПРИМЕНЕНИЕ АНТИ-ФЛИКЕРА (для синтетического nextSetup не трогаем основной кэш)
-  const finalState = skipStateTracking ? rawState : applyAntiFlicker(key, rawState, now);
+  const finalState = skipStateTracking ? rawState : applyAntiFlicker(flickerKey, rawState, now);
   const stateHistory = skipStateTracking
-    ? (stateHistoryMap.get(key) || [])
-    : recordStateHistory(key, finalState, now);
+    ? (stateHistoryMap.get(historyKey)?.items || [])
+    : recordStateHistory(historyKey, finalState, now);
 
   const permission: UnifiedPermission = {
     state: finalState,
@@ -1163,6 +1396,9 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
     primaryReason: finalState === rawState ? primaryReason : `Стабилизация: ${primaryReason}`,
     unblockTrigger,
     score: totalScore,
+    scoreLong,
+    scoreShort,
+    scoreNet,
     activeLayers,
     allLayers,
     arbiterNote
@@ -1171,7 +1407,6 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
   // 11. ПОДГОТОВКА NEXT_SETUP ДЛЯ EXPIRED
   let nextSetup: UnifiedForecastResult | null = null;
   if (!skipStateTracking && finalState === "EXPIRED" && candles.length >= 50) {
-    // Генерируем свежий активный сетап от текущего бара без перезаписи кэша/истории
     nextSetup = computeUnifiedForecast({
       ...params,
       stateProgressionOverride: { stage: "ST0", barsSinceEntry: 0 },
@@ -1184,6 +1419,9 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
     timeframe,
     timestamp: now,
     direction: decidedDirection,
+    scoreLong,
+    scoreShort,
+    scoreNet,
     entryZone,
     entryMid: Number(entryMid.toFixed(2)),
     sl: Number(sl.toFixed(2)),
@@ -1214,7 +1452,12 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
     scheduleLabel: schedule?.labelRu || "Regular",
     stateHistoryLast5: stateHistory,
     nextSetup,
-    invariantValid
+    invariantValid,
+    gexQuality,
+    gates: {
+      newsUnknown: cllSetup.gates.newsUnknown,
+      newsBlock: cllSetup.gates.newsBlock
+    }
   };
 }
 
@@ -1280,6 +1523,16 @@ export interface DualPlanBanner {
   poolsChips: PoolChip[]; // <= 4 chips
 }
 
+export interface DualPlanObservation {
+  direction: "LONG" | "SHORT";
+  timeframe: string;
+  score: number;
+  entryZone: [number, number];
+  entryMid: number;
+  atr: number;
+  reason: string;
+}
+
 export interface DualPlanResult {
   symbol: string;
   workingTimeframe: string;
@@ -1292,6 +1545,8 @@ export interface DualPlanResult {
   activeRole: "TREND" | "COUNTER" | null;
   ladders: DualPlanLadder[]; // strictly <= 2, no EXPIRED/STOPPED/WAIT
   maxLadders: 2;
+  htfTrendFilter?: "LONG" | "SHORT" | "SIDEWAYS" | null;
+  observation?: DualPlanObservation | null;
   banner: DualPlanBanner;
 }
 
@@ -1306,6 +1561,10 @@ export interface ComputeDualPlanOptions {
   sessionEnded?: boolean;
   masterBosDirection?: "LONG" | "SHORT" | null;
   skipAntiRepaint?: boolean;
+  /** Независимый фильтр тренда старшего ТФ (свинги HH/HL + наклон EMA(50)) */
+  htfTrendFilter?: "LONG" | "SHORT" | "SIDEWAYS" | null;
+  htfCandles?: CandleLike[];
+  cacheScope?: string;
 }
 
 export interface DualPlanAntiRepaintEntry {
@@ -1314,6 +1573,7 @@ export interface DualPlanAntiRepaintEntry {
   trend: DualPlanLadder | DualPlanWaitTrend;
   counter: DualPlanLadder | null;
   counterBlockReason: string | null;
+  updatedAt: number;
 }
 
 const dualPlanGeometryLockMap = new Map<string, DualPlanAntiRepaintEntry>();
@@ -1422,6 +1682,11 @@ function validateAndCapTrendSetup(
     pState !== "SCALP"
   ) {
     return { valid: false, reason: `статус ${pState}` };
+  }
+
+  // Этап 3.10: Сетапы CONDITIONAL при score < 0.70 допускаются только как «наблюдение», но не как ТРЕНД
+  if (pState === "CONDITIONAL" && (setup.permission?.score ?? 0) < 0.70) {
+    return { valid: false, reason: `CONDITIONAL при S=${(setup.permission?.score ?? 0).toFixed(2)} < 0.70 (наблюдение)` };
   }
 
   const stage = setup.stateProgression?.stage;
@@ -1599,7 +1864,8 @@ function evaluateCounterPlan(
   schedule: SessionSchedule,
   spot: number,
   anchorBarTime: number,
-  opts: ComputeDualPlanOptions
+  opts: ComputeDualPlanOptions,
+  independentHtfTrend: "LONG" | "SHORT" | "SIDEWAYS" | null
 ): { counter: DualPlanLadder; blockReason: null } | { counter: null; blockReason: string } {
   // Check opposite direction
   if (workingSetup.direction !== "LONG" && workingSetup.direction !== "SHORT") {
@@ -1607,6 +1873,12 @@ function evaluateCounterPlan(
   }
   if (workingSetup.direction === trend.direction) {
     return { counter: null, blockReason: `направление совпадает с ТРЕНД (${trend.direction})` };
+  }
+  if (independentHtfTrend === "SIDEWAYS") {
+    return { counter: null, blockReason: "независимый фильтр HTF (HH/HL + EMA50) в боковике" };
+  }
+  if ((independentHtfTrend === "LONG" || independentHtfTrend === "SHORT") && workingSetup.direction === independentHtfTrend) {
+    return { counter: null, blockReason: `совпадает с независимым трендом HTF (${independentHtfTrend})` };
   }
 
   const wState = workingSetup.permission?.state;
@@ -1940,10 +2212,9 @@ export function computeDualPlan(
   setupsByTf: Partial<Record<string, UnifiedForecastResult | null>>,
   gex: any = null,
   propContext: any = null,
-  schedule: SessionSchedule = getSessionSchedule(new Date()),
+  schedule?: SessionSchedule,
   opts: ComputeDualPlanOptions = {}
 ): DualPlanResult {
-  const now = opts.now ?? Date.now();
   const workingTfLower = (opts.workingTimeframe || "").toLowerCase();
   const workingRank = opts.workingTimeframe ? getTfRank(opts.workingTimeframe) : 99;
   const orderedKeys = Object.keys(setupsByTf)
@@ -1967,15 +2238,28 @@ export function computeDualPlan(
     firstSetup?.entryMid ??
     0;
 
-  const anchorBarTime = opts.anchorBarTime ?? workingSetup?.timestamp ?? firstSetup?.timestamp ?? now;
-  const lockKey = `${symbol}_${workingTf}`;
+  const anchorBarTime = opts.anchorBarTime ?? workingSetup?.timestamp ?? firstSetup?.timestamp ?? (opts.now ?? Date.now());
+  const now = opts.now ?? anchorBarTime;
+  const resolvedSchedule = schedule ?? getSessionSchedule(new Date(now));
+  const cacheScope = opts.cacheScope || "default";
+  const lockKey = `${cacheScope}::${symbol}_${workingTf}`;
+  pruneMapByTtl(dualPlanGeometryLockMap, now);
   const locked = !opts.skipAntiRepaint ? dualPlanGeometryLockMap.get(lockKey) : undefined;
 
-  // 1. Старший валидный HTF-мастер (сверху вниз: 1d -> 4h -> 1h -> ...) определяет глобальное направление тренда;
-  //    затем выбираем адекватный масштаб графика:
-  //    (а) если рабочий ТФ сам валиден и сонаправлен с HTF-мастером (или HTF отсутствует) — используем рабочий ТФ;
-  //    (б) иначе (рабочий ТФ в контртренде или невалиден) берём БЛИЖАЙШИЙ старший валидный ТФ в направлении HTF-мастера
-  //        (снизу вверх от workingTf: например 30m для 15m), чтобы 15m не перепрыгивал через валидный 30m на 4H.
+  // Независимое определение тренда старшего ТФ (свинги HH/HL + наклон EMA(50))
+  const independentHtfTrend: "LONG" | "SHORT" | "SIDEWAYS" | null =
+    opts.htfTrendFilter !== undefined
+      ? opts.htfTrendFilter
+      : opts.htfCandles && opts.htfCandles.length >= 20
+      ? computeIndependentTrendFilter(opts.htfCandles).direction
+      : propContext?.masterStructure?.trend === "BULLISH"
+      ? "LONG"
+      : propContext?.masterStructure?.trend === "BEARISH"
+      ? "SHORT"
+      : null;
+
+  const effectiveGex = resolveGexQuality(gex) === "live" ? gex : null;
+
   let htfTrend: DualPlanLadder | null = null;
   let htfTrendRaw: UnifiedForecastResult | null = null;
   let lastRejectReason = "нет валидного HTF сетапа";
@@ -1983,7 +2267,7 @@ export function computeDualPlan(
   for (const tfKey of orderedKeys) {
     const candidate = setupsByTf[tfKey];
     if (!candidate) continue;
-    const res = validateAndCapTrendSetup(candidate, gex, propContext, spot, anchorBarTime);
+    const res = validateAndCapTrendSetup(candidate, effectiveGex, propContext, spot, anchorBarTime);
     if (res.valid) {
       htfTrend = res.ladder;
       htfTrendRaw = candidate;
@@ -1997,7 +2281,7 @@ export function computeDualPlan(
   let selectedTrendRaw: UnifiedForecastResult | null = htfTrendRaw;
 
   const workingRes = workingSetup
-    ? validateAndCapTrendSetup(workingSetup, gex, propContext, spot, anchorBarTime)
+    ? validateAndCapTrendSetup(workingSetup, effectiveGex, propContext, spot, anchorBarTime)
     : null;
 
   if (workingSetup && workingRes?.valid && (!htfTrend || workingRes.ladder.direction === htfTrend.direction)) {
@@ -2010,7 +2294,7 @@ export function computeDualPlan(
     for (const tfKey of nearestAlignedKeys) {
       const candidate = setupsByTf[tfKey];
       if (!candidate) continue;
-      const res = validateAndCapTrendSetup(candidate, gex, propContext, spot, anchorBarTime);
+      const res = validateAndCapTrendSetup(candidate, effectiveGex, propContext, spot, anchorBarTime);
       if (res.valid && res.ladder.direction === htfTrend.direction) {
         selectedTrend = res.ladder;
         selectedTrendRaw = candidate;
@@ -2039,10 +2323,30 @@ export function computeDualPlan(
     };
   }
 
+  // Наблюдение: CONDITIONAL при S < 0.70 с направлением (не торгуется, только маркер наблюдения)
+  let observation: DualPlanObservation | null = null;
+  if (
+    trend.status === "WAIT" &&
+    workingSetup &&
+    workingSetup.permission?.state === "CONDITIONAL" &&
+    (workingSetup.permission?.score ?? 0) < 0.70 &&
+    (workingSetup.direction === "LONG" || workingSetup.direction === "SHORT") &&
+    Number.isFinite(workingSetup.entryMid)
+  ) {
+    observation = {
+      direction: workingSetup.direction,
+      timeframe: workingSetup.timeframe,
+      score: workingSetup.permission.score,
+      entryZone: workingSetup.entryZone,
+      entryMid: workingSetup.entryMid,
+      atr: workingSetup.atr,
+      reason: `Наблюдение: S=${workingSetup.permission.score.toFixed(2)} < 0.70`
+    };
+  }
+
   // 2. Выбираем рабочий ТФ для контртренда (противоположное направление)
   let counterCandidateSetup: UnifiedForecastResult | null = workingSetup || null;
   if (trend.status !== "WAIT" && orderedKeys.length > 1) {
-    // Предпочитаем workingTf, либо младший ТФ отличного направления
     if (workingSetup && workingSetup.timeframe !== trend.timeframe && workingSetup.direction !== trend.direction) {
       counterCandidateSetup = workingSetup;
     } else {
@@ -2068,12 +2372,13 @@ export function computeDualPlan(
       trend,
       selectedTrendRaw!,
       counterCandidateSetup,
-      gex,
+      effectiveGex,
       propContext,
-      schedule,
+      resolvedSchedule,
       spot,
       anchorBarTime,
-      opts
+      { ...opts, now },
+      independentHtfTrend
     );
     counter = evalRes.counter;
     counterBlockReason = evalRes.blockReason;
@@ -2085,7 +2390,6 @@ export function computeDualPlan(
     const lockedTrendStatus = locked.trend.status;
     const lockedCounterDir = locked.counter?.direction ?? null;
 
-    // Проверка на SL, kill-switch, expiry или закрытие нового бара со сменой структуры
     const isHitSl = (l: DualPlanLadder | null): boolean => {
       if (!l || spot <= 0) return false;
       return l.direction === "LONG" ? spot <= l.sl : spot >= l.sl;
@@ -2116,8 +2420,7 @@ export function computeDualPlan(
       locked.trend.status !== "IN_POSITION";
     const counterKillSwitchFired = Boolean(
       locked.counter &&
-        (!counter && counterBlockReason?.startsWith("kill-switch")) ||
-        (locked.counter && trendBecameInPosition)
+        ((!counter && Boolean(counterBlockReason?.startsWith("kill-switch"))) || trendBecameInPosition)
     );
 
     if (
@@ -2126,7 +2429,6 @@ export function computeDualPlan(
       !barClosedAndStructureChanged &&
       !counterExpired
     ) {
-      // Сохраняем зафиксированную геометрию без перерисовки; при входе в позицию обновляем лишь status/managedSl
       if (locked.trend.status !== "WAIT") {
         const atrT = Math.max(0.1, locked.trend.atr);
         const liveInPos = trend.status === "IN_POSITION" && trend.direction === locked.trend.direction;
@@ -2172,7 +2474,8 @@ export function computeDualPlan(
       anchorBarTime: lockedAnchor,
       trend,
       counter,
-      counterBlockReason
+      counterBlockReason,
+      updatedAt: now
     });
   }
 
@@ -2180,7 +2483,8 @@ export function computeDualPlan(
   const renderable: DualPlanLadder[] = [];
   if (
     trend.status !== "WAIT" &&
-    trend.permissionState !== "EXPIRED"
+    trend.permissionState !== "EXPIRED" &&
+    !(trend.permissionState === "CONDITIONAL" && trend.score < 0.70)
   ) {
     renderable.push(trend);
   }
@@ -2250,6 +2554,8 @@ export function computeDualPlan(
     activeRole,
     ladders: finalLadders,
     maxLadders: 2,
+    htfTrendFilter: independentHtfTrend,
+    observation,
     banner: {
       trendRow,
       counterRow,

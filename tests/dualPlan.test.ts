@@ -11,6 +11,7 @@ import { buildPropContext, CandleLike } from "../server/propContextEngine";
 import { buildSeniorPropTraderSystemInstruction, formatPropContextForPrompt } from "../server/seniorPropTraderPrompt";
 import { formatPropOverlayAdrBadge } from "../src/components/PropDeskOverlay";
 import { getSessionSchedule } from "../src/lib/marketSessions";
+import { registerSuite } from "./helpers/vitestCompat";
 
 function makeSetup(overrides: {
   symbol?: string;
@@ -175,6 +176,7 @@ const activeSchedule = {
   isWeekend: false
 };
 
+registerSuite("Dual-Plan Protocol: TREND + COUNTER", () => {
 // ---------------------------------------------------------------------------
 // 1. Counter-LONG у PW + L4 дивергенция в +GEX -> разрешён, TP2=cap, size=0.5
 // ---------------------------------------------------------------------------
@@ -210,7 +212,7 @@ clearDualPlanCache();
     baseGexPos,
     basePropContext,
     activeSchedule,
-    { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 2982, anchorBarTime: 1_750_000_000 }
+    { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 2982, anchorBarTime: 1_750_000_000, now: Date.parse("2026-06-15T14:00:00Z") }
   );
 
   assert.equal(res.trend.role, "TREND");
@@ -267,7 +269,7 @@ clearDualPlanCache();
     farGex,
     farPoolsProp,
     activeSchedule,
-    { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 3015, anchorBarTime: 1_750_000_900 }
+    { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 3015, anchorBarTime: 1_750_000_900, now: Date.parse("2026-06-15T14:00:00Z") }
   );
 
   assert.equal(res.counter, null);
@@ -307,7 +309,7 @@ clearDualPlanCache();
     gexNeg,
     propNoL4,
     activeSchedule,
-    { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 2982, skipAntiRepaint: true }
+    { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 2982, skipAntiRepaint: true, now: Date.parse("2026-06-15T14:00:00Z") }
   );
   assert.equal(resNoL4.counter, null);
   assert.ok(resNoL4.counterBlockReason?.includes("L4"));
@@ -326,7 +328,7 @@ clearDualPlanCache();
     gexNeg,
     basePropContext,
     activeSchedule,
-    { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 2982, skipAntiRepaint: true }
+    { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 2982, skipAntiRepaint: true, now: Date.parse("2026-06-15T14:00:00Z") }
   );
   assert.ok(resWithL4.counter, "-GEX with L4 divergence must permit SCALP counter");
   assert.equal(resWithL4.counter!.status, "SCALP");
@@ -367,7 +369,7 @@ clearDualPlanCache();
     baseGexPos,
     basePropContext,
     activeSchedule,
-    { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 2982, skipAntiRepaint: true }
+    { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 2982, skipAntiRepaint: true, now: Date.parse("2026-06-15T14:00:00Z") }
   );
   assert.equal(resInPos.counter, null);
   assert.ok(resInPos.counterBlockReason?.startsWith("kill-switch"));
@@ -387,7 +389,7 @@ clearDualPlanCache();
     baseGexPos,
     basePropContext,
     activeSchedule,
-    { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 2982, masterBosDirection: "SHORT", skipAntiRepaint: true }
+    { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 2982, masterBosDirection: "SHORT", skipAntiRepaint: true, now: Date.parse("2026-06-15T14:00:00Z") }
   );
   assert.equal(resBos.counter, null);
   assert.ok(resBos.counterBlockReason?.includes("kill-switch: BOS мастера"));
@@ -397,7 +399,7 @@ clearDualPlanCache();
     baseGexPos,
     basePropContext,
     activeSchedule,
-    { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 3050, skipAntiRepaint: true }
+    { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 3050, skipAntiRepaint: true, now: Date.parse("2026-06-15T14:00:00Z") }
   );
   assert.equal(resInZone.counter, null);
   assert.ok(resInZone.counterBlockReason?.includes("kill-switch: цена в зоне входа ТРЕНД"));
@@ -435,7 +437,7 @@ clearDualPlanCache();
     gexTightCap,
     basePropContext,
     activeSchedule,
-    { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 2982, skipAntiRepaint: true }
+    { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 2982, skipAntiRepaint: true, now: Date.parse("2026-06-15T14:00:00Z") }
   );
   assert.equal(res.counter, null);
   assert.ok(res.counterBlockReason?.includes("< 1.5R"));
@@ -492,7 +494,7 @@ clearDualPlanCache();
     baseGexPos,
     basePropContext,
     activeSchedule,
-    { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 2983, skipAntiRepaint: true }
+    { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 2983, skipAntiRepaint: true, now: Date.parse("2026-06-15T14:00:00Z") }
   );
 
   assert.equal(res.trend.timeframe, "1h", "EXPIRED 1D & STOP 4H must be skipped");
@@ -510,7 +512,7 @@ clearDualPlanCache();
     baseGexPos,
     basePropContext,
     activeSchedule,
-    { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 2983, skipAntiRepaint: true }
+    { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 2983, skipAntiRepaint: true, now: Date.parse("2026-06-15T14:00:00Z") }
   );
   assert.equal(resOnlyExpired.trend.status, "WAIT");
   assert.equal(resOnlyExpired.ladders.length, 0);
@@ -547,7 +549,7 @@ clearDualPlanCache();
     baseGexPos,
     basePropContext,
     activeSchedule,
-    { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 2982, anchorBarTime: bar1Time }
+    { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 2982, anchorBarTime: bar1Time, now: Date.parse("2026-06-15T14:00:00Z") }
   );
 
   // Внутри этого же бара приходят новые числа уровней, но бар ещё не закрылся
@@ -565,7 +567,7 @@ clearDualPlanCache();
     baseGexPos,
     basePropContext,
     activeSchedule,
-    { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 2986, anchorBarTime: bar1Time }
+    { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 2986, anchorBarTime: bar1Time, now: Date.parse("2026-06-15T14:00:10Z") }
   );
 
   assert.equal(snap2.trend.status, "TRADEABLE");
@@ -586,7 +588,7 @@ clearDualPlanCache();
     baseGexPos,
     basePropContext,
     activeSchedule,
-    { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 2995, anchorBarTime: bar1Time + 900 }
+    { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 2995, anchorBarTime: bar1Time + 900, now: Date.parse("2026-06-15T14:15:00Z") }
   );
   assert.equal(snap3.trend.direction, "LONG", "Closed new bar + structural change must revise plan");
 
@@ -604,7 +606,7 @@ clearDualPlanCache();
     baseGexPos,
     basePropContext,
     activeSchedule,
-    { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 2955, anchorBarTime: bar1Time + 900 }
+    { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 2955, anchorBarTime: bar1Time + 900, now: Date.parse("2026-06-15T14:16:00Z") }
   );
   assert.equal(snapSlBreak.trend.direction, "SHORT", "SL hit (<2960) must unlock geometry even on same anchorBarTime");
   console.log("✅ 8. Anti-repaint: геометрия заморожена внутри бара, обновляется только при закрытии бара/SL/kill-switch");
@@ -660,3 +662,4 @@ clearDualPlanCache();
 }
 
 console.log("\n🎉 ALL 9 DUAL-PLAN VERIFICATION SCENARIOS PASSED");
+});

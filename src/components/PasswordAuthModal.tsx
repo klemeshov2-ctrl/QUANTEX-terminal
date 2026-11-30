@@ -26,36 +26,17 @@ interface PasswordAuthModalProps {
 }
 
 export const PasswordAuthModal: React.FC<PasswordAuthModalProps> = ({ onAuthenticated }) => {
-  const [usersList, setUsersList] = useState<PublicUserInfo[]>([
-    {
-      id: "usr-admin",
-      username: "admin",
-      role: "admin",
-      allowedTabs: ["chart", "gex", "calendar", "editor", "journal", "settings"]
-    },
-    {
-      id: "usr-trader",
-      username: "trader1",
-      role: "trader",
-      allowedTabs: ["chart", "gex", "calendar", "journal"]
-    },
-    {
-      id: "usr-analyst",
-      username: "analyst1",
-      role: "analyst",
-      allowedTabs: ["chart", "gex", "calendar"]
-    }
-  ]);
+  const [usersList, setUsersList] = useState<PublicUserInfo[]>([]);
 
-  const [selectedUsername, setSelectedUsername] = useState<string>("admin");
+  const [selectedUsername, setSelectedUsername] = useState<string>("");
   const [customUsername, setCustomUsername] = useState<string>("");
-  const [isManualInput, setIsManualInput] = useState<boolean>(false);
+  const [isManualInput, setIsManualInput] = useState<boolean>(true);
   const [password, setPassword] = useState<string>("");
   const [showPassword, setShowPassword] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   useEffect(() => {
-    // Fetch live users and server security status
+    // Fetch live users (only returned when EXPOSE_USER_LIST=true) and server security status
     fetch("/api/auth/status")
       .then(res => res.json())
       .then(data => {
@@ -78,12 +59,24 @@ export const PasswordAuthModal: React.FC<PasswordAuthModalProps> = ({ onAuthenti
         const savedUserStr = localStorage.getItem("quantex_active_user");
         if (Array.isArray(data.users) && data.users.length > 0) {
           setUsersList(data.users);
+          setIsManualInput(false);
+          let nextUser = data.users[0].username;
           if (savedUserStr) {
             try {
               const u = JSON.parse(savedUserStr);
               if (data.users.some((x: any) => x.username.toLowerCase() === u.username?.toLowerCase())) {
-                setSelectedUsername(u.username);
+                nextUser = u.username;
               }
+            } catch {}
+          }
+          setSelectedUsername(nextUser);
+        } else {
+          setUsersList([]);
+          setIsManualInput(true);
+          if (savedUserStr) {
+            try {
+              const u = JSON.parse(savedUserStr);
+              if (u?.username) setCustomUsername(u.username);
             } catch {}
           }
         }

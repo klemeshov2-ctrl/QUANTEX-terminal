@@ -21,6 +21,7 @@ import {
   computeSessionLevels,
   CandleLike
 } from "../server/propContextEngine";
+import { registerSuite } from "./helpers/vitestCompat";
 import {
   detectLiquidityPools,
   computeConfluenceSetup
@@ -176,19 +177,31 @@ async function run() {
     };
 
     for (const isSec of [true, false]) {
-      const unswept = detectLiquidityPools(buildBoundaryCandles(isSec, false));
-      const pdhUnswept = unswept.find(p => p.type === "PDH");
-      const pdlUnswept = unswept.find(p => p.type === "PDL");
-      assert.strictEqual(pdhUnswept?.price, 4055, `5.3 (${isSec ? "sec" : "ms"}) 20:55Z (23:55 МСК) обязан попасть в PDH=4055`);
-      assert.strictEqual(pdlUnswept?.price, 3985, `5.3 (${isSec ? "sec" : "ms"}) 20:55Z (23:55 МСК) обязан попасть в PDL=3985`);
-      assert.strictEqual(pdhUnswept?.swept, false, `5.3 (${isSec ? "sec" : "ms"}) PDH=4055 ещё не сметён в текущем МСК-дне (high=4030)`);
+      // MOEX_GOLD: граница торгового дня 00:00 MSK (21:00 UTC)
+      const unsweptMoex = detectLiquidityPools(buildBoundaryCandles(isSec, false), 0.0008, "MOEX_GOLD");
+      const pdhUnswept = unsweptMoex.find(p => p.type === "PDH");
+      const pdlUnswept = unsweptMoex.find(p => p.type === "PDL");
+      assert.strictEqual(pdhUnswept?.price, 4055, `5.3 (${isSec ? "sec" : "ms"}) MOEX 20:55Z (23:55 МСК) обязан попасть в PDH=4055`);
+      assert.strictEqual(pdlUnswept?.price, 3985, `5.3 (${isSec ? "sec" : "ms"}) MOEX 20:55Z (23:55 МСК) обязан попасть в PDL=3985`);
+      assert.strictEqual(pdhUnswept?.swept, false, `5.3 (${isSec ? "sec" : "ms"}) MOEX PDH=4055 ещё не сметён в текущем МСК-дне (high=4030)`);
 
-      const swept = detectLiquidityPools(buildBoundaryCandles(isSec, true));
-      const pdhSwept = swept.find(p => p.type === "PDH");
-      assert.strictEqual(pdhSwept?.swept, true, `5.3 (${isSec ? "sec" : "ms"}) Пробой 4060 после 21:05Z обязан пометить PDH.swept=true`);
+      const sweptMoex = detectLiquidityPools(buildBoundaryCandles(isSec, true), 0.0008, "MOEX_GOLD");
+      const pdhSwept = sweptMoex.find(p => p.type === "PDH");
+      assert.strictEqual(pdhSwept?.swept, true, `5.3 (${isSec ? "sec" : "ms"}) MOEX Пробой 4060 после 21:05Z обязан пометить PDH.swept=true`);
+
+      // XAUUSD зимой: ролловер 17:00 America/New_York = 22:00 UTC -> 21:55Z (вчера) vs 22:05Z (сегодня)
+      const mul = isSec ? 1 : 1000;
+      const xauWinter: CandleLike[] = [];
+      for (let i = 0; i < 20; i++) {
+        xauWinter.push({ time: Math.floor(Date.UTC(2026, 0, 14, 10, i * 30, 0) / 1000) * mul, open: 4000, high: 4010, low: 3990, close: 4002, volume: 1000 });
+      }
+      xauWinter.push({ time: Math.floor(Date.UTC(2026, 0, 14, 21, 55, 0) / 1000) * mul, open: 4010, high: 4061, low: 3982, close: 4020, volume: 2000 });
+      xauWinter.push({ time: Math.floor(Date.UTC(2026, 0, 14, 22, 5, 0) / 1000) * mul, open: 4020, high: 4032, low: 4015, close: 4025, volume: 1800 });
+      const xauPools = detectLiquidityPools(xauWinter, 0.0008, "XAUUSD");
+      assert.strictEqual(xauPools.find(p => p.type === "PDH")?.price, 4061, `5.3 (${isSec ? "sec" : "ms"}) XAUUSD 21:55Z (16:55 EST) -> PDH=4061`);
     }
 
-    console.log(`✅ [PASS] 5.3: МСК UTC+3 граница 20:55Z->21:05Z проверена в секундах и мс (PDH=4055, PDL=3985, swept строго по curDayCandles)`);
+    console.log(`✅ [PASS] 5.3: MOEX UTC+3 (20:55Z->21:05Z) и XAUUSD 17:00 ET зимой (21:55Z->22:05Z) в секундах и мс OK`);
   }
 
   // -------------------------------------------------------------------------
@@ -204,17 +217,20 @@ async function run() {
       return list;
     };
 
-    const gex = { callWall: 4050, putWall: 3950, gammaFlip: 3990, maxPain: 4000, regime: "POSITIVE_GAMMA" };
+    const gex = { spotPrice: 4002, callWall: 4050, putWall: 3950, gammaFlip: 3990, maxPain: 4000, regime: "POSITIVE_GAMMA" };
 
-    // 15 янв 2026 13:30 UTC = 16:30 МСК (зима EST: 08:30 ET макро-релиз) -> должно блокировать
+    // 15 янв 2026 13:30 UTC: с реальным HIGH событием в календаре -> блокирует; без календаря -> newsUnknown=true, newsBlock=false
     const winter1630Msk = Date.UTC(2026, 0, 15, 13, 30, 0);
+    const highNewsEvents = [{ title: "US Core CPI m/m", importance: "HIGH", timestampMs: winter1630Msk }];
     const cllBlocked = computeConfluenceSetup({
       candles: makeWinterCandlesAtUtc(winter1630Msk),
       gexReport: gex,
       symbol: "XAUUSD",
-      timeframe: "15m"
+      timeframe: "15m",
+      economicEvents: highNewsEvents,
+      now: winter1630Msk
     });
-    assert.strictEqual(cllBlocked.gates.newsBlock, true, "5.4 16:30 МСК зимой должен срабатывать newsBlock=true");
+    assert.strictEqual(cllBlocked.gates.newsBlock, true, "5.4 При реальном HIGH событии в окне [-15/+5] должен срабатывать newsBlock=true");
 
     clearUfeAntiFlickerCache();
     const ufeBlocked = computeUnifiedForecast({
@@ -222,22 +238,36 @@ async function run() {
       gexReport: gex,
       symbol: "XAUUSD",
       timeframe: "15m",
+      economicEvents: highNewsEvents,
       now: winter1630Msk,
       skipStateTracking: true
     });
-    assert.strictEqual(ufeBlocked.permission.state, "BLOCKED", "5.4 UFE в 16:30 МСК зимой должен быть BLOCKED");
+    assert.strictEqual(ufeBlocked.permission.state, "BLOCKED", "5.4 UFE при HIGH событии должен быть BLOCKED");
 
-    // 15 янв 2026 00:00 UTC = 03:00 МСК -> новости не блокируют
+    const cllNoCalendar = computeConfluenceSetup({
+      candles: makeWinterCandlesAtUtc(winter1630Msk),
+      gexReport: gex,
+      symbol: "XAUUSD",
+      timeframe: "15m",
+      economicEvents: null,
+      now: winter1630Msk
+    });
+    assert.strictEqual(cllNoCalendar.gates.newsBlock, false, "5.4 Без календаря newsBlock=false");
+    assert.strictEqual(cllNoCalendar.gates.newsUnknown, true, "5.4 Без календаря gates.newsUnknown=true");
+
+    // 15 янв 2026 00:00 UTC = 03:00 МСК (вне окна события) -> новости не блокируют
     const winter0300Msk = Date.UTC(2026, 0, 15, 0, 0, 0);
     const cllOpen = computeConfluenceSetup({
       candles: makeWinterCandlesAtUtc(winter0300Msk),
       gexReport: gex,
       symbol: "XAUUSD",
-      timeframe: "15m"
+      timeframe: "15m",
+      economicEvents: highNewsEvents,
+      now: winter0300Msk
     });
-    assert.strictEqual(cllOpen.gates.newsBlock, false, "5.4 В 03:00 МСК newsBlock должен быть false");
+    assert.strictEqual(cllOpen.gates.newsBlock, false, "5.4 Вне окна события newsBlock должен быть false");
 
-    console.log(`✅ [PASS] 5.4: Зимний макро-гейт 16:30 МСК (newsBlock=true, UFE=BLOCKED) vs 03:00 МСК (newsBlock=false)`);
+    console.log(`✅ [PASS] 5.4: Календарный макро-гейт (HIGH событие -> BLOCKED, без календаря -> newsUnknown=true) OK`);
   }
 
   // -------------------------------------------------------------------------
@@ -296,11 +326,11 @@ async function run() {
         high: 4024,
         low: 4018,
         close: 4022,
-        volume: 300
+        volume: 700
       });
     }
 
-    const gexBull = { callWall: 4080, putWall: 3998, gammaFlip: 3990, maxPain: 4020, regime: "+GAMMA (Mean Reversion)" };
+    const gexBull = { spotPrice: 4022, callWall: 4080, putWall: 3998, gammaFlip: 3990, maxPain: 4020, regime: "+GAMMA (Mean Reversion)" };
     const sched = getSessionSchedule(new Date(baseTimeMs));
 
     clearUfeAntiFlickerCache();
@@ -387,6 +417,7 @@ async function run() {
       currentPrice: lastD.close,
       adr: { available: true, adr14: 45, todayRange: 10, usedPct: 22 },
       gexReport: {
+        spotPrice: lastD.close,
         callWall: 3993,
         putWall: 3983,
         gammaFlip: 3981,
@@ -404,8 +435,8 @@ async function run() {
       skipStateTracking: true
     });
 
-    assert.ok(tightCapRes.riskAtrRatio >= 0.24 && tightCapRes.riskAtrRatio <= 1.61,
-      `5.6 1D riskAtrRatio должен быть в [0.25, 1.6], получено ${tightCapRes.riskAtrRatio.toFixed(2)}`);
+    assert.ok(tightCapRes.riskAtrRatio >= 0.59 && tightCapRes.riskAtrRatio <= 2.01,
+      `5.6 1D riskAtrRatio должен быть в [0.60, 2.00] по RISK_LIMITS, получено ${tightCapRes.riskAtrRatio.toFixed(2)}`);
     if (tightCapRes.direction === "LONG") {
       assert.strictEqual(tightCapRes.permission.state, "BLOCKED", "5.6 Без реальной цели >= 1.5R в cap -> BLOCKED");
       const hasNoReal =
@@ -520,7 +551,4 @@ async function run() {
   console.log("=== [QUANTEX] ВСЕ ВЕРИФИКАЦИОННЫЕ ТЕСТЫ БЛОКА 5 УСПЕШНО ПРОЙДЕНЫ: 8/8 PASS ===");
 }
 
-run().catch(err => {
-  console.error("❌ BLOCK 5 TEST FAILED:", err);
-  process.exit(1);
-});
+registerSuite("Верификация Блока 5: секунды/мс, ADR, МСК границы, DualPlan и чистое зеркало", run);

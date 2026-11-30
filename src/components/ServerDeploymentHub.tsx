@@ -34,6 +34,7 @@ import {
   Check,
   ArrowDownCircle
 } from "lucide-react";
+import { getAuthHeaders } from "../lib/apiClient";
 
 interface ServerStatusData {
   status: string;
@@ -139,7 +140,7 @@ export default function ServerDeploymentHub() {
   const [deployMethod, setDeployMethod] = useState<"docker" | "pm2" | "bash" | "systemd">("docker");
   const [customDomain, setCustomDomain] = useState("st-indicator.myvps.com");
   const [customPort, setCustomPort] = useState("3000");
-  const [webhookSecretKey, setWebhookSecretKey] = useState("st_secret_tradingview_token");
+  const [webhookSecretKey, setWebhookSecretKey] = useState("");
   const [geminiApiKeyInput, setGeminiApiKeyInput] = useState("");
 
   const logsEndRef = useRef<HTMLDivElement | null>(null);
@@ -148,7 +149,7 @@ export default function ServerDeploymentHub() {
   const fetchGitStatus = async () => {
     try {
       setIsCheckingGit(true);
-      const res = await fetch("/api/system/git-status");
+      const res = await fetch("/api/system/git-status", { headers: getAuthHeaders() });
       if (res.ok) {
         const data = await res.json();
         setGitStatus(data);
@@ -168,7 +169,7 @@ export default function ServerDeploymentHub() {
       setGitOutputLogs(["[Клиент] Запрос на обновление через Git отправлен на сервер..."]);
       const res = await fetch("/api/system/git-pull", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(),
         body: JSON.stringify({
           stashLocal: stashBeforePull,
           autoInstall: autoInstallDeps,
@@ -203,7 +204,7 @@ export default function ServerDeploymentHub() {
       setIsInitializingGit(true);
       const res = await fetch("/api/system/git-init-repo", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(),
         body: JSON.stringify({ repoUrl: gitInitUrl.trim() })
       });
       const data = await res.json();
@@ -225,7 +226,7 @@ export default function ServerDeploymentHub() {
     setIsLoading(true);
     const start = performance.now();
     try {
-      const res = await fetch(`/api/server/status?t=${Date.now()}`, { cache: "no-store" });
+      const res = await fetch(`/api/server/status?t=${Date.now()}`, { headers: getAuthHeaders(), cache: "no-store" });
       const contentType = res.headers.get("content-type") || "";
       if (res.ok && contentType.includes("application/json")) {
         const data = await res.json();
@@ -242,7 +243,7 @@ export default function ServerDeploymentHub() {
   // Fetch logs
   const fetchLogs = async () => {
     try {
-      const res = await fetch(`/api/server/logs?limit=150&t=${Date.now()}`, { cache: "no-store" });
+      const res = await fetch(`/api/server/logs?limit=150&t=${Date.now()}`, { headers: getAuthHeaders(), cache: "no-store" });
       const contentType = res.headers.get("content-type") || "";
       if (res.ok && contentType.includes("application/json")) {
         const data = await res.json();
@@ -258,7 +259,7 @@ export default function ServerDeploymentHub() {
   // Fetch signals
   const fetchSignals = async () => {
     try {
-      const res = await fetch(`/api/webhook/signals?t=${Date.now()}`, { cache: "no-store" });
+      const res = await fetch(`/api/webhook/signals?t=${Date.now()}`, { headers: getAuthHeaders(), cache: "no-store" });
       const contentType = res.headers.get("content-type") || "";
       if (res.ok && contentType.includes("application/json")) {
         const data = await res.json();
@@ -299,7 +300,7 @@ export default function ServerDeploymentHub() {
 
   const clearLogs = async () => {
     try {
-      await fetch("/api/server/logs/clear", { method: "POST" });
+      await fetch("/api/server/logs/clear", { method: "POST", headers: getAuthHeaders() });
       setServerLogs([]);
     } catch (e) {
       console.error("Failed to clear logs", e);
@@ -308,7 +309,7 @@ export default function ServerDeploymentHub() {
 
   const clearSignals = async () => {
     try {
-      await fetch("/api/webhook/clear-signals", { method: "POST" });
+      await fetch("/api/webhook/clear-signals", { method: "POST", headers: getAuthHeaders() });
       setSignals([]);
     } catch (e) {
       console.error("Failed to clear signals", e);
@@ -332,9 +333,12 @@ export default function ServerDeploymentHub() {
         time: new Date().toISOString()
       };
 
-      const res = await fetch(`/api/webhook/tradingview?token=${encodeURIComponent(webhookSecretKey)}`, {
+      const res = await fetch(`/api/webhook/tradingview`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          ...getAuthHeaders(),
+          ...(webhookSecretKey ? { "x-webhook-token": webhookSecretKey } : {})
+        },
         body: JSON.stringify(payload)
       });
       const data = await res.json();
@@ -355,7 +359,7 @@ export default function ServerDeploymentHub() {
     try {
       const res = await fetch("/api/server/test-telegram", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(),
         body: JSON.stringify({
           botToken: tgBotToken.trim() || undefined,
           chatId: tgChatId.trim() || undefined
@@ -381,17 +385,19 @@ export default function ServerDeploymentHub() {
 
   // Generate current webhook URL
   const currentOrigin = typeof window !== "undefined" ? window.location.origin : "http://localhost:3000";
-  const webhookUrl = `${currentOrigin}/api/webhook/tradingview?token=${webhookSecretKey}`;
+  const webhookUrl = `${currentOrigin}/api/webhook/tradingview`;
 
   // Generated .env content
   const generatedEnvContent = `# QUANTEX Indicator Studio Production Environment
 NODE_ENV=production
 PORT=${customPort || 3000}
 HOST=0.0.0.0
+ADMIN_PASSWORD="укажите_надежный_пароль"
+JWT_SECRET="укажите_случайный_секрет_от_32_символов"
 GEMINI_API_KEY="${geminiApiKeyInput || ""}"
 TELEGRAM_BOT_TOKEN="${tgBotToken || ""}"
 TELEGRAM_CHAT_ID="${tgChatId || ""}"
-WEBHOOK_SECRET="${webhookSecretKey || "st_secret_tradingview_token"}"
+WEBHOOK_SECRET="${webhookSecretKey || ""}"
 MAX_BODY_LIMIT="50mb"
 `;
 
@@ -1832,10 +1838,10 @@ sudo journalctl -u st-indicator-studio -f`}
                     value={webhookSecretKey}
                     onChange={(e) => setWebhookSecretKey(e.target.value)}
                     className="w-full bg-black/60 border border-gray-700 rounded px-3 py-2 text-white font-mono"
-                    placeholder="st_secret_tradingview_token"
+                    placeholder="Укажите случайный секрет из WEBHOOK_SECRET"
                   />
                   <span className="text-[10px] text-gray-500 mt-1 block">
-                    Защищает конечную точку от спама. Добавляется в URL: <code>?token=...</code>
+                    Защищает конечную точку от спама. Передаётся в заголовке <code>x-webhook-token</code> или в теле запроса.
                   </span>
                 </div>
 

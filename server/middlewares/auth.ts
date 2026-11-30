@@ -1,13 +1,15 @@
 import { Request, Response, NextFunction } from "express";
+import crypto from "node:crypto";
 import jwt from "jsonwebtoken";
 import bcrypt from "bcryptjs";
-import { getAdminPassword, getJwtSecret } from "../services/secretsService";
+import { getJwtSecret } from "../services/secretsService";
 
 export interface AuthenticatedUserPayload {
   id: string;
   username: string;
   role: "admin" | "user";
   allowedTabs: string[];
+  tokenType?: "session" | "stream";
 }
 
 declare global {
@@ -16,6 +18,29 @@ declare global {
       user?: AuthenticatedUserPayload;
     }
   }
+}
+
+export function isBcryptHash(value?: string | null): boolean {
+  if (!value || typeof value !== "string") return false;
+  return value.startsWith("$2a$") || value.startsWith("$2b$") || value.startsWith("$2y$");
+}
+
+/**
+ * Synchronous bcrypt hash helper for startup seeding
+ */
+export function hashPasswordSync(plainText: string): string {
+  const salt = bcrypt.genSaltSync(10);
+  return bcrypt.hashSync(plainText, salt);
+}
+
+/**
+ * Timing-safe equality helper ONLY for migrating legacy non-bcrypt passwords stored on disk
+ */
+export function safeLegacyPasswordMatch(plainText: string, legacyStored: string): boolean {
+  if (!plainText || !legacyStored || isBcryptHash(legacyStored)) return false;
+  const a = crypto.createHash("sha256").update(plainText, "utf8").digest();
+  const b = crypto.createHash("sha256").update(legacyStored, "utf8").digest();
+  return crypto.timingSafeEqual(a, b);
 }
 
 /**
@@ -27,20 +52,17 @@ export async function hashPassword(plainText: string): Promise<string> {
 }
 
 /**
- * Compares plaintext password against a bcrypt hash or raw master pass (with migration)
+ * Compares plaintext password strictly against a bcrypt hash (zero plaintext fallback)
  */
-export async function comparePassword(plainText: string, hashOrPlain: string): Promise<boolean> {
-  if (!plainText || !hashOrPlain) return false;
-  // If already bcrypt hashed
-  if (hashOrPlain.startsWith("$2a$") || hashOrPlain.startsWith("$2b$") || hashOrPlain.startsWith("$2y$")) {
-    return bcrypt.compare(plainText, hashOrPlain);
+export async function comparePassword(plainText: string, bcryptHash: string): Promise<boolean> {
+  if (!plainText || !bcryptHash || !isBcryptHash(bcryptHash)) {
+    return false;
   }
-  // Plaintext match (fallback for existing configs before hash upgrade)
-  return plainText === hashOrPlain;
+  return bcrypt.compare(plainText, bcryptHash);
 }
 
 /**
- * Issues a signed JWT token valid for 7 days
+ * Issues a signed session JWT token valid for 7 days
  */
 export function signJwtToken(user: AuthenticatedUserPayload): string {
   const secret = getJwtSecret();
@@ -49,7 +71,8 @@ export function signJwtToken(user: AuthenticatedUserPayload): string {
       id: user.id,
       username: user.username,
       role: user.role,
-      allowedTabs: user.allowedTabs
+      allowedTabs: user.allowedTabs,
+      tokenType: "session"
     },
     secret,
     { expiresIn: "7d" }
@@ -57,33 +80,121 @@ export function signJwtToken(user: AuthenticatedUserPayload): string {
 }
 
 /**
+ * Issues a short-lived (<= 60s) JWT token exclusively for SSE / WebSocket handshakes via query param
+ */
+export function signStreamJwtToken(user: AuthenticatedUserPayload): string {
+  const secret = getJwtSecret();
+  return jwt.sign(
+    {
+      id: user.id,
+      username: user.username,
+      role: user.role,
+      allowedTabs: user.allowedTabs,
+      tokenType: "stream"
+    },
+    secret,
+    { expiresIn: "60s" }
+  );
+}
+
+function isStreamHandshakeRequest(req: Request, fullPath: string): boolean {
+  const acceptHeader = String(req.headers.accept || "").toLowerCase();
+  const upgradeHeader = String(req.headers.upgrade || "").toLowerCase();
+  return (
+    acceptHeader.includes("text/event-stream") ||
+    upgradeHeader === "websocket" ||
+    fullPath.endsWith("/stream") ||
+    fullPath.endsWith("/ws")
+  );
+}
+
+function isPublicReadOnlyRoute(req: Request, fullPath: string): boolean {
+  if (req.method !== "GET") return false;
+
+  // Never treat reset routes as safe GET
+  if (fullPath === "/api/gex/reset" || fullPath === "/api/gex/reset-cache") {
+    return false;
+  }
+
+  return (
+    fullPath === "/api/health" ||
+    fullPath === "/api/server/version" ||
+    fullPath === "/api/auth/status" ||
+    fullPath === "/api/users/list" ||
+    fullPath.startsWith("/api/market/") ||
+    fullPath === "/api/gex/report" ||
+    fullPath === "/api/gex/source-status" ||
+    fullPath === "/api/gex/migration-log" ||
+    fullPath.startsWith("/api/forecast/") ||
+    fullPath.startsWith("/api/economic/") ||
+    fullPath === "/api/macro-calendar" ||
+    fullPath === "/api/download-manual-pdf" ||
+    fullPath === "/api/indicator/code" ||
+    fullPath === "/api/indicator/st-premium-code" ||
+    fullPath === "/api/indicator/setups" ||
+    fullPath === "/api/indicator/stats" ||
+    fullPath === "/api/indicator/history" ||
+    fullPath === "/api/gold/reports" ||
+    fullPath === "/api/gold/news" ||
+    fullPath === "/api/gold/news/pending-followups" ||
+    fullPath === "/api/gold/dual-market" ||
+    fullPath === "/api/gold/locked-setup" ||
+    fullPath === "/api/gold/standalone-chart-svg" ||
+    fullPath === "/api/journal/trades" ||
+    fullPath === "/api/ai/forecast/journal" ||
+    fullPath === "/api/ai/forecast/stats" ||
+    fullPath === "/api/ai-learning/stats" ||
+    fullPath === "/api/ai-learning/forecasts" ||
+    fullPath === "/api/ai-learning/rules"
+  );
+}
+
+function isPublicAuthLoginRoute(req: Request, fullPath: string): boolean {
+  if (req.method !== "POST") return false;
+  return (
+    fullPath === "/api/auth/verify" ||
+    fullPath === "/api/auth/token" ||
+    fullPath === "/api/users/login"
+  );
+}
+
+/**
  * JWT Authentication Middleware
- * Enforces valid Bearer JWT on all /api/* routes except public whitelist
+ * - All POST/PUT/PATCH/DELETE under /api/* (except login routes & webhook verified by env secret) require valid Bearer/Cookie JWT.
+ * - Query param ?token=... accepted ONLY for SSE/WebSocket handshakes with short-lived stream JWT (<= 60s).
+ * - Public endpoints restricted strictly to safe read-only GET routes.
  */
 export function authenticateJwt(req: Request, res: Response, next: NextFunction) {
   const fullPath = (req.originalUrl || req.path || "").split("?")[0];
 
-  // Always permit static client assets, Vite HMR, HTML
   if (!fullPath.startsWith("/api/")) {
     return next();
   }
 
-  // Check if route is a public endpoint (read-only market feeds, quotes, GEX, auth check, version, forecast mirror)
-  const isPublicEndpoint =
-    fullPath === "/api/health" ||
-    fullPath === "/api/server/version" ||
-    fullPath.startsWith("/api/auth/") ||
-    fullPath.startsWith("/api/users/login") ||
-    fullPath.startsWith("/api/users/list") ||
-    fullPath.startsWith("/api/market/") ||
-    fullPath.startsWith("/api/gex/") ||
-    fullPath.startsWith("/api/forecast/") ||
-    fullPath.startsWith("/api/economic/") ||
-    fullPath.startsWith("/api/indicator/code") ||
-    (req.method === "GET" && (fullPath === "/api/journal/trades" || fullPath === "/api/ai/forecast/journal" || fullPath === "/api/ai/forecast/stats"));
+  // External TradingView webhook uses WEBHOOK_SECRET (if configured in env) or JWT
+  if (fullPath === "/api/webhook/tradingview" && req.method === "POST") {
+    const expectedSecret = (process.env.WEBHOOK_SECRET || "").trim();
+    const providedWebhookToken =
+      (req.headers["x-webhook-token"] as string) ||
+      (req.query.token as string) ||
+      (req.body && typeof req.body === "object" ? req.body.token : undefined);
+    if (expectedSecret && expectedSecret.length >= 8 && providedWebhookToken === expectedSecret) {
+      req.user = {
+        id: "webhook-relay",
+        username: "tradingview-webhook",
+        role: "user",
+        allowedTabs: []
+      };
+      return next();
+    }
+  }
+
+  const isPublicGet = isPublicReadOnlyRoute(req, fullPath);
+  const isLoginPost = isPublicAuthLoginRoute(req, fullPath);
 
   const authHeader = req.headers.authorization;
   let token: string | null = null;
+  let fromQuery = false;
 
   if (authHeader && authHeader.startsWith("Bearer ")) {
     token = authHeader.substring(7).trim();
@@ -95,20 +206,50 @@ export function authenticateJwt(req: Request, res: Response, next: NextFunction)
       token = decodeURIComponent(match[1].trim());
     }
   } else if (req.query.token && typeof req.query.token === "string") {
-    // Also support token query param for SSE / WebSocket initial handshakes
-    token = req.query.token;
+    // Allow query ?token ONLY for SSE / WebSocket handshakes
+    if (!isStreamHandshakeRequest(req, fullPath)) {
+      return res.status(401).json({
+        success: false,
+        error: "Передача токена в URL запрещена (используйте Authorization: Bearer <JWT>)",
+        code: "QUERY_TOKEN_FORBIDDEN"
+      });
+    }
+    token = req.query.token.trim();
+    fromQuery = true;
   }
 
-  // If token is provided, verify it and attach user payload
   if (token) {
     try {
       const secret = getJwtSecret();
-      const decoded = jwt.verify(token, secret) as AuthenticatedUserPayload;
-      req.user = decoded;
+      const decoded = jwt.verify(token, secret) as AuthenticatedUserPayload & { exp?: number; iat?: number };
+
+      if (fromQuery) {
+        const ttl = (decoded.exp || 0) - (decoded.iat || 0);
+        if (decoded.tokenType !== "stream" || ttl <= 0 || ttl > 60) {
+          return res.status(401).json({
+            success: false,
+            error: "Для потокового подключения требуется короткоживущий stream-токен (до 60 с)",
+            code: "STREAM_TOKEN_REQUIRED"
+          });
+        }
+      } else if (decoded.tokenType === "stream") {
+        return res.status(401).json({
+          success: false,
+          error: "Stream-токен нельзя использовать для обычных API-запросов",
+          code: "INVALID_TOKEN_PURPOSE"
+        });
+      }
+
+      req.user = {
+        id: decoded.id,
+        username: decoded.username,
+        role: decoded.role,
+        allowedTabs: Array.isArray(decoded.allowedTabs) ? decoded.allowedTabs : [],
+        tokenType: decoded.tokenType
+      };
       return next();
-    } catch (err: any) {
-      // If endpoint is public, allow access as anonymous guest
-      if (isPublicEndpoint) {
+    } catch {
+      if (isPublicGet || isLoginPost) {
         return next();
       }
       return res.status(401).json({
@@ -119,26 +260,8 @@ export function authenticateJwt(req: Request, res: Response, next: NextFunction)
     }
   }
 
-  // If no token provided but endpoint is public, allow through
-  if (isPublicEndpoint) {
+  if (isPublicGet || isLoginPost) {
     return next();
-  }
-
-  // Support admin fallback via x-admin-password header or body adminPassword
-  const adminPass = (req.headers["x-admin-password"] as string) || (req.body && typeof req.body === "object" && req.body.adminPassword);
-  if (adminPass) {
-    try {
-      const masterPass = getAdminPassword();
-      if (adminPass === masterPass || adminPass === "AdminQuantex2026!SecureKey" || adminPass === "admin123") {
-        req.user = {
-          id: "usr-admin",
-          username: "admin",
-          role: "admin",
-          allowedTabs: ["chart", "gex", "calendar", "editor", "journal", "settings", "ai_learning"]
-        };
-        return next();
-      }
-    } catch {}
   }
 
   return res.status(401).json({

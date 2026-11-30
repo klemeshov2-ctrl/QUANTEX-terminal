@@ -8,16 +8,18 @@ import {
   CandleLike
 } from "../server/propContextEngine";
 import { getSessionSchedule } from "../src/lib/marketSessions";
+import { registerSuite } from "./helpers/vitestCompat";
 
 function assert(condition: boolean, msg: string) {
   if (!condition) {
     console.error(`❌ FAIL: ${msg}`);
-    process.exit(1);
+    throw new Error(msg);
   } else {
     console.log(`✅ PASS: ${msg}`);
   }
 }
 
+registerSuite("Ядро контекста (propContextEngine)", () => {
 console.log("=== RUNNING PROP CONTEXT ENGINE TESTS ===");
 
 // 1. computeVolumeProfile: POC on synthetic peak volume and VA ≈ 70% ±5%
@@ -195,3 +197,4 @@ console.log("=== RUNNING PROP CONTEXT ENGINE TESTS ===");
 }
 
 console.log("🎉 ALL PROP CONTEXT ENGINE TESTS PASSED SUCCESSFULLY!");
+});

@@ -11,7 +11,49 @@
  * 7. Реплей состояний и сценарии Плана Б: B-MISS, B-SWEEP, B-FLIP
  */
 
-import { getSessionSchedule, SessionSchedule } from "./marketSessions";
+import { getSessionSchedule, SessionSchedule, toMs } from "./marketSessions";
+import { atrWilder, RISK_LIMITS } from "./indicators";
+import {
+  computeVolumeProfile as sharedComputeVolumeProfile,
+  detectLiquidityPools as sharedDetectLiquidityPools,
+  computeStructureSwings,
+  resolveBarOutcome,
+  MARKET_STRUCTURE_CONFIG,
+  MarketLiquidityPoolItem,
+  MarketVolumeProfileResult
+} from "./marketStructure";
+
+export { toMs, resolveBarOutcome };
+
+export type GexQuality = "live" | "stale" | "synthetic" | "unavailable";
+
+export function resolveGexQuality(gexReport?: any): GexQuality {
+  if (!gexReport || typeof gexReport !== "object") return "unavailable";
+  if (gexReport.unavailable || !(Number(gexReport.spotPrice) > 0)) return "unavailable";
+  if (gexReport.isSynthetic) return "synthetic";
+  if (gexReport.isDataStale || gexReport.lowConfidence) return "stale";
+  if (
+    gexReport.gexQuality === "live" ||
+    gexReport.gexQuality === "stale" ||
+    gexReport.gexQuality === "synthetic" ||
+    gexReport.gexQuality === "unavailable"
+  ) {
+    return gexReport.gexQuality;
+  }
+  return "live";
+}
+
+export interface EconomicCalendarEvent {
+  id?: string;
+  title: string;
+  importance?: "LOW" | "MEDIUM" | "HIGH" | "CRITICAL" | string;
+  currency?: string;
+  timestampMs?: number;
+  time?: number;
+  date?: string;
+  timeMsk?: string;
+  isSessionEvent?: boolean;
+}
 
 export interface CandleLike {
   time: number;
@@ -22,37 +64,9 @@ export interface CandleLike {
   volume: number;
 }
 
-export function toMs(t: number): number {
-  if (!isFinite(t) || t <= 0) return 0;
-  return t < 1e11 ? t * 1000 : t;
-}
+export interface VolumeProfileResult extends MarketVolumeProfileResult {}
 
-function getMskDayKey(t: number): string {
-  const d = new Date(toMs(t) + 3 * 3600 * 1000);
-  const y = d.getUTCFullYear();
-  const m = (d.getUTCMonth() + 1).toString().padStart(2, "0");
-  const day = d.getUTCDate().toString().padStart(2, "0");
-  return `${y}-${m}-${day}`;
-}
-
-export interface VolumeProfileResult {
-  poc: number;
-  vah: number;
-  val: number;
-  pocVolumePct: number;
-  totalVolume: number;
-  bins: Array<{ price: number; volume: number }>;
-}
-
-export interface LiquidityPoolItem {
-  id: string;
-  type: "EQH" | "EQL" | "PDH" | "PDL" | "ASIA_H" | "ASIA_L" | "LONDON_H" | "LONDON_L";
-  price: number;
-  swept: boolean;
-  formedTime: number;
-  sweptTime?: number;
-  label: string;
-}
+export interface LiquidityPoolItem extends MarketLiquidityPoolItem {}
 
 export type LayerId = "L1" | "L2" | "L3" | "L4" | "L5" | "L6";
 export type LayerBias = "LONG" | "SHORT" | "NEUTRAL";
@@ -88,6 +102,7 @@ export interface ConfluencePlanB {
 
 export interface ConfluenceGates {
   newsBlock: boolean;
+  newsUnknown?: boolean;
   newsDetails?: string;
   adrCap: boolean; // true if adrPct >= 85% -> scalp only (TP1)
   regimeAllow: boolean;
@@ -108,9 +123,13 @@ export interface ConfluenceSetupResult {
   symbol?: string;
   timeframe?: string;
   timestamp: number;
+  setupBarTime?: number;
   status: ConfluenceStatus;
   direction: "LONG" | "SHORT" | "NONE";
   score: number; // 0.0 - 1.0
+  scoreLong?: number;
+  scoreShort?: number;
+  scoreNet?: number;
   activeLayers: ConfluenceLayer[];
   allLayers: ConfluenceLayer[];
   entryZone: [number, number]; // [lo, hi]
@@ -136,276 +155,37 @@ export interface ConfluenceSetupResult {
 }
 
 // -------------------------------------------------------------
-// 1. computeVolumeProfile(candles, 200) -> { poc, vah, val }
+// 1 & 2. Единые изоморфные реализации VP и пулов из marketStructure.ts
 // -------------------------------------------------------------
 export function computeVolumeProfile(
   candles: CandleLike[],
-  lookback = 200,
-  binsCount = 50
+  lookback = MARKET_STRUCTURE_CONFIG.vpDefaultLookback,
+  binsCount = MARKET_STRUCTURE_CONFIG.vpBinsConfluence
 ): VolumeProfileResult | null {
-  if (!candles || candles.length < 10) return null;
-
-  const slice = candles.slice(-lookback);
-  let minPrice = Infinity;
-  let maxPrice = -Infinity;
-  let totalVolume = 0;
-
-  for (const c of slice) {
-    if (c.low < minPrice) minPrice = c.low;
-    if (c.high > maxPrice) maxPrice = c.high;
-    totalVolume += c.volume || 1;
-  }
-
-  if (minPrice >= maxPrice || totalVolume <= 0) return null;
-
-  const binStep = (maxPrice - minPrice) / binsCount;
-  const bins: Array<{ price: number; volume: number }> = [];
-  for (let i = 0; i < binsCount; i++) {
-    bins.push({
-      price: minPrice + (i + 0.5) * binStep,
-      volume: 0
-    });
-  }
-
-  for (const c of slice) {
-    const vol = c.volume || 1;
-    const barRange = Math.max(c.high - c.low, binStep * 0.5);
-    const startBin = Math.max(0, Math.floor((c.low - minPrice) / binStep));
-    const endBin = Math.min(binsCount - 1, Math.floor((c.high - minPrice) / binStep));
-    const span = Math.max(1, endBin - startBin + 1);
-    const volPerBin = vol / span;
-
-    for (let b = startBin; b <= endBin; b++) {
-      bins[b].volume += volPerBin;
-    }
-  }
-
-  let pocIdx = 0;
-  let maxBinVol = -1;
-  for (let i = 0; i < bins.length; i++) {
-    if (bins[i].volume > maxBinVol) {
-      maxBinVol = bins[i].volume;
-      pocIdx = i;
-    }
-  }
-
-  const poc = bins[pocIdx].price;
-  const pocVolumePct = totalVolume > 0 ? Math.round((maxBinVol / totalVolume) * 100) : 0;
-
-  // 70% Value Area outward from POC
-  const targetVaVol = totalVolume * 0.70;
-  let currentVaVol = maxBinVol;
-  let upIdx = pocIdx;
-  let downIdx = pocIdx;
-
-  while (currentVaVol < targetVaVol && (upIdx < binsCount - 1 || downIdx > 0)) {
-    const nextUpVol = upIdx < binsCount - 1 ? bins[upIdx + 1].volume : 0;
-    const nextDownVol = downIdx > 0 ? bins[downIdx - 1].volume : 0;
-
-    if (nextUpVol >= nextDownVol && upIdx < binsCount - 1) {
-      upIdx++;
-      currentVaVol += bins[upIdx].volume;
-    } else if (downIdx > 0) {
-      downIdx--;
-      currentVaVol += bins[downIdx].volume;
-    } else if (upIdx < binsCount - 1) {
-      upIdx++;
-      currentVaVol += bins[upIdx].volume;
-    } else {
-      break;
-    }
-  }
-
-  const val = bins[downIdx].price - binStep * 0.5;
-  const vah = bins[upIdx].price + binStep * 0.5;
-
-  return {
-    poc,
-    vah,
-    val,
-    pocVolumePct,
-    totalVolume,
-    bins
-  };
+  return sharedComputeVolumeProfile(candles, { lookback, binsCount });
 }
 
-// -------------------------------------------------------------
-// 2. detectLiquidityPools(candles) -> EQH, EQL, PDH, PDL, Session H/L
-// -------------------------------------------------------------
 export function detectLiquidityPools(
   candles: CandleLike[],
-  tolerance = 0.0008
+  tolerance = MARKET_STRUCTURE_CONFIG.poolDefaultTolerance,
+  symbol = "XAUUSD"
 ): LiquidityPoolItem[] {
-  const pools: LiquidityPoolItem[] = [];
-  if (!candles || candles.length < 20) return pools;
-
-  const lastBarIdx = candles.length - 1;
-
-  // Swings finding (left=2, right=2)
-  interface Swing {
-    type: "HIGH" | "LOW";
-    price: number;
-    index: number;
-    time: number;
-  }
-  const swings: Swing[] = [];
-  for (let i = 2; i < candles.length - 2; i++) {
-    const c = candles[i];
-    const isHigh =
-      c.high > candles[i - 1].high &&
-      c.high > candles[i - 2].high &&
-      c.high > candles[i + 1].high &&
-      c.high > candles[i + 2].high;
-    const isLow =
-      c.low < candles[i - 1].low &&
-      c.low < candles[i - 2].low &&
-      c.low < candles[i + 1].low &&
-      c.low < candles[i + 2].low;
-
-    if (isHigh) swings.push({ type: "HIGH", price: c.high, index: i, time: c.time });
-    if (isLow) swings.push({ type: "LOW", price: c.low, index: i, time: c.time });
-  }
-
-  // Detect EQH (swings separated by at least 3 bars)
-  const highSwings = swings.filter(s => s.type === "HIGH");
-  for (let i = 0; i < highSwings.length; i++) {
-    for (let j = i + 1; j < highSwings.length; j++) {
-      const s1 = highSwings[i];
-      const s2 = highSwings[j];
-      if (s2.index - s1.index < 3) continue;
-      const diff = Math.abs(s1.price - s2.price);
-      const avg = (s1.price + s2.price) / 2;
-      if (diff / avg <= tolerance) {
-        const poolPrice = avg;
-        // Check if swept after s2
-        let swept = false;
-        let sweptTime: number | undefined;
-        for (let b = s2.index + 1; b <= lastBarIdx; b++) {
-          if (candles[b].high > poolPrice) {
-            swept = true;
-            sweptTime = candles[b].time;
-            break;
-          }
-        }
-        pools.push({
-          id: `EQH_${s1.index}_${s2.index}`,
-          type: "EQH",
-          price: poolPrice,
-          swept,
-          formedTime: s2.time,
-          sweptTime,
-          label: swept ? `EQH (${poolPrice.toFixed(2)}) СНЯТ` : `EQH (${poolPrice.toFixed(2)}) ЖИВОЙ`
-        });
-      }
-    }
-  }
-
-  // Detect EQL (swings separated by at least 3 bars)
-  const lowSwings = swings.filter(s => s.type === "LOW");
-  for (let i = 0; i < lowSwings.length; i++) {
-    for (let j = i + 1; j < lowSwings.length; j++) {
-      const s1 = lowSwings[i];
-      const s2 = lowSwings[j];
-      if (s2.index - s1.index < 3) continue;
-      const diff = Math.abs(s1.price - s2.price);
-      const avg = (s1.price + s2.price) / 2;
-      if (diff / avg <= tolerance) {
-        const poolPrice = avg;
-        let swept = false;
-        let sweptTime: number | undefined;
-        for (let b = s2.index + 1; b <= lastBarIdx; b++) {
-          if (candles[b].low < poolPrice) {
-            swept = true;
-            sweptTime = candles[b].time;
-            break;
-          }
-        }
-        pools.push({
-          id: `EQL_${s1.index}_${s2.index}`,
-          type: "EQL",
-          price: poolPrice,
-          swept,
-          formedTime: s2.time,
-          sweptTime,
-          label: swept ? `EQL (${poolPrice.toFixed(2)}) СНЯТ` : `EQL (${poolPrice.toFixed(2)}) ЖИВОЙ`
-        });
-      }
-    }
-  }
-
-  // Previous Day High/Low (PDH / PDL) based on MSK (UTC+3) calendar day boundary
-  const daysMap = new Map<string, CandleLike[]>();
-  for (const c of candles) {
-    if (toMs(c.time) <= 0) continue;
-    const dk = getMskDayKey(c.time);
-    const arr = daysMap.get(dk);
-    if (arr) arr.push(c);
-    else daysMap.set(dk, [c]);
-  }
-  const sortedDays = Array.from(daysMap.keys()).sort();
-  if (sortedDays.length >= 2) {
-    const curDayCandles = daysMap.get(sortedDays[sortedDays.length - 1])!;
-    const prevDayCandles = daysMap.get(sortedDays[sortedDays.length - 2])!;
-
-    if (prevDayCandles.length >= 1) {
-      let pdh = -Infinity;
-      let pdl = Infinity;
-      let pdhTime = 0;
-      let pdlTime = 0;
-      for (const c of prevDayCandles) {
-        if (c.high > pdh) { pdh = c.high; pdhTime = c.time; }
-        if (c.low < pdl) { pdl = c.low; pdlTime = c.time; }
-      }
-
-      let pdhSwept = false;
-      let pdlSwept = false;
-      for (const c of curDayCandles) {
-        if (c.high > pdh) pdhSwept = true;
-        if (c.low < pdl) pdlSwept = true;
-      }
-
-      if (isFinite(pdh) && isFinite(pdl)) {
-        pools.push({
-          id: "PDH_POOL",
-          type: "PDH",
-          price: pdh,
-          swept: pdhSwept,
-          formedTime: pdhTime,
-          label: pdhSwept ? `PDH (${pdh.toFixed(2)}) СНЯТ` : `PDH (${pdh.toFixed(2)})`
-        });
-
-        pools.push({
-          id: "PDL_POOL",
-          type: "PDL",
-          price: pdl,
-          swept: pdlSwept,
-          formedTime: pdlTime,
-          label: pdlSwept ? `PDL (${pdl.toFixed(2)}) СНЯТ` : `PDL (${pdl.toFixed(2)})`
-        });
-      }
-    }
-  }
-
-  return pools;
+  return sharedDetectLiquidityPools(candles, {
+    tolerance,
+    symbol,
+    fractalWidth: MARKET_STRUCTURE_CONFIG.fractalConfluenceWidth,
+    maxAgeBars: MARKET_STRUCTURE_CONFIG.maxAgeBars,
+    sweepFreshBars: MARKET_STRUCTURE_CONFIG.sweepFreshBars,
+    maxPairSpanBars: MARKET_STRUCTURE_CONFIG.maxPairSpanBars,
+    maxPoolsOutput: MARKET_STRUCTURE_CONFIG.maxPoolsOutput
+  });
 }
 
 // -------------------------------------------------------------
-// ATR helper
+// ATR helper (единый Wilder RMA из src/lib/indicators.ts)
 // -------------------------------------------------------------
 export function computeAtr(candles: CandleLike[], period = 14): number {
-  if (!candles || candles.length < 2) return 10;
-  const trs: number[] = [];
-  for (let i = 1; i < candles.length; i++) {
-    const h = candles[i].high;
-    const l = candles[i].low;
-    const prevC = candles[i - 1].close;
-    const tr = Math.max(h - l, Math.abs(h - prevC), Math.abs(l - prevC));
-    trs.push(tr);
-  }
-  const slice = trs.slice(-period);
-  if (slice.length === 0) return 10;
-  const sum = slice.reduce((a, b) => a + b, 0);
-  return sum / slice.length;
+  return atrWilder(candles, period);
 }
 
 // -------------------------------------------------------------
@@ -417,15 +197,21 @@ export function sixLayers(
   schedule?: SessionSchedule,
   adrPct = 50,
   volumeProfile?: VolumeProfileResult | null,
-  liquidityPools?: LiquidityPoolItem[]
+  liquidityPools?: LiquidityPoolItem[],
+  symbol = "XAUUSD"
 ): ConfluenceLayer[] {
-  const atr = computeAtr(candles, 14);
+  const rawAtr = computeAtr(candles, 14);
+  const hasValidAtr = Number.isFinite(rawAtr) && rawAtr > 0;
+  const atr = hasValidAtr ? rawAtr : 0;
   const lastBar = candles && candles.length > 0 ? candles[candles.length - 1] : null;
-  const curPrice = lastBar ? lastBar.close : 4000;
+  const curPrice = lastBar ? lastBar.close : NaN;
 
   const vp = volumeProfile ?? computeVolumeProfile(candles, 200);
-  const pools = liquidityPools ?? detectLiquidityPools(candles);
+  const pools = liquidityPools ?? detectLiquidityPools(candles, 0.0008, symbol);
   const sched = schedule ?? getSessionSchedule(new Date());
+
+  const gexQuality = resolveGexQuality(gexReport);
+  const usableGex = gexQuality === "live" ? gexReport : null;
 
   const layers: ConfluenceLayer[] = [];
 
@@ -433,17 +219,23 @@ export function sixLayers(
   // L1: GEX Wall & Gamma Flip (Weight 0.20)
   // -----------------------------------------------------------
   {
-    const cw = gexReport?.callWall ? Number(gexReport.callWall) : null;
-    const pw = gexReport?.putWall ? Number(gexReport.putWall) : null;
-    const flip = gexReport?.gammaFlip ? Number(gexReport.gammaFlip) : null;
-    const regime = String(gexReport?.regime || gexReport?.netGexRegime || "+GAMMA");
+    const cw = usableGex?.callWall ? Number(usableGex.callWall) : null;
+    const pw = usableGex?.putWall ? Number(usableGex.putWall) : null;
+    const flip = usableGex?.gammaFlip ? Number(usableGex.gammaFlip) : null;
+    const regime = String(usableGex?.regime || usableGex?.netGexRegime || "+GAMMA");
     const isPosGamma = regime.includes("+GAMMA") || regime.includes("POSITIVE");
 
     let bias: LayerBias = "NEUTRAL";
-    let zone: [number, number] = [curPrice - atr * 0.2, curPrice + atr * 0.2];
+    let zone: [number, number] = hasValidAtr && Number.isFinite(curPrice)
+      ? [curPrice - atr * 0.2, curPrice + atr * 0.2]
+      : [0, 0];
     let tag = "[GEX: Нейтрально]";
     let active = false;
-    let rationale = "GEX уровни не определены";
+    let rationale = gexQuality === "synthetic"
+      ? "Синтетический GEX отключен для слоя L1"
+      : gexQuality === "stale"
+      ? "Устаревший/разреженный GEX отключен для слоя L1"
+      : "GEX уровни не определены";
 
     const slice = candles && candles.length > 0 ? candles.slice(-25) : [];
     const minC = slice.length > 0 ? Math.min(...slice.map(c => c.low)) : curPrice;
@@ -509,30 +301,30 @@ export function sixLayers(
       const maxC = slice.length > 0 ? Math.max(...slice.map(c => c.high)) : curPrice;
       const pocTested = (minC <= vp.poc + 1.2 * atr && maxC >= vp.poc - 1.2 * atr) || distPoc <= 1.5 * atr;
 
-      if (pocTested && curPrice >= vp.poc - 0.5 * atr) {
-        bias = "LONG";
-        zone = [vp.poc - 0.25 * atr, vp.poc + 0.3 * atr];
-        tag = `[VP: POC ${vp.poc.toFixed(0)}]`;
-        active = true;
-        rationale = `Удержание выше Point of Control (POC ${vp.poc.toFixed(1)}) как поддержки`;
-      } else if (pocTested && curPrice < vp.poc - 0.5 * atr) {
-        bias = "SHORT";
-        zone = [vp.poc - 0.3 * atr, vp.poc + 0.25 * atr];
-        tag = `[VP: POC ${vp.poc.toFixed(0)}]`;
-        active = true;
-        rationale = `Тест Point of Control (POC ${vp.poc.toFixed(1)}) снизу как сопротивления`;
-      } else if (distVal <= 1.2 * atr && curPrice >= vp.val - 0.5 * atr) {
+      if (distVal <= 1.2 * atr && distVal < distVah && distVal < distPoc && curPrice >= vp.val - 0.5 * atr) {
         bias = "LONG";
         zone = [vp.val - 0.25 * atr, vp.val + 0.25 * atr];
         tag = `[VP: VAL ${vp.val.toFixed(0)}]`;
         active = true;
         rationale = `Тест границы аукциона 70% Value Area Low (VAL)`;
-      } else if (distVah <= 1.2 * atr && curPrice <= vp.vah + 0.5 * atr) {
+      } else if (distVah <= 1.2 * atr && distVah < distVal && distVah < distPoc && curPrice <= vp.vah + 0.5 * atr) {
         bias = "SHORT";
         zone = [vp.vah - 0.25 * atr, vp.vah + 0.25 * atr];
         tag = `[VP: VAH ${vp.vah.toFixed(0)}]`;
         active = true;
         rationale = `Тест границы аукциона 70% Value Area High (VAH)`;
+      } else if (pocTested && curPrice > vp.poc + 0.1 * atr) {
+        bias = "LONG";
+        zone = [vp.poc - 0.25 * atr, vp.poc + 0.3 * atr];
+        tag = `[VP: POC ${vp.poc.toFixed(0)}]`;
+        active = true;
+        rationale = `Удержание выше Point of Control (POC ${vp.poc.toFixed(1)}) как поддержки`;
+      } else if (pocTested && curPrice < vp.poc - 0.1 * atr) {
+        bias = "SHORT";
+        zone = [vp.poc - 0.3 * atr, vp.poc + 0.25 * atr];
+        tag = `[VP: POC ${vp.poc.toFixed(0)}]`;
+        active = true;
+        rationale = `Тест Point of Control (POC ${vp.poc.toFixed(1)}) снизу как сопротивления`;
       }
     }
 
@@ -550,6 +342,7 @@ export function sixLayers(
 
   // -----------------------------------------------------------
   // L3: Liquidity Pools & Sweeps (Weight 0.18)
+  // Свежесть свипа (sweepFresh <= 20 баров) и сортировка по близости к цене
   // -----------------------------------------------------------
   {
     let bias: LayerBias = "NEUTRAL";
@@ -558,30 +351,53 @@ export function sixLayers(
     let active = false;
     let rationale = "Пулы ликвидности в норме";
 
-    const sweptLow = pools.find(p => (p.type === "EQL" || p.type === "PDL") && p.swept);
-    const sweptHigh = pools.find(p => (p.type === "EQH" || p.type === "PDH") && p.swept);
-    const unsweptHigh = pools.find(p => (p.type === "EQH" || p.type === "PDH") && !p.swept);
-    const unsweptLow = pools.find(p => (p.type === "EQL" || p.type === "PDL") && !p.swept);
+    const validPools = pools.filter(
+      p => (p.barsSinceFormed ?? 0) <= MARKET_STRUCTURE_CONFIG.maxAgeBars
+    );
 
-    if (sweptLow && curPrice >= sweptLow.price - 0.5 * atr) {
+    const sweptLow = validPools
+      .filter(p => (p.type === "EQL" || p.type === "PDL") && p.swept && (p.sweepFresh !== false) && (p.barsSinceSweep ?? 0) <= MARKET_STRUCTURE_CONFIG.sweepFreshBars)
+      .sort((a, b) => Math.abs(a.price - curPrice) - Math.abs(b.price - curPrice))[0];
+
+    const sweptHigh = validPools
+      .filter(p => (p.type === "EQH" || p.type === "PDH") && p.swept && (p.sweepFresh !== false) && (p.barsSinceSweep ?? 0) <= MARKET_STRUCTURE_CONFIG.sweepFreshBars)
+      .sort((a, b) => Math.abs(a.price - curPrice) - Math.abs(b.price - curPrice))[0];
+
+    const unsweptHigh = validPools
+      .filter(p => (p.type === "EQH" || p.type === "PDH") && !p.swept && curPrice < p.price && Math.abs(p.price - curPrice) <= 5.0 * Math.max(atr, 0.1))
+      .sort((a, b) => Math.abs(a.price - curPrice) - Math.abs(b.price - curPrice))[0];
+
+    const unsweptLow = validPools
+      .filter(p => (p.type === "EQL" || p.type === "PDL") && !p.swept && curPrice > p.price && Math.abs(p.price - curPrice) <= 5.0 * Math.max(atr, 0.1))
+      .sort((a, b) => Math.abs(a.price - curPrice) - Math.abs(b.price - curPrice))[0];
+
+    const sweptLowOk = Boolean(sweptLow && curPrice >= sweptLow.price - 0.5 * atr);
+    const sweptHighOk = Boolean(sweptHigh && curPrice <= sweptHigh.price + 0.5 * atr);
+    const distSweptLow = sweptLowOk && sweptLow ? Math.abs(sweptLow.price - curPrice) : Infinity;
+    const distSweptHigh = sweptHighOk && sweptHigh ? Math.abs(sweptHigh.price - curPrice) : Infinity;
+
+    const distUnsweptHigh = unsweptHigh ? Math.abs(unsweptHigh.price - curPrice) : Infinity;
+    const distUnsweptLow = unsweptLow ? Math.abs(unsweptLow.price - curPrice) : Infinity;
+
+    if (sweptLowOk && sweptLow && distSweptLow < distSweptHigh - 1e-6) {
       bias = "LONG";
       zone = [sweptLow.price - 0.1 * atr, Math.min(curPrice + 0.3 * atr, sweptLow.price + 0.8 * atr)];
       tag = `[LIQ: ${sweptLow.type} Свип]`;
       active = true;
       rationale = `Свип стопов под ${sweptLow.type} (${sweptLow.price.toFixed(1)}) и возврат`;
-    } else if (sweptHigh && curPrice <= sweptHigh.price + 0.5 * atr) {
+    } else if (sweptHighOk && sweptHigh && distSweptHigh < distSweptLow - 1e-6) {
       bias = "SHORT";
       zone = [Math.max(curPrice - 0.3 * atr, sweptHigh.price - 0.8 * atr), sweptHigh.price + 0.1 * atr];
       tag = `[LIQ: ${sweptHigh.type} Свип]`;
       active = true;
       rationale = `Свип стопов над ${sweptHigh.type} (${sweptHigh.price.toFixed(1)}) и возврат`;
-    } else if (unsweptHigh && curPrice < unsweptHigh.price) {
+    } else if (unsweptHigh && distUnsweptHigh < distUnsweptLow - 1e-6) {
       bias = "LONG";
       zone = [curPrice - 0.2 * atr, curPrice + 0.2 * atr];
       tag = `[LIQ: Цель ${unsweptHigh.type}]`;
       active = true;
       rationale = `Притяжение к неснятому пулу ликвидности ${unsweptHigh.type} (${unsweptHigh.price.toFixed(1)})`;
-    } else if (unsweptLow && curPrice > unsweptLow.price) {
+    } else if (unsweptLow && distUnsweptLow < distUnsweptHigh - 1e-6) {
       bias = "SHORT";
       zone = [curPrice - 0.2 * atr, curPrice + 0.2 * atr];
       tag = `[LIQ: Цель ${unsweptLow.type}]`;
@@ -602,61 +418,80 @@ export function sixLayers(
   }
 
   // -----------------------------------------------------------
-  // L4: Order Flow & Delta (CVD, Absorption, Divergence) (Weight 0.15)
+  // L4: Order Flow & Прокси-дельта (z-score по 50 барам, без абсолютных порогов) (Weight 0.15)
   // -----------------------------------------------------------
   {
     let bias: LayerBias = "NEUTRAL";
     let zone: [number, number] = [curPrice - atr * 0.2, curPrice + atr * 0.2];
-    let tag = "[OF: Delta]";
+    let tag = "[OF: Прокси-дельта]";
     let active = false;
     let rationale = "Поток ордеров стабилен";
 
     if (candles && candles.length >= 10) {
+      const volWin = candles.slice(-50);
+      const validVols = volWin.map(c => c.volume).filter(v => Number.isFinite(v) && v > 0);
+      const meanVol =
+        validVols.length > 0 ? validVols.reduce((s, v) => s + v, 0) / validVols.length : 0;
+      const varianceVol =
+        validVols.length > 1
+          ? validVols.reduce((s, v) => s + (v - meanVol) ** 2, 0) / validVols.length
+          : 0;
+      const stdVol = Math.sqrt(varianceVol);
+
       const last10 = candles.slice(-10);
-      let cumDelta = 0;
+      let cumProxyDelta = 0;
+      let totalVolLast10 = 0;
       let absorptionDetected = false;
       let absorptionDir: LayerBias = "NEUTRAL";
       let absPrice = curPrice;
 
       for (let i = 0; i < last10.length; i++) {
         const c = last10[i];
+        if (!(c.volume > 0)) continue;
+        totalVolLast10 += c.volume;
         const range = c.high - c.low;
         const body = Math.abs(c.close - c.open);
-        const delta = (c.close >= c.open ? 1 : -1) * (c.volume || 100);
-        cumDelta += delta;
+        const dirSign = c.close > c.open ? 1 : c.close < c.open ? -1 : 0;
+        const barProxyDelta = dirSign * c.volume;
+        cumProxyDelta += barProxyDelta;
 
-        // Absorption bar: heavy volume, high delta, small body / wide wick
-        if (c.volume > 1000 && range > 0 && body / range < 0.35) {
+        // Поглощение по относительному z-score объёма за 50 баров (>= 1.5 sigma)
+        const volZ = stdVol > 0 ? (c.volume - meanVol) / stdVol : 0;
+        if (stdVol > 0 && volZ >= 1.5 && range > 0 && body / range < 0.35 && dirSign !== 0) {
           absorptionDetected = true;
           absPrice = c.close;
-          absorptionDir = c.close > c.open ? "LONG" : "SHORT";
+          absorptionDir = dirSign > 0 ? "LONG" : "SHORT";
         }
       }
+
+      const normScale = meanVol > 0 ? meanVol * Math.sqrt(last10.length) : 0;
+      const cumDeltaZ = normScale > 0 ? cumProxyDelta / normScale : 0;
+      const imbalanceRatio = totalVolLast10 > 0 ? cumProxyDelta / totalVolLast10 : 0;
 
       if (absorptionDetected && absorptionDir !== "NEUTRAL") {
         bias = absorptionDir;
         zone = [absPrice - 0.25 * atr, absPrice + 0.25 * atr];
         tag = `[OF: Поглощение ${absorptionDir}]`;
         active = true;
-        rationale = `Институциональное поглощение ордеров на уровне ${absPrice.toFixed(1)}`;
-      } else if (cumDelta > 500) {
+        rationale = `Институциональное поглощение (z-объёма >= 1.5σ, прокси-дельта) на ${absPrice.toFixed(1)}`;
+      } else if (stdVol > 0 && imbalanceRatio >= 0.25 && cumDeltaZ >= 0.8) {
         bias = "LONG";
         zone = [curPrice - 0.2 * atr, curPrice + 0.2 * atr];
-        tag = "[OF: Положительная дельта]";
+        tag = "[OF: Прокси-дельта +]";
         active = true;
-        rationale = "Кумулятивная дельта показывает активный рыночный набор";
-      } else if (cumDelta < -500) {
+        rationale = `Кумулятивная прокси-дельта +${cumDeltaZ.toFixed(1)}σ (дисбаланс +${Math.round(imbalanceRatio * 100)}%)`;
+      } else if (stdVol > 0 && imbalanceRatio <= -0.25 && cumDeltaZ <= -0.8) {
         bias = "SHORT";
         zone = [curPrice - 0.2 * atr, curPrice + 0.2 * atr];
-        tag = "[OF: Отрицательная дельта]";
+        tag = "[OF: Прокси-дельта -]";
         active = true;
-        rationale = "Кумулятивная дельта показывает преобладание агрессивных продаж";
+        rationale = `Кумулятивная прокси-дельта ${cumDeltaZ.toFixed(1)}σ (дисбаланс ${Math.round(imbalanceRatio * 100)}%)`;
       }
     }
 
     layers.push({
       id: "L4",
-      name: "Order Flow / Delta",
+      name: "Order Flow / Прокси-дельта",
       bias,
       zone,
       weight: 0.15,
@@ -667,58 +502,54 @@ export function sixLayers(
   }
 
   // -----------------------------------------------------------
-  // L5: Smart Money Structure (CHoCH, BOS, OB, OTE) (Weight 0.15)
+  // L5: Smart Money Structure (HH/HL/LH/LL, BOS, OB) (Weight 0.15)
+  // Использует computeStructureSwings; если структура не определена — слой неактивен
   // -----------------------------------------------------------
   {
     let bias: LayerBias = "NEUTRAL";
     let zone: [number, number] = [curPrice - atr * 0.2, curPrice + atr * 0.2];
     let tag = "[SMC: Structure]";
     let active = false;
-    let rationale = "Структура SMC формируется";
+    let rationale = "Структура свингов (HH/HL/LH/LL) не определена";
 
     if (candles && candles.length >= 15) {
-      const last15 = candles.slice(-15);
-      const isUpTrend = last15[last15.length - 1].close > last15[0].close;
+      const swingWidth = candles.length >= 30 ? 4 : 2;
+      const struct = computeStructureSwings(candles, swingWidth);
 
-      // Detect recent Order Block (last opposite candle before impulse)
-      let obFound = false;
-      let obLo = curPrice;
-      let obHi = curPrice;
+      if (struct && (struct.trend === "BULLISH" || struct.trend === "BEARISH")) {
+        const isUpTrend = struct.trend === "BULLISH";
+        const last15 = candles.slice(-15);
+        let obFound = false;
 
-      for (let i = last15.length - 3; i >= 1; i--) {
-        const c = last15[i];
-        const nextC = last15[i + 1];
-        if (isUpTrend && c.close < c.open && nextC.close > c.high) {
-          // Bullish OB
-          obFound = true;
-          obLo = c.low;
-          obHi = c.high;
-          bias = "LONG";
-          zone = [obLo, obHi + 0.2 * atr];
-          tag = `[SMC: +OB ${obLo.toFixed(0)}]`;
-          active = true;
-          rationale = `Бычий Order Block (${obLo.toFixed(1)}–${obHi.toFixed(1)})`;
-          break;
-        } else if (!isUpTrend && c.close > c.open && nextC.close < c.low) {
-          // Bearish OB
-          obFound = true;
-          obLo = c.low;
-          obHi = c.high;
-          bias = "SHORT";
-          zone = [obLo - 0.2 * atr, obHi];
-          tag = `[SMC: -OB ${obHi.toFixed(0)}]`;
-          active = true;
-          rationale = `Медвежий Order Block (${obLo.toFixed(1)}–${obHi.toFixed(1)})`;
-          break;
+        for (let i = last15.length - 3; i >= 1; i--) {
+          const c = last15[i];
+          const nextC = last15[i + 1];
+          if (isUpTrend && c.close < c.open && nextC.close > c.high) {
+            obFound = true;
+            bias = "LONG";
+            zone = [c.low, c.high + 0.2 * atr];
+            tag = `[SMC: +OB ${c.low.toFixed(0)}]`;
+            active = true;
+            rationale = `Бычий Order Block (${c.low.toFixed(1)}–${c.high.toFixed(1)}) по структуре HH/HL`;
+            break;
+          } else if (!isUpTrend && c.close > c.open && nextC.close < c.low) {
+            obFound = true;
+            bias = "SHORT";
+            zone = [c.low - 0.2 * atr, c.high];
+            tag = `[SMC: -OB ${c.high.toFixed(0)}]`;
+            active = true;
+            rationale = `Медвежий Order Block (${c.low.toFixed(1)}–${c.high.toFixed(1)}) по структуре LH/LL`;
+            break;
+          }
         }
-      }
 
-      if (!obFound) {
-        bias = isUpTrend ? "LONG" : "SHORT";
-        zone = [curPrice - 0.25 * atr, curPrice + 0.25 * atr];
-        tag = isUpTrend ? "[SMC: Бычий тренд]" : "[SMC: Медвежий тренд]";
-        active = true;
-        rationale = `Свинг-структура сохраняет ${isUpTrend ? "восходящий" : "нисходящий"} тренд`;
+        if (!obFound) {
+          bias = isUpTrend ? "LONG" : "SHORT";
+          zone = [curPrice - 0.25 * atr, curPrice + 0.25 * atr];
+          tag = isUpTrend ? "[SMC: HH/HL BOS]" : "[SMC: LH/LL BOS]";
+          active = true;
+          rationale = struct.lastBos || `Свинг-структура сохраняет ${isUpTrend ? "восходящий (HH/HL)" : "нисходящий (LH/LL)"} тренд`;
+        }
       }
     }
 
@@ -735,7 +566,7 @@ export function sixLayers(
   }
 
   // -----------------------------------------------------------
-  // L6: Session Timing & Killzones (Weight 0.12)
+  // L6: Session Timing & Killzones (Weight 0.12) — ТОЛЬКО модулятор уверенности, без направления
   // -----------------------------------------------------------
   {
     const date = new Date(lastBar && toMs(lastBar.time) > 0 ? toMs(lastBar.time) : Date.now());
@@ -746,27 +577,22 @@ export function sixLayers(
     const isLondon = curMins >= sched.londonOpenMins && curMins <= sched.londonCloseMins;
     const isNy = curMins >= sched.usOpenMins && curMins <= (sched.usCloseMins || 1440);
 
-    let bias: LayerBias = "NEUTRAL";
-    let zone: [number, number] = [curPrice - atr * 0.2, curPrice + atr * 0.2];
+    const bias: LayerBias = "NEUTRAL";
+    const zone: [number, number] = [curPrice - atr * 0.2, curPrice + atr * 0.2];
     let tag = `[SES: ${sched.labelRu.includes("Зима") ? "EST" : "EDT"}]`;
     let active = true;
     let rationale = `Сессионный тайминг: ${sched.labelRu}`;
 
     if (isNy) {
       tag = "[SES: NY Killzone]";
-      bias = layers[0]?.active && layers[0]?.bias !== "NEUTRAL" ? layers[0].bias : "LONG";
-      rationale = `Американская сессия (US Open ${sched.usOpenMsk} МСК) — пиковая институциональная ликвидность`;
+      rationale = `Американская сессия (US Open ${sched.usOpenMsk} МСК) — повышенная ликвидность (модулятор без направления)`;
     } else if (isLondon) {
       tag = "[SES: London]";
-      bias = layers[0]?.active && layers[0]?.bias !== "NEUTRAL"
-        ? layers[0].bias
-        : (layers[1]?.active && layers[1]?.bias !== "NEUTRAL" ? layers[1].bias : "LONG");
-      rationale = `Лондонская сессия (${sched.londonOpenMsk}–${sched.londonCloseMsk} МСК)`;
+      rationale = `Лондонская сессия (${sched.londonOpenMsk}–${sched.londonCloseMsk} МСК) — модулятор уверенности без направления`;
     } else {
       tag = "[SES: Asia Range]";
-      bias = "NEUTRAL";
       active = false;
-      rationale = "Азиатский ночной диапазон — накопление объема перед Лондоном";
+      rationale = "Азиатский ночной диапазон — пониженная активность";
     }
 
     layers.push({
@@ -785,8 +611,66 @@ export function sixLayers(
 }
 
 // -------------------------------------------------------------
-// 4. computeConfluenceSetup(...)
+// 4. Персистентное хранилище жизненного цикла сетапов (без реплея задним числом)
 // -------------------------------------------------------------
+interface StoredCllSetupRecord {
+  symbol: string;
+  timeframe: string;
+  setupBarTime: number;
+  direction: "LONG" | "SHORT";
+  score: number;
+  scoreLong: number;
+  scoreShort: number;
+  scoreNet: number;
+  activeLayers: ConfluenceLayer[];
+  allLayers: ConfluenceLayer[];
+  entryZone: [number, number];
+  entryMid: number;
+  sl: number;
+  riskR: number;
+  riskAtrRatio: number;
+  atr: number;
+  tp1: ConfluenceTarget;
+  tp2: ConfluenceTarget | null;
+  tp3: ConfluenceTarget | null;
+  planB: ConfluencePlanB;
+  isScalpMode: boolean;
+  gates: ConfluenceGates;
+  terminalAtBarTime?: number;
+  updatedAt: number;
+}
+
+const cllSetupStore = new Map<string, StoredCllSetupRecord>();
+const CLL_STORE_TTL_MS = 24 * 3600_000;
+const CLL_STORE_MAX_ENTRIES = 500;
+
+export function clearCllSetupStore(scope?: string): void {
+  if (!scope) {
+    cllSetupStore.clear();
+    return;
+  }
+  const prefix = `${scope}::`;
+  for (const k of cllSetupStore.keys()) {
+    if (k.startsWith(prefix)) cllSetupStore.delete(k);
+  }
+}
+
+function pruneCllSetupStore(now: number): void {
+  for (const [k, v] of cllSetupStore.entries()) {
+    if (now - v.updatedAt > CLL_STORE_TTL_MS) {
+      cllSetupStore.delete(k);
+    }
+  }
+  if (cllSetupStore.size > CLL_STORE_MAX_ENTRIES) {
+    const excess = cllSetupStore.size - CLL_STORE_MAX_ENTRIES;
+    let i = 0;
+    for (const k of cllSetupStore.keys()) {
+      cllSetupStore.delete(k);
+      if (++i >= excess) break;
+    }
+  }
+}
+
 export interface ComputeConfluenceSetupParams {
   candles: CandleLike[];
   gexReport?: any;
@@ -796,38 +680,99 @@ export interface ComputeConfluenceSetupParams {
   timeframe?: string;
   currentPrice?: number;
   tickSize?: number;
+  economicEvents?: EconomicCalendarEvent[] | null;
+  now?: number;
+  /** true если последняя свеча в массиве закрыта (по умолчанию true); false — исключить формирующуюся свечу */
+  lastBarClosed?: boolean;
+  /** Отключить запись/чтение персистентного состояния (для walk-forward бэктестов и изоляции) */
+  skipSetupPersistence?: boolean;
+  /** Изоляция ключей хранилища между сессиями/тестами */
+  cacheScope?: string;
+}
+
+function parseCalendarEventTimeMs(ev: EconomicCalendarEvent): number | null {
+  if (typeof ev.timestampMs === "number" && Number.isFinite(ev.timestampMs) && ev.timestampMs > 0) {
+    return toMs(ev.timestampMs);
+  }
+  if (typeof ev.time === "number" && Number.isFinite(ev.time) && ev.time > 0) {
+    return toMs(ev.time);
+  }
+  if (ev.date && ev.timeMsk) {
+    const hm = ev.timeMsk.match(/(\d{1,2}):(\d{2})/);
+    const ymd = ev.date.match(/(\d{4})-(\d{2})-(\d{2})/);
+    if (hm && ymd) {
+      const y = Number(ymd[1]);
+      const m = Number(ymd[2]);
+      const d = Number(ymd[3]);
+      const h = Number(hm[1]);
+      const min = Number(hm[2]);
+      return Date.UTC(y, m - 1, d, h - 3, min, 0, 0);
+    }
+  }
+  return null;
+}
+
+function isUsOpenSessionEvent(ev: EconomicCalendarEvent): boolean {
+  if (ev.isSessionEvent) return true;
+  const title = (ev.title || "").toLowerCase();
+  return (
+    title.includes("открытие сша") ||
+    title.includes("us open") ||
+    title.includes("us cash open") ||
+    title.includes("09:30 et")
+  );
 }
 
 export function computeConfluenceSetup(
   params: ComputeConfluenceSetupParams
 ): ConfluenceSetupResult {
-  const lastBar = params.candles && params.candles.length > 0 ? params.candles[params.candles.length - 1] : null;
+  const rawCandles = params.candles || [];
+  // Исключаем формирующуюся свечу, если lastBarClosed === false
+  const candles =
+    params.lastBarClosed === false && rawCandles.length > 1
+      ? rawCandles.slice(0, -1)
+      : rawCandles;
+  const lastBar = candles.length > 0 ? candles[candles.length - 1] : null;
+  const lastRawBar = rawCandles.length > 0 ? rawCandles[rawCandles.length - 1] : null;
+  const lastBarTimeMs = lastBar && toMs(lastBar.time) > 0 ? toMs(lastBar.time) : 0;
+
   const {
-    candles,
     gexReport,
-    schedule = getSessionSchedule(lastBar && toMs(lastBar.time) > 0 ? new Date(toMs(lastBar.time)) : new Date()),
+    schedule = getSessionSchedule(lastBarTimeMs > 0 ? new Date(lastBarTimeMs) : new Date(params.now ?? 0)),
     adrPct = 45,
     symbol = "XAUUSD",
     timeframe = "15m",
-    tickSize = 0.01
+    tickSize = 0.01,
+    economicEvents,
+    now,
+    skipSetupPersistence = false,
+    cacheScope = "default"
   } = params;
 
-  const timestamp = Date.now();
+  // Детерминированная метка времени: если now не передан, привязываемся к времени последнего закрытого бара
+  const timestamp = typeof now === "number" ? now : (lastBarTimeMs > 0 ? lastBarTimeMs : Date.now());
   const atr = computeAtr(candles, 14);
-  const curPrice = params.currentPrice ?? (lastBar ? lastBar.close : 4000);
+  const hasValidAtr = Number.isFinite(atr) && atr > 0;
+  const curPrice = params.currentPrice ?? (lastRawBar ? lastRawBar.close : (lastBar ? lastBar.close : 0));
+  const gexQuality = resolveGexQuality(gexReport);
+  const usableGex = gexQuality === "live" ? gexReport : null;
 
-  // Default empty NO_TRADE response
   const makeNoTrade = (
     reason: string,
     gates?: Partial<ConfluenceGates>,
-    allL: ConfluenceLayer[] = []
+    allL: ConfluenceLayer[] = [],
+    extras?: { scoreLong?: number; scoreShort?: number; scoreNet?: number }
   ): ConfluenceSetupResult => ({
     symbol,
     timeframe,
     timestamp,
+    setupBarTime: lastBarTimeMs > 0 ? lastBarTimeMs : undefined,
     status: "NO_TRADE",
     direction: "NONE",
     score: 0,
+    scoreLong: extras?.scoreLong ?? 0,
+    scoreShort: extras?.scoreShort ?? 0,
+    scoreNet: extras?.scoreNet ?? 0,
     activeLayers: [],
     allLayers: allL,
     entryZone: [curPrice, curPrice],
@@ -842,6 +787,7 @@ export function computeConfluenceSetup(
     planB: null,
     gates: {
       newsBlock: false,
+      newsUnknown: false,
       adrCap: adrPct >= 85,
       regimeAllow: true,
       ...gates
@@ -854,60 +800,243 @@ export function computeConfluenceSetup(
     }
   });
 
-  if (!candles || candles.length < 20) {
-    return makeNoTrade("Недостаточно свечей для расчета Confluence (требуется >= 20)");
+  if (!candles || candles.length < 20 || !hasValidAtr) {
+    return makeNoTrade(
+      !hasValidAtr
+        ? "Недостаточно свечей для расчёта ATR(14) по Уайлдеру (требуется >= 15)"
+        : "Недостаточно свечей для расчета Confluence (требуется >= 20)"
+    );
   }
 
-  // Gates evaluation
-  const date = new Date(lastBar && toMs(lastBar.time) > 0 ? toMs(lastBar.time) : Date.now());
-  const mskHours = (date.getUTCHours() + 3) % 24;
-  const mskMins = date.getUTCMinutes();
-  const curMins = mskHours * 60 + mskMins;
-
-  // News gate: within 15 min before or 5 min after macro 08:30, US open, ISM, FOMC
-  const macroEvents = [
-    { name: "Макро 08:30 ET", mins: schedule.macro0830Mins },
-    { name: "Открытие США 09:30 ET", mins: schedule.usOpenMins },
-    { name: "ISM / Мичиган 10:00 ET", mins: schedule.ism1000Mins },
-    { name: "FOMC 14:00 ET", mins: schedule.fomc1400Mins }
-  ];
+  // Gates evaluation: реальный экономический календарь вместо зашитых ежедневных окон
+  const barTimeMs = lastBarTimeMs > 0 ? lastBarTimeMs : timestamp;
+  const barUtcDay = new Date(barTimeMs).getUTCDay();
+  const isWeekend = barUtcDay === 0 || barUtcDay === 6;
 
   let newsBlock = false;
+  let newsUnknown = false;
   let newsDetails: string | undefined;
-  for (const ev of macroEvents) {
-    if (curMins >= ev.mins - 15 && curMins <= ev.mins + 5) {
-      newsBlock = true;
-      newsDetails = `Опасное окно: ${ev.name} (${Math.floor(ev.mins / 60)}:${(ev.mins % 60).toString().padStart(2, "0")} МСК)`;
-      break;
+
+  if (!isWeekend) {
+    if (!Array.isArray(economicEvents)) {
+      newsUnknown = true;
+    } else {
+      for (const ev of economicEvents) {
+        if (!ev || isUsOpenSessionEvent(ev)) continue;
+        const imp = String(ev.importance || "MEDIUM").toUpperCase();
+        if (imp !== "HIGH" && imp !== "MEDIUM" && imp !== "CRITICAL") continue;
+        const evMs = parseCalendarEventTimeMs(ev);
+        if (evMs === null || !Number.isFinite(evMs)) continue;
+        if (barTimeMs >= evMs - 15 * 60_000 && barTimeMs <= evMs + 5 * 60_000) {
+          newsBlock = true;
+          newsDetails = `Опасное окно: ${ev.title}${ev.timeMsk ? ` (${ev.timeMsk})` : ""}`;
+          break;
+        }
+      }
     }
   }
 
   const adrCap = adrPct >= 85;
-  const regime = String(gexReport?.regime || gexReport?.netGexRegime || "+GAMMA");
-  const isPosGamma = regime.includes("+GAMMA") || regime.includes("POSITIVE");
-  const regimeAllow = true; // both regimes allowed, but filters entry type
+  const regimeAllow = true;
 
   if (newsBlock) {
-    return makeNoTrade(`Блокировка новостным окном (${newsDetails})`, { newsBlock, newsDetails });
+    return makeNoTrade(`Блокировка новостным окном (${newsDetails})`, {
+      newsBlock: true,
+      newsUnknown,
+      newsDetails
+    });
   }
 
-  // Compute Volume Profile & Liquidity Pools (tighter lookback on HTF so POC/VAH/VAL stay current)
+  // -----------------------------------------------------------
+  // Проверка персистентного сетапа (прогрессия ТОЛЬКО по барам строго после setupBarTime)
+  // -----------------------------------------------------------
+  const storeKey = `${cacheScope}::${symbol}_${timeframe}`;
+  if (!skipSetupPersistence) {
+    pruneCllSetupStore(timestamp);
+    const existing = cllSetupStore.get(storeKey);
+    if (existing) {
+      // Если терминальный исход уже был зафиксирован на более раннем баре, а сейчас пришёл новый бар -> сбрасываем для поиска нового сетапа
+      if (existing.terminalAtBarTime !== undefined && barTimeMs > existing.terminalAtBarTime) {
+        cllSetupStore.delete(storeKey);
+      } else if (barTimeMs >= existing.setupBarTime) {
+        const isLongEx = existing.direction === "LONG";
+        const [exLo, exHi] = existing.entryZone;
+        const barsAfterSetup = candles.filter(c => toMs(c.time) > existing.setupBarTime);
+
+        let entryTouched = false;
+        let entryBarIdx = -1;
+        let barsSinceEntry = 0;
+        let tp1Touched = false;
+        let tp2Touched = false;
+        let slTouched = false;
+        let sweptReclaimDetected = false;
+        let missedRetestDetected = false;
+
+        for (let i = 0; i < barsAfterSetup.length; i++) {
+          const bar = barsAfterSetup[i];
+          const touchedThisBar = !entryTouched && bar.low <= exHi && bar.high >= exLo;
+
+          if (!entryTouched) {
+            if (touchedThisBar) {
+              entryTouched = true;
+              entryBarIdx = i;
+              barsSinceEntry = barsAfterSetup.length - 1 - i;
+            } else {
+              // Недоход до входа: цена ушла к TP1 без касания зоны входа -> B-MISS
+              if ((isLongEx && bar.high >= existing.tp1.price) || (!isLongEx && bar.low <= existing.tp1.price)) {
+                missedRetestDetected = true;
+                break;
+              }
+              if (i + 1 >= 30) {
+                break;
+              }
+              continue;
+            }
+          }
+
+          // После касания зоны входа оцениваем исход хронологически (SL проверяется раньше TP на одном баре)
+          const outcome = resolveBarOutcome(
+            bar,
+            existing.direction,
+            existing.sl,
+            existing.tp1.price,
+            existing.tp2?.price ?? null,
+            existing.tp3?.price ?? null
+          );
+
+          if (outcome.hitSl) {
+            const barsFromEnd = barsAfterSetup.length - 1 - i;
+            const rawBarHitTp1 = isLongEx ? bar.high >= existing.tp1.price : bar.low <= existing.tp1.price;
+            // Тень за SL с возвратом в том же баре (и без одновременного касания TP) -> B-SWEEP
+            if (!tp1Touched && !rawBarHitTp1 && barsFromEnd <= 2 && (isLongEx ? bar.close > existing.sl : bar.close < existing.sl)) {
+              sweptReclaimDetected = true;
+            } else {
+              slTouched = true;
+              break;
+            }
+          } else {
+            if (outcome.hitTp1) tp1Touched = true;
+            if (outcome.hitTp2) {
+              tp2Touched = true;
+              break;
+            }
+          }
+        }
+
+        if (entryTouched && entryBarIdx >= 0) {
+          barsSinceEntry = barsAfterSetup.length - 1 - entryBarIdx;
+        }
+
+        const planB: ConfluencePlanB = { ...existing.planB };
+        let status: ConfluenceStatus = "ST0_PENDING";
+        let stage: "ST0" | "ST1" | "TP1" | "TP2" | "TRAIL" | "EXPIRED" | "STOP" = "ST0";
+
+        if (missedRetestDetected && !entryTouched) {
+          status = "EXPIRED";
+          stage = "EXPIRED";
+          planB.type = "B-MISS";
+          planB.condition = `B-MISS: Цена достигла TP1 (${existing.tp1.price.toFixed(2)}) без входа. Ждём ретест ${existing.entryMid.toFixed(2)}`;
+          planB.isActive = true;
+          existing.terminalAtBarTime = barTimeMs;
+        } else if (!entryTouched && barsAfterSetup.length >= 30) {
+          status = "EXPIRED";
+          stage = "EXPIRED";
+          existing.terminalAtBarTime = barTimeMs;
+        } else if (slTouched) {
+          status = "STOPPED_OUT";
+          stage = "STOP";
+          planB.isActive = true;
+          planB.isTriggered = true;
+          existing.terminalAtBarTime = barTimeMs;
+        } else if (sweptReclaimDetected) {
+          status = "ST1_ACTIVE";
+          stage = "ST1";
+          planB.type = "B-SWEEP";
+          planB.condition = `B-SWEEP: Свип SL (${existing.sl.toFixed(2)}) с быстрым возвратом! Активирована зеркальная лестница.`;
+          planB.isActive = true;
+          planB.isTriggered = true;
+        } else if (entryTouched) {
+          if (tp2Touched) {
+            status = "TP2_HIT";
+            stage = "TP2";
+            existing.terminalAtBarTime = barTimeMs;
+          } else if (tp1Touched) {
+            status = "TP1_HIT";
+            stage = "TP1";
+          } else {
+            status = "ST1_ACTIVE";
+            stage = "ST1";
+          }
+        }
+
+        existing.updatedAt = timestamp;
+
+        return {
+          symbol,
+          timeframe,
+          timestamp,
+          setupBarTime: existing.setupBarTime,
+          status,
+          direction: existing.direction,
+          score: existing.score,
+          scoreLong: existing.scoreLong,
+          scoreShort: existing.scoreShort,
+          scoreNet: existing.scoreNet,
+          activeLayers: existing.activeLayers,
+          allLayers: existing.allLayers,
+          entryZone: existing.entryZone,
+          entryMid: existing.entryMid,
+          // В CLL начальный SL не мутируем; managedSl переносится только в UFE
+          sl: existing.sl,
+          riskR: existing.riskR,
+          riskAtrRatio: existing.riskAtrRatio,
+          atr: existing.atr,
+          tp1: { ...existing.tp1, isHit: tp1Touched },
+          tp2: existing.tp2 ? { ...existing.tp2, isHit: tp2Touched } : null,
+          tp3: existing.tp3 ? { ...existing.tp3 } : null,
+          planB,
+          gates: {
+            newsBlock,
+            newsUnknown,
+            newsDetails,
+            adrCap: existing.isScalpMode,
+            regimeAllow
+          },
+          isScalpMode: existing.isScalpMode,
+          stateProgression: {
+            stage,
+            barsSinceEntry,
+            sweptReclaimDetected,
+            missedRetestDetected,
+            flipAdjusted: false
+          }
+        };
+      }
+    }
+  }
+
+  // Compute Volume Profile & Liquidity Pools по закрытым барам
   const vpLookback =
     timeframe === "1d" ? 40 : timeframe === "4h" ? 60 : timeframe === "1h" ? 100 : 200;
   const vp = computeVolumeProfile(candles, vpLookback);
-  const pools = detectLiquidityPools(candles);
+  const pools = detectLiquidityPools(candles, 0.0008, symbol);
 
-  // Compute all 6 layers
-  const allLayers = sixLayers(candles, gexReport, schedule, adrPct, vp, pools);
+  // Compute all 6 layers (с проверкой качества GEX)
+  const allLayers = sixLayers(candles, usableGex, schedule, adrPct, vp, pools, symbol);
 
-  // Sum weights for LONG and SHORT
+  // Голосование строго направленных слоёв L1..L5; L6 — нейтральный модулятор уверенности
   let longWeight = 0;
   let shortWeight = 0;
   const longLayers: ConfluenceLayer[] = [];
   const shortLayers: ConfluenceLayer[] = [];
+  let l6Bonus = 0;
 
   for (const layer of allLayers) {
     if (!layer.active) continue;
+    if (layer.id === "L6" || layer.bias === "NEUTRAL") {
+      if (layer.id === "L6") l6Bonus += layer.weight;
+      continue;
+    }
     if (layer.bias === "LONG") {
       longWeight += layer.weight;
       longLayers.push(layer);
@@ -917,40 +1046,52 @@ export function computeConfluenceSetup(
     }
   }
 
-  // Determine dominant direction
-  const isLong = longWeight >= shortWeight;
-  const dominantWeight = isLong ? longWeight : shortWeight;
-  const activeLayers = isLong ? longLayers : shortLayers;
-  const direction = isLong ? "LONG" : "SHORT";
+  const scoreLong = Math.round(longWeight * 100) / 100;
+  const scoreShort = Math.round(shortWeight * 100) / 100;
+  const scoreNet = Math.round(Math.abs(longWeight - shortWeight) * 100) / 100;
 
-  // Specification validation:
-  // 1. Score S >= 0.70
-  // 2. activeLayers.length >= 4
-  // 3. Must include L1 or L2
-  const score = Math.min(1.0, Math.round(dominantWeight * 100) / 100);
-  const hasL1orL2 = activeLayers.some(l => l.id === "L1" || l.id === "L2");
-
-  if (activeLayers.length < 4) {
+  // При равенстве весов или нейтральном рынке направление = NONE, сетап не строится
+  if (Math.abs(longWeight - shortWeight) < 1e-6 || (longLayers.length === 0 && shortLayers.length === 0)) {
     return makeNoTrade(
-      `Недостаточно слоев консенсуса (${activeLayers.length}/6, требуется >= 4)`,
-      { newsBlock, adrCap, regimeAllow },
-      allLayers
+      "Паритет весов LONG/SHORT или нейтральный рынок — направление не определено",
+      { newsBlock, newsUnknown, adrCap, regimeAllow },
+      allLayers,
+      { scoreLong, scoreShort, scoreNet: 0 }
     );
   }
 
-  if (score < 0.70) {
+  const isLong = longWeight > shortWeight;
+  const activeLayers = isLong ? longLayers : shortLayers;
+  const direction = isLong ? "LONG" : "SHORT";
+
+  const score = Math.min(1.0, Math.round((scoreNet + (scoreNet > 0 ? l6Bonus : 0)) * 100) / 100);
+  const hasL1orL2 = activeLayers.some(l => l.id === "L1" || l.id === "L2");
+
+  // Пороги чистого перевеса: >= 3 направленных согласных слоёв, net >= 0.45, итоговый score >= 0.65, наличие L1/L2
+  if (activeLayers.length < 3) {
     return makeNoTrade(
-      `Скор консенсуса ${score.toFixed(2)} < 0.70 (требуется >= 0.70)`,
-      { newsBlock, adrCap, regimeAllow },
-      allLayers
+      `Недостаточно согласных направленных слоев (${activeLayers.length}, требуется >= 3)`,
+      { newsBlock, newsUnknown, adrCap, regimeAllow },
+      allLayers,
+      { scoreLong, scoreShort, scoreNet }
+    );
+  }
+
+  if (scoreNet < 0.45 || score < 0.65) {
+    return makeNoTrade(
+      `Скор перевеса net=${scoreNet.toFixed(2)} / S=${score.toFixed(2)} ниже порога`,
+      { newsBlock, newsUnknown, adrCap, regimeAllow },
+      allLayers,
+      { scoreLong, scoreShort, scoreNet }
     );
   }
 
   if (!hasL1orL2) {
     return makeNoTrade(
       `Отсутствует ключевой якорь L1 (GEX) или L2 (Volume Profile)`,
-      { newsBlock, adrCap, regimeAllow },
-      allLayers
+      { newsBlock, newsUnknown, adrCap, regimeAllow },
+      allLayers,
+      { scoreLong, scoreShort, scoreNet }
     );
   }
 
@@ -963,14 +1104,12 @@ export function computeConfluenceSetup(
     if (l.zone[1] < hi) hi = l.zone[1];
   }
 
-  // If strict intersection is negative (disjoint zones), relax to the bounded overlap of L1/L2 and L3/L5
   if (lo >= hi) {
     const anchor = activeLayers.find(l => l.id === "L1" || l.id === "L2") || activeLayers[0];
     lo = anchor.zone[0];
     hi = anchor.zone[1];
   }
 
-  // Ensure zone width is reasonable (at least 0.1 ATR, at most 0.8 ATR)
   const minWidth = 0.15 * atr;
   if (hi - lo < minWidth) {
     const mid = (lo + hi) / 2;
@@ -981,52 +1120,58 @@ export function computeConfluenceSetup(
   const entryZone: [number, number] = [lo, hi];
   const entryMid = (lo + hi) / 2;
 
-  // Invalidation & SL calculation:
-  // SL behind invalidation level or liquidity pool + buffer max(0.25ATR, 5 ticks)
+  // Invalidation & SL calculation behind protecting liquidity pool + buffer
+  const maxRiskAtr = RISK_LIMITS.getMaxAtr(timeframe);
+  const structSearchDist = (maxRiskAtr + 1.0) * atr;
   const buffer = Math.max(0.25 * atr, 5 * tickSize);
   let sl = isLong ? lo - buffer : hi + buffer;
+  let protectingPoolPrice: number | null = null;
 
-  // Check nearby liquidity pools:
-  // c) SL рядом с EQL-пулом → стоп вынесен за пул
   if (isLong) {
     const nearbyPools = pools.filter(
-      p => (p.type === "EQL" || p.type === "PDL") && p.price <= entryMid && p.price >= sl - 0.8 * atr
+      p => !p.swept && (p.type === "EQL" || p.type === "PDL") && p.price <= entryMid && p.price >= entryMid - structSearchDist
     );
     if (nearbyPools.length > 0) {
       const lowestPool = nearbyPools.reduce((min, p) => (p.price < min.price ? p : min), nearbyPools[0]);
+      protectingPoolPrice = lowestPool.price;
       sl = lowestPool.price - buffer;
     }
   } else {
     const nearbyPools = pools.filter(
-      p => (p.type === "EQH" || p.type === "PDH") && p.price >= entryMid && p.price <= sl + 0.8 * atr
+      p => !p.swept && (p.type === "EQH" || p.type === "PDH") && p.price >= entryMid && p.price <= entryMid + structSearchDist
     );
     if (nearbyPools.length > 0) {
       const highestPool = nearbyPools.reduce((max, p) => (p.price > max.price ? p : max), nearbyPools[0]);
+      protectingPoolPrice = highestPool.price;
       sl = highestPool.price + buffer;
     }
   }
 
-  // Risk R = |entryMid - sl|
   let riskR = Math.abs(entryMid - sl);
-
-  // Specification: 0.6 ATR <= R <= 1.6 ATR
-  if (riskR < 0.6 * atr) {
-    riskR = 0.6 * atr;
+  const minRiskAtr = RISK_LIMITS.minAtr;
+  if (riskR < minRiskAtr * atr) {
+    riskR = minRiskAtr * atr;
     sl = isLong ? entryMid - riskR : entryMid + riskR;
-  } else if (riskR > 1.6 * atr) {
-    // Attempt clamp to 1.6 ATR if buffer allows
-    riskR = 1.6 * atr;
+  } else if (riskR > maxRiskAtr * atr) {
+    riskR = maxRiskAtr * atr;
     sl = isLong ? entryMid - riskR : entryMid + riskR;
+    // Этап 3.9: Если после зажатия R стоп попал внутрь пула, который он должен был защищать -> NO_TRADE
+    if (
+      protectingPoolPrice !== null &&
+      ((isLong && sl >= protectingPoolPrice - 1e-6) || (!isLong && sl <= protectingPoolPrice + 1e-6))
+    ) {
+      return makeNoTrade(
+        "структурный стоп слишком далеко",
+        { newsBlock, newsUnknown, adrCap, regimeAllow },
+        allLayers,
+        { scoreLong, scoreShort, scoreNet }
+      );
+    }
   }
 
   const riskAtrRatio = riskR / atr;
 
-  // -----------------------------------------------------------
-  // Take Profits:
-  // TP1 >= 1.5R (snapped to nearest liquidity pool or GEX)
-  // TP2 >= 2.6R and >= TP1 + 0.8 ATR
-  // TP3 = runner
-  // -----------------------------------------------------------
+  // Take Profits
   const isHtf = timeframe === "1h" || timeframe === "4h" || timeframe === "1d";
   const maxTp1Dist = isHtf ? Math.max(2.6 * riskR, 2.5 * atr) : Math.max(5.0 * riskR, 6.2 * atr);
   const maxTp2Dist = isHtf ? Math.max(3.8 * riskR, 3.8 * atr) : Math.max(7.0 * riskR, 7.5 * atr);
@@ -1034,10 +1179,9 @@ export function computeConfluenceSetup(
   let tp1Price = isLong ? entryMid + 1.5 * riskR : entryMid - 1.5 * riskR;
   let tp1Tag = "[1.5R]";
 
-  // Try snapping TP1 to nearest valid pool (EQH for long, EQL for short) within realistic ceiling
   if (isLong) {
     const validEqh = pools
-      .filter(p => p.type === "EQH" && p.price >= entryMid + 1.45 * riskR && p.price <= entryMid + maxTp1Dist)
+      .filter(p => p.type === "EQH" && !p.swept && p.price >= entryMid + 1.45 * riskR && p.price <= entryMid + maxTp1Dist)
       .sort((a, b) => a.price - b.price);
     const poolTp1 = validEqh[0];
     if (poolTp1) {
@@ -1049,7 +1193,7 @@ export function computeConfluenceSetup(
     }
   } else {
     const validEql = pools
-      .filter(p => p.type === "EQL" && p.price <= entryMid - 1.45 * riskR && p.price >= entryMid - maxTp1Dist)
+      .filter(p => p.type === "EQL" && !p.swept && p.price <= entryMid - 1.45 * riskR && p.price >= entryMid - maxTp1Dist)
       .sort((a, b) => b.price - a.price);
     const poolTp1 = validEql[0];
     if (poolTp1) {
@@ -1063,7 +1207,6 @@ export function computeConfluenceSetup(
 
   const actualR1 = Math.abs(tp1Price - entryMid) / riskR;
 
-  // TP2 calculation (>= 2.6R and >= TP1 + 0.8 ATR, capped by maxTp2Dist)
   let minTp2Dist = Math.max(2.6 * riskR, Math.abs(tp1Price - entryMid) + 0.8 * atr);
   let tp2Price = isLong ? entryMid + minTp2Dist : entryMid - minTp2Dist;
   let tp2Tag = "[2.6R+]";
@@ -1073,11 +1216,11 @@ export function computeConfluenceSetup(
       tp2Price = vp.vah;
       tp2Tag = `[VAH] +${((tp2Price - entryMid) / riskR).toFixed(1)}R`;
     } else if (
-      gexReport?.callWall &&
-      Number(gexReport.callWall) >= entryMid + minTp2Dist * 0.98 &&
-      Number(gexReport.callWall) <= entryMid + maxTp2Dist
+      usableGex?.callWall &&
+      Number(usableGex.callWall) >= entryMid + minTp2Dist * 0.98 &&
+      Number(usableGex.callWall) <= entryMid + maxTp2Dist
     ) {
-      tp2Price = Number(gexReport.callWall);
+      tp2Price = Number(usableGex.callWall);
       tp2Tag = `[CW ${tp2Price.toFixed(0)}] +${((tp2Price - entryMid) / riskR).toFixed(1)}R`;
     }
   } else {
@@ -1085,150 +1228,39 @@ export function computeConfluenceSetup(
       tp2Price = vp.val;
       tp2Tag = `[VAL] +${((entryMid - tp2Price) / riskR).toFixed(1)}R`;
     } else if (
-      gexReport?.putWall &&
-      Number(gexReport.putWall) <= entryMid - minTp2Dist * 0.98 &&
-      Number(gexReport.putWall) >= entryMid - maxTp2Dist
+      usableGex?.putWall &&
+      Number(usableGex.putWall) <= entryMid - minTp2Dist * 0.98 &&
+      Number(usableGex.putWall) >= entryMid - maxTp2Dist
     ) {
-      tp2Price = Number(gexReport.putWall);
+      tp2Price = Number(usableGex.putWall);
       tp2Tag = `[PW ${tp2Price.toFixed(0)}] +${((entryMid - tp2Price) / riskR).toFixed(1)}R`;
     }
   }
 
   const actualR2 = Math.abs(tp2Price - entryMid) / riskR;
 
-  // TP3 (Runner: >= 3.8R)
   const tp3Dist = Math.max(3.8 * riskR, Math.abs(tp2Price - entryMid) + 1.0 * atr);
   const tp3Price = isLong ? entryMid + tp3Dist : entryMid - tp3Dist;
   const actualR3 = Math.abs(tp3Price - entryMid) / riskR;
   const tp3Tag = `[Runner] +${actualR3.toFixed(1)}R`;
 
-  // Plan B Setup (contingency on SL break / sweep)
-  const planBEntry = sl;
-  const planBSl = isLong ? sl + 1.0 * riskR : sl - 1.0 * riskR;
-  const planBTp1 = isLong ? sl - 1.5 * riskR : sl + 1.5 * riskR;
-  const planBTp2 = isLong ? sl - 2.8 * riskR : sl + 2.8 * riskR;
-
   const planB: ConfluencePlanB = {
     type: "B-SWEEP",
-    entry: planBEntry,
-    sl: planBSl,
-    tp1: planBTp1,
-    tp2: planBTp2,
+    entry: sl,
+    sl: isLong ? sl + 1.0 * riskR : sl - 1.0 * riskR,
+    tp1: isLong ? sl - 1.5 * riskR : sl + 1.5 * riskR,
+    tp2: isLong ? sl - 2.8 * riskR : sl + 2.8 * riskR,
     condition: `Активация при истинном пробое SL (${sl.toFixed(2)}) с закрытием свечи`,
     isActive: false,
     isTriggered: false
   };
 
-  // State progression & Bar Replay analysis
-  // ST0: Waiting for price to touch entry zone
-  // ST1: Price entered entry zone
-  // TP1_HIT: touched TP1
-  // TP2_HIT: touched TP2
-  let status: ConfluenceStatus = "ST0_PENDING";
-  let stage: "ST0" | "ST1" | "TP1" | "TP2" | "TRAIL" | "EXPIRED" | "STOP" = "ST0";
-  let barsSinceEntry = 0;
-  let sweptReclaimDetected = false;
-  let missedRetestDetected = false;
-  let flipAdjusted = false;
-
-  // Replay recent 15 bars to determine live state
-  const replaySlice = candles.slice(-15);
-  let entryTouched = false;
-  let tp1Touched = false;
-  let tp2Touched = false;
-  let slTouched = false;
-  let slWickBarsAgo = -1;
-
-  for (let i = 0; i < replaySlice.length; i++) {
-    const bar = replaySlice[i];
-
-    // Check entry touch
-    if (!entryTouched) {
-      if (bar.low <= hi && bar.high >= lo) {
-        entryTouched = true;
-        barsSinceEntry = replaySlice.length - 1 - i;
-      }
-    }
-
-    // Check if price reached TP1 without touching entry -> B-MISS
-    if (!entryTouched) {
-      if (isLong && bar.high >= tp1Price) {
-        missedRetestDetected = true;
-      } else if (!isLong && bar.low <= tp1Price) {
-        missedRetestDetected = true;
-      }
-    }
-
-    // If entry touched, track progress
-    if (entryTouched) {
-      if (isLong) {
-        if (bar.low <= sl) {
-          slTouched = true;
-          slWickBarsAgo = replaySlice.length - 1 - i;
-          // Check if closed back above SL within 2 bars -> B-SWEEP
-          if (bar.close > sl && slWickBarsAgo <= 2) {
-            sweptReclaimDetected = true;
-          }
-        }
-        if (bar.high >= tp1Price) tp1Touched = true;
-        if (bar.high >= tp2Price) tp2Touched = true;
-      } else {
-        if (bar.high >= sl) {
-          slTouched = true;
-          slWickBarsAgo = replaySlice.length - 1 - i;
-          if (bar.close < sl && slWickBarsAgo <= 2) {
-            sweptReclaimDetected = true;
-          }
-        }
-        if (bar.low <= tp1Price) tp1Touched = true;
-        if (bar.low <= tp2Price) tp2Touched = true;
-      }
-    }
-  }
-
-  // State mapping
-  if (missedRetestDetected && !entryTouched) {
-    status = "EXPIRED";
-    stage = "EXPIRED";
-    planB.type = "B-MISS";
-    planB.condition = `B-MISS: Цена достигла TP1 (${tp1Price.toFixed(2)}) без входа. Ждём ретест ${entryMid.toFixed(2)}`;
-    planB.isActive = true;
-  } else if (sweptReclaimDetected) {
-    status = "ST1_ACTIVE";
-    stage = "ST1";
-    planB.type = "B-SWEEP";
-    planB.condition = `B-SWEEP: Свип SL (${sl.toFixed(2)}) с быстрым возвратом за 1–2 бара! Активирована зеркальная лестница.`;
-    planB.isActive = true;
-    planB.isTriggered = true;
-  } else if (entryTouched) {
-    if (tp2Touched) {
-      status = "TP2_HIT";
-      stage = "TP2";
-    } else if (tp1Touched) {
-      status = "TP1_HIT";
-      stage = "TP1";
-      // Trail SL to breakeven
-      sl = entryMid;
-    } else if (slTouched && !sweptReclaimDetected) {
-      status = "STOPPED_OUT";
-      stage = "STOP";
-      planB.isActive = true;
-      planB.isTriggered = true;
-    } else {
-      status = "ST1_ACTIVE";
-      stage = "ST1";
-    }
-  } else {
-    status = "ST0_PENDING";
-    stage = "ST0";
-  }
-
-  // If ADR > 85%: SCALP MODE ONLY -> hide TP2 and TP3!
+  // Фиксируем сетап на закрытии текущего бара (ST0_PENDING) — без реплея задним числом!
   const tp1Target: ConfluenceTarget = {
     price: Number(tp1Price.toFixed(2)),
     tag: tp1Tag,
     r: Number(actualR1.toFixed(2)),
-    isHit: tp1Touched
+    isHit: false
   };
 
   const tp2Target: ConfluenceTarget | null = adrCap
@@ -1237,7 +1269,7 @@ export function computeConfluenceSetup(
         price: Number(tp2Price.toFixed(2)),
         tag: tp2Tag,
         r: Number(actualR2.toFixed(2)),
-        isHit: tp2Touched
+        isHit: false
       };
 
   const tp3Target: ConfluenceTarget | null = adrCap
@@ -1248,38 +1280,84 @@ export function computeConfluenceSetup(
         r: Number(actualR3.toFixed(2))
       };
 
+  const roundedEntryZone: [number, number] = [Number(lo.toFixed(2)), Number(hi.toFixed(2))];
+  const roundedEntryMid = Number(entryMid.toFixed(2));
+  const roundedSl = Number(sl.toFixed(2));
+  const roundedRiskR = Number(riskR.toFixed(2));
+  const roundedRiskRatio = Number(riskAtrRatio.toFixed(2));
+  const roundedAtr = Number(atr.toFixed(2));
+
+  if (!skipSetupPersistence && barTimeMs > 0) {
+    cllSetupStore.set(storeKey, {
+      symbol,
+      timeframe,
+      setupBarTime: barTimeMs,
+      direction,
+      score,
+      scoreLong,
+      scoreShort,
+      scoreNet,
+      activeLayers,
+      allLayers,
+      entryZone: roundedEntryZone,
+      entryMid: roundedEntryMid,
+      sl: roundedSl,
+      riskR: roundedRiskR,
+      riskAtrRatio: roundedRiskRatio,
+      atr: roundedAtr,
+      tp1: tp1Target,
+      tp2: tp2Target,
+      tp3: tp3Target,
+      planB,
+      isScalpMode: adrCap,
+      gates: {
+        newsBlock,
+        newsUnknown,
+        newsDetails,
+        adrCap,
+        regimeAllow
+      },
+      updatedAt: timestamp
+    });
+  }
+
   return {
     symbol,
     timeframe,
     timestamp,
-    status,
+    setupBarTime: barTimeMs > 0 ? barTimeMs : undefined,
+    status: "ST0_PENDING",
     direction,
     score,
+    scoreLong,
+    scoreShort,
+    scoreNet,
     activeLayers,
     allLayers,
-    entryZone: [Number(lo.toFixed(2)), Number(hi.toFixed(2))],
-    entryMid: Number(entryMid.toFixed(2)),
-    sl: Number(sl.toFixed(2)),
-    riskR: Number(riskR.toFixed(2)),
-    riskAtrRatio: Number(riskAtrRatio.toFixed(2)),
-    atr: Number(atr.toFixed(2)),
+    entryZone: roundedEntryZone,
+    entryMid: roundedEntryMid,
+    sl: roundedSl,
+    riskR: roundedRiskR,
+    riskAtrRatio: roundedRiskRatio,
+    atr: roundedAtr,
     tp1: tp1Target,
     tp2: tp2Target,
     tp3: tp3Target,
     planB,
     gates: {
       newsBlock,
+      newsUnknown,
       newsDetails,
       adrCap,
       regimeAllow
     },
     isScalpMode: adrCap,
     stateProgression: {
-      stage,
-      barsSinceEntry,
-      sweptReclaimDetected,
-      missedRetestDetected,
-      flipAdjusted
+      stage: "ST0",
+      barsSinceEntry: 0,
+      sweptReclaimDetected: false,
+      missedRetestDetected: false,
+      flipAdjusted: false
     }
   };
 }

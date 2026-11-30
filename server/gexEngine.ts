@@ -8,8 +8,22 @@ import {
   isMoexAsset,
   getGexCacheTtlMs
 } from "../src/lib/marketSessions";
+import {
+  normCdf,
+  normPdf,
+  computeOptionCharmPerDay,
+  calculateOptionGreeksUnified
+} from "../src/lib/indicators";
 
-export { isUsOptionsSessionActive, isMoexSessionActive, isMoexAsset, getGexCacheTtlMs };
+export {
+  isUsOptionsSessionActive,
+  isMoexSessionActive,
+  isMoexAsset,
+  getGexCacheTtlMs,
+  computeOptionCharmPerDay
+};
+
+export type DealerSignModel = "standard" | "inverse";
 
 Decimal.config({ precision: 30, rounding: Decimal.ROUND_HALF_UP });
 
@@ -46,11 +60,19 @@ export interface GexMarketReport {
   source: string;
   isSynthetic?: boolean;      // Explicit flag: true if mathematically generated fallback or option data genuinely stale (>24h or missing), false if live/overnight options
   isDataStale?: boolean;      // True if option chain timestamp is older than session validity (e.g. >26h on weekdays) or API unreachable
+  unavailable?: boolean;      // True if live spot or minimum chain cannot be obtained at all
+  isEstimated?: boolean;      // True if metrics come from synthetic/estimated model rather than direct option quotes
+  gexQuality?: "live" | "stale" | "synthetic" | "unavailable";
   dataTimestamp?: string;     // ISO timestamp of the underlying option chain snapshot
   dataFreshnessLabel?: string;// Human readable freshness label according to session policy
   timestampSource?: GexTimestampSource; // "exchange_timestamp" | "fetch_time" | "none"
   sessionVerdict?: GexSessionVerdict;   // "fresh" | "overnight_normal" | "stale" | "market_closed" | "unavailable"
   proxyNote?: string;         // Explicit instrument disclosure note (e.g. "Опционы на ETF GLD, не на фьючерс золота COMEX GC")
+  proxy?: boolean;            // true если расчёт опирается на ETF-прокси (GLD) без подтверждённого фьючерсного коэффициента пересчёта
+  dealerSignModel?: DealerSignModel; // Модель знака позиции дилеров (по умолчанию "standard": +callGex / -putGex)
+  optionPricingModel?: "black76" | "black-scholes"; // Использованная модель ценообразования опционов
+  flipMethod?: "spot-sweep" | "strike-crossing";    // Метод расчёта Zero-Gamma Flip
+  wallMethod?: "gex" | "oi-fallback";               // Метод расчёта стен Call/Put Wall
   outOfCorridor?: boolean;    // True if gammaFlip or maxPain natively lies outside [putWall, callWall]
   flipOutOfCorridor?: boolean;// True if gammaFlip natively lies outside [putWall, callWall]
   painOutOfCorridor?: boolean;// True if maxPain natively lies outside [putWall, callWall]
@@ -65,10 +87,11 @@ export interface GexMarketReport {
   regime?: string;
   regimeDescription?: string;  // Mean-reverting vs Volatile Trend Acceleration
   gammaFlip: number;          // Zero Gamma Level
-  callWall: number;           // Resistance ceiling (highest Call OI strike above spot)
-  putWall: number;            // Support floor (highest Put OI strike below spot)
-  maxPain: number;            // Expiration magnet (minimum total buyer payout, OI only)
-  maxPainRange?: { low: number; high: number; mid: number } | null; // Pinning zone range when zero/min-payout zone is wider than 1 grid step
+  callWall: number;           // Resistance ceiling (highest Call GEX/OI strike above spot within EM)
+  putWall: number;            // Support floor (highest |Put GEX|/OI strike below spot within EM)
+  maxPain: number;            // Classic Max Pain (по реальным страйкам, без интерполяции и обнуления границ)
+  maxPainCorridor?: number;   // Внутрикоридорный Max Pain на равномерной сетке [putWall, callWall]
+  maxPainRange?: { low: number; high: number; mid: number } | null; // Pinning zone range when zero/min-payout zone spans >= 2 strikes
   freshValues?: { callWall: number; putWall: number; gammaFlip: number; maxPain: number };
   lastMigrationAt?: number;
   lastMigrationReason?: string;
@@ -87,15 +110,16 @@ export interface GexMarketReport {
   expectedMove68?: { low: number; high: number; rangePct: number }; // 1σ
   expectedMove95?: { low: number; high: number; rangePct: number }; // 2σ
   dealerGreeks?: {
-    charm: number;            // Delta decay over time
-    vanna: number;            // Delta sensitivity to IV
-    aggregateDelta: number;   // Net dealer inventory delta
+    charm: number | null;            // Delta decay over time
+    vanna: number | null;            // Delta sensitivity to IV
+    aggregateDelta: number | null;   // Net dealer inventory delta
+    isEstimated?: boolean;
   };
   pcrOi?: number;              // Put/Call Ratio (Open Interest)
   pcrVol?: number;             // Put/Call Ratio (Volume)
   impliedVolAvg?: number;      // Average IV (%)
-  realizedVol30d?: number;     // Realized Volatility 30d (%)
-  volSpreadIvRv?: number;      // IV - RV spread
+  realizedVol30d?: number | null;     // Realized Volatility 30d (%)
+  volSpreadIvRv?: number | null;      // IV - RV spread
   strikes: GexStrikeData[];   // Detailed strike profile for histograms
   oiAnomalies?: {
     strike: number;
@@ -107,54 +131,66 @@ export interface GexMarketReport {
   }[];
 }
 
-// Normal distribution CDF approximation
-function normCdf(x: number): number {
-  const a1 = 0.254829592;
-  const a2 = -0.284496736;
-  const a3 = 1.421413741;
-  const a4 = -1.453152027;
-  const a5 = 1.061405429;
-  const p = 0.3275911;
-
-  const sign = x < 0 ? -1 : 1;
-  const absX = Math.abs(x) / Math.sqrt(2.0);
-  const t = 1.0 / (1.0 + p * absX);
-  const y = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * Math.exp(-absX * absX);
-  return 0.5 * (1.0 + sign * y);
+export function buildUnavailableGexReport(
+  asset: string,
+  horizon: ExpiryHorizon,
+  source: string,
+  reason: string
+): GexMarketReport {
+  return {
+    asset,
+    horizon,
+    spotPrice: 0,
+    timestamp: new Date().toISOString(),
+    source,
+    isSynthetic: true,
+    isDataStale: true,
+    unavailable: true,
+    isEstimated: true,
+    gexQuality: "unavailable",
+    sessionVerdict: "unavailable",
+    timestampSource: "none",
+    dataFreshnessLabel: reason,
+    lowConfidence: true,
+    lowConfidenceReason: reason,
+    callOiStrikesCount: 0,
+    putOiStrikesCount: 0,
+    netGexTotal: 0,
+    netGexRegime: "POSITIVE_GAMMA",
+    regimeDescription: reason,
+    gammaFlip: 0,
+    callWall: 0,
+    putWall: 0,
+    maxPain: 0,
+    maxPainRange: null,
+    dealerGreeks: {
+      charm: null,
+      vanna: null,
+      aggregateDelta: null,
+      isEstimated: true
+    },
+    realizedVol30d: null,
+    volSpreadIvRv: null,
+    strikes: []
+  };
 }
 
-// Standard normal PDF
-function normPdf(x: number): number {
-  return Math.exp(-0.5 * x * x) / Math.sqrt(2 * Math.PI);
-}
-
-// Black-Scholes Gamma & Greeks calculation with strict edge-case validation
+/**
+ * Расчёт греков опциона (единая реализация через `calculateOptionGreeksUnified`).
+ * - По умолчанию (`isFutures = false`): модель Блэка–Шоулза (q = 0, акции / ETF-прокси).
+ * - При `isFutures = true`: модель Black-76 (фьючерсные опционы CME / Deribit / MOEX FORTS).
+ * - Конвенция знака Charm: изменение дельты за 1 календарный день при уменьшении T (`Δ(T - 1/365) - Δ(T)`).
+ */
 export function calculateOptionGreeks(
   spot: number,
   strike: number,
   tYears: number,
   vol: number,
   isCall: boolean,
-  rate = 0.04
+  rate = 0.04,
+  options?: { isFutures?: boolean }
 ) {
-  // Input validations & sanitization (Point 7)
-  const safeSpot = Math.max(0.0001, isNaN(spot) || spot <= 0 ? 1 : spot);
-  const safeStrike = Math.max(0.0001, isNaN(strike) || strike <= 0 ? 1 : strike);
-  const safeT = Math.max(1 / (365 * 24), Math.max(0.0001, isNaN(tYears) || tYears <= 0 ? 1 / 365 : tYears));
-  const safeVol = Math.max(0.01, Math.min(5.0, isNaN(vol) || vol <= 0 ? 0.20 : vol));
-
-  const d1 = (Math.log(safeSpot / safeStrike) + (rate + 0.5 * safeVol * safeVol) * safeT) / (safeVol * Math.sqrt(safeT));
-  const d2 = d1 - safeVol * Math.sqrt(safeT);
-
-  const rawGamma = normPdf(d1) / (safeSpot * safeVol * Math.sqrt(safeT));
-  const gamma = isFinite(rawGamma) && !isNaN(rawGamma) && rawGamma >= 0 ? rawGamma : 0;
-  const delta = isCall ? normCdf(d1) : normCdf(d1) - 1;
-  const vanna = isFinite(d2) ? -normPdf(d1) * d2 / safeVol : 0;
-  const charm = isFinite(d2)
-    ? -normPdf(d1) * (2 * rate * safeT - d2 * safeVol * Math.sqrt(safeT)) / (2 * safeT * safeVol * Math.sqrt(safeT))
-    : 0;
-
-  return { gamma, delta, vanna, charm };
+  return calculateOptionGreeksUnified(spot, strike, tYears, vol, isCall, rate, options);
 }
 
 /**
@@ -317,70 +353,18 @@ export function interpolateOptionBookOnUniformGrid(
 }
 
 /**
- * 2b. MAX PAIN: Классический институциональный расчет точки максимальной боли экспирации.
- * - Использует ИСКЛЮЧИТЕЛЬНО Open Interest (OI) покупателей опционов, без смешивания с Volume!
- * - Предварительно интерполирует книгу на равномерную сетку страйков с минимальным шагом книги.
- * - НЕ отбрасывает кандидатов с totalPayout == 0 (зона нулевых выплат между кластерами — это зона пиннинга).
- * - Возвращает медианный страйк среди всех кандидатов с минимальным payout (включая ноль), устраняя прилипание к краям.
+ * Вспомогательный расчёт выплат по заданному пулу кандидатов и книге страйков (только OI).
  */
-export function computeMaxPainWithRange(
-  strikes: GexStrikeData[],
+function evaluateMaxPainOverStrikes(
+  candidatePool: GexStrikeData[],
+  bookStrikes: GexStrikeData[],
   defaultStrike: number,
-  fallbackStep?: number,
-  roundDecimals = 2,
-  putWall?: number,
-  callWall?: number
+  roundDecimals: number,
+  minSpanStep: number
 ): { maxPain: number; maxPainRange: { low: number; high: number; mid: number } | null } {
-  if (!strikes || strikes.length === 0) return { maxPain: defaultStrike, maxPainRange: null };
-
-  const hasValidCorridor =
-    typeof putWall === "number" &&
-    typeof callWall === "number" &&
-    isFinite(putWall) &&
-    isFinite(callWall) &&
-    putWall < callWall;
-
-  let workingStrikes = strikes;
-  if (hasValidCorridor) {
-    const inCorridor = strikes.filter(s => s.strike >= putWall! && s.strike <= callWall!);
-    if (inCorridor.length >= 2) {
-      workingStrikes = inCorridor.map(s => ({
-        ...s,
-        // Eliminate boundary self-pinning from deep-ITM options sitting on the opposite wall:
-        // At K <= CW, callOi(CW) has 0 payoff while putOi(CW) pulls K onto CW; zeroing boundary ITM OI keeps Pain strictly inside (PW, CW)
-        callOi: s.strike <= putWall! ? 0 : s.callOi,
-        putOi: s.strike >= callWall! ? 0 : s.putOi
-      }));
-    }
-  }
-
-  const effectiveStep =
-    hasValidCorridor && fallbackStep && fallbackStep > 1
-      ? fallbackStep / 2
-      : fallbackStep;
-
-  const gridStrikes = interpolateOptionBookOnUniformGrid(workingStrikes, effectiveStep, roundDecimals);
-  if (gridStrikes.length === 0) return { maxPain: defaultStrike, maxPainRange: null };
-
-  let totalBookOi = 0;
-  for (const s of gridStrikes) {
-    totalBookOi += Math.max(0, s.callOi || 0) + Math.max(0, s.putOi || 0);
-  }
-  if (totalBookOi <= 0) {
-    if (hasValidCorridor) {
-      return {
-        maxPain: roundToDecimals((putWall! + callWall!) / 2, roundDecimals),
-        maxPainRange: null
-      };
-    }
+  if (!candidatePool.length || !bookStrikes.length) {
     return { maxPain: defaultStrike, maxPainRange: null };
   }
-
-  // When corridor [putWall, callWall] is provided, evaluate interior candidates strictly inside (putWall, callWall)
-  const interiorCandidates = hasValidCorridor
-    ? gridStrikes.filter(s => s.strike > putWall! && s.strike < callWall!)
-    : [];
-  const candidatePool = interiorCandidates.length > 0 ? interiorCandidates : gridStrikes;
 
   let minTotalPayout = Infinity;
   const payouts: { strike: number; payout: number }[] = [];
@@ -389,9 +373,8 @@ export function computeMaxPainWithRange(
     if (cand.strike <= 0 || isNaN(cand.strike)) continue;
     let totalPayoutDec = new Decimal(0);
 
-    for (const s of gridStrikes) {
+    for (const s of bookStrikes) {
       if (s.strike <= 0 || isNaN(s.strike)) continue;
-      // ONLY Open Interest (OI), strictly NO Volume
       const cOi = Math.max(0, s.callOi || 0);
       const pOi = Math.max(0, s.putOi || 0);
 
@@ -426,15 +409,9 @@ export function computeMaxPainWithRange(
     return { maxPain: defaultStrike, maxPainRange: null };
   }
 
-  const actualGridStep =
-    gridStrikes.length >= 2
-      ? Math.max(1e-6, Math.abs(gridStrikes[1].strike - gridStrikes[0].strike))
-      : Math.max(1e-6, effectiveStep || fallbackStep || 1);
-
   const lowStrike = roundToDecimals(minCandidates[0].strike, roundDecimals);
   const highStrike = roundToDecimals(minCandidates[minCandidates.length - 1].strike, roundDecimals);
 
-  // Return the median strike among all minimum-payout candidates (including zero-payout pinning zone)
   const midIdx = Math.floor(minCandidates.length / 2);
   const medianRaw =
     minCandidates.length % 2 === 1
@@ -444,13 +421,130 @@ export function computeMaxPainWithRange(
 
   const zoneSpan = highStrike - lowStrike;
   const maxPainRange =
-    minCandidates.length >= 2 && zoneSpan >= actualGridStep - 1e-6
+    minCandidates.length >= 2 && zoneSpan >= minSpanStep - 1e-6
       ? { low: lowStrike, high: highStrike, mid: medianStrike }
       : null;
 
+  return { maxPain: medianStrike, maxPainRange };
+}
+
+/**
+ * 2b. КЛАССИЧЕСКИЙ MAX PAIN И ВНУТРИКОРИДОРНЫЙ МАГНИТ:
+ * - `maxPain`: классический Max Pain по всем реальным страйкам без интерполяции OI и без обнуления границ.
+ * - `maxPainCorridor`: прежний внутрикоридорный вариант на равномерной сетке [putWall, callWall] (как справочное поле).
+ */
+export function computeMaxPainWithRange(
+  strikes: GexStrikeData[],
+  defaultStrike: number,
+  fallbackStep?: number,
+  roundDecimals = 2,
+  putWall?: number,
+  callWall?: number
+): {
+  maxPain: number;
+  maxPainRange: { low: number; high: number; mid: number } | null;
+  maxPainCorridor: number;
+  maxPainCorridorRange: { low: number; high: number; mid: number } | null;
+} {
+  if (!strikes || strikes.length === 0) {
+    return {
+      maxPain: defaultStrike,
+      maxPainRange: null,
+      maxPainCorridor: defaultStrike,
+      maxPainCorridorRange: null
+    };
+  }
+
+  // Агрегируем реальные страйки без интерполяции и без обнуления OI
+  const realMap = new Map<number, GexStrikeData>();
+  for (const s of strikes) {
+    if (!s || isNaN(s.strike) || s.strike <= 0) continue;
+    const k = roundToDecimals(s.strike, roundDecimals);
+    const prev = realMap.get(k);
+    if (!prev) {
+      realMap.set(k, { ...s, strike: k });
+    } else {
+      prev.callOi = (prev.callOi || 0) + (s.callOi || 0);
+      prev.putOi = (prev.putOi || 0) + (s.putOi || 0);
+      prev.totalOi = prev.callOi + prev.putOi;
+    }
+  }
+  const realStrikes = Array.from(realMap.values()).sort((a, b) => a.strike - b.strike);
+
+  let totalRealOi = 0;
+  for (const s of realStrikes) {
+    totalRealOi += Math.max(0, s.callOi || 0) + Math.max(0, s.putOi || 0);
+  }
+
+  let realMinStep = fallbackStep && fallbackStep > 0 ? fallbackStep : 1;
+  if (realStrikes.length >= 2) {
+    let minDiff = Infinity;
+    for (let i = 1; i < realStrikes.length; i++) {
+      const diff = realStrikes[i].strike - realStrikes[i - 1].strike;
+      if (diff > 1e-6 && diff < minDiff) minDiff = diff;
+    }
+    if (isFinite(minDiff)) realMinStep = minDiff;
+  }
+
+  const classicResult =
+    totalRealOi > 0
+      ? evaluateMaxPainOverStrikes(realStrikes, realStrikes, defaultStrike, roundDecimals, realMinStep)
+      : { maxPain: defaultStrike, maxPainRange: null };
+
+  // Внутрикоридорный вариант (legacy corridor version) -> maxPainCorridor
+  const hasValidCorridor =
+    typeof putWall === "number" &&
+    typeof callWall === "number" &&
+    isFinite(putWall) &&
+    isFinite(callWall) &&
+    putWall < callWall;
+
+  let workingStrikes = realStrikes;
+  if (hasValidCorridor) {
+    const inCorridor = realStrikes.filter(s => s.strike >= putWall! && s.strike <= callWall!);
+    if (inCorridor.length >= 2) {
+      workingStrikes = inCorridor.map(s => ({
+        ...s,
+        callOi: s.strike <= putWall! ? 0 : s.callOi,
+        putOi: s.strike >= callWall! ? 0 : s.putOi
+      }));
+    }
+  }
+
+  const effectiveStep =
+    hasValidCorridor && fallbackStep && fallbackStep > 1
+      ? fallbackStep / 2
+      : fallbackStep;
+  const gridStrikes = interpolateOptionBookOnUniformGrid(workingStrikes, effectiveStep, roundDecimals);
+
+  let totalGridOi = 0;
+  for (const s of gridStrikes) {
+    totalGridOi += Math.max(0, s.callOi || 0) + Math.max(0, s.putOi || 0);
+  }
+
+  let corridorResult: { maxPain: number; maxPainRange: { low: number; high: number; mid: number } | null };
+  if (gridStrikes.length === 0 || totalGridOi <= 0) {
+    corridorResult = {
+      maxPain: hasValidCorridor ? roundToDecimals((putWall! + callWall!) / 2, roundDecimals) : classicResult.maxPain,
+      maxPainRange: null
+    };
+  } else {
+    const interiorCandidates = hasValidCorridor
+      ? gridStrikes.filter(s => s.strike > putWall! && s.strike < callWall!)
+      : [];
+    const candidatePool = interiorCandidates.length > 0 ? interiorCandidates : gridStrikes;
+    const gridStep =
+      gridStrikes.length >= 2
+        ? Math.max(1e-6, Math.abs(gridStrikes[1].strike - gridStrikes[0].strike))
+        : Math.max(1e-6, effectiveStep || fallbackStep || 1);
+    corridorResult = evaluateMaxPainOverStrikes(candidatePool, gridStrikes, defaultStrike, roundDecimals, gridStep);
+  }
+
   return {
-    maxPain: medianStrike,
-    maxPainRange
+    maxPain: classicResult.maxPain,
+    maxPainRange: classicResult.maxPainRange,
+    maxPainCorridor: corridorResult.maxPain,
+    maxPainCorridorRange: corridorResult.maxPainRange
   };
 }
 
@@ -465,23 +559,95 @@ export function computeMaxPain(
   return computeMaxPainWithRange(strikes, defaultStrike, fallbackStep, roundDecimals, putWall, callWall).maxPain;
 }
 
+export interface ZeroGammaFlipOptions {
+  tYears?: number;
+  contractMultiplier?: number;
+  dealerSignModel?: DealerSignModel;
+  isFutures?: boolean;
+  rate?: number;
+}
+
 /**
- * 2c. ZERO-FLIP (GAMMA FLIP): Расчет точки смены знака гаммы на равномерной сетке страйков.
- * Устраняет прилипание Zero-Flip к краям кластеров или к Call/Put Wall.
+ * 2c. ZERO-FLIP (GAMMA FLIP):
+ * Основной метод ("spot-sweep"): перебор сетки цен S ∈ [0.92·spot, 1.08·spot] и пересчёт
+ * суммарной гаммы дилеров Σ gamma(S, K, σ, T) · OI · multiplier · sign по всей книге.
+ * Запасной метод ("strike-crossing"): пересечение нуля кривой netGex по страйкам.
  */
-export function computeZeroGammaFlip(
+export function computeZeroGammaFlipWithMeta(
   strikes: GexStrikeData[],
   spotPrice: number,
   fallbackStep = 10,
   roundDecimals = 1,
   minBound?: number,
-  maxBound?: number
-): number {
+  maxBound?: number,
+  options?: ZeroGammaFlipOptions
+): { gammaFlip: number; flipMethod: "spot-sweep" | "strike-crossing" } {
   const defaultFlip = roundToDecimals(Math.round(spotPrice / fallbackStep) * fallbackStep, roundDecimals);
-  if (!strikes || strikes.length === 0) return defaultFlip;
+  if (!strikes || strikes.length === 0 || !Number.isFinite(spotPrice) || spotPrice <= 0) {
+    return { gammaFlip: defaultFlip, flipMethod: "strike-crossing" };
+  }
 
+  const tYears = Math.max(1 / 365, options?.tYears ?? 7 / 365);
+  const contractMultiplier = options?.contractMultiplier ?? 100;
+  const dealerSignModel: DealerSignModel = options?.dealerSignModel ?? "standard";
+  const isFutures = Boolean(options?.isFutures);
+  const rate = options?.rate ?? 0.04;
+  const signCall = dealerSignModel === "inverse" ? -1 : 1;
+  const signPut = dealerSignModel === "inverse" ? 1 : -1;
+
+  // Проверяем наличие OI для полноценного spot-sweep пересчёта гаммы
+  const oiStrikes = strikes.filter(s => s && s.strike > 0 && ((s.callOi || 0) > 0 || (s.putOi || 0) > 0));
+  if (oiStrikes.length >= 2) {
+    const sweepLow = spotPrice * 0.92;
+    const sweepHigh = spotPrice * 1.08;
+    const gridCount = 80;
+    const dS = (sweepHigh - sweepLow) / gridCount;
+
+    const evalTotalDealerGamma = (S: number): number => {
+      let sum = 0;
+      for (const s of oiStrikes) {
+        const iv = s.iv && s.iv > 0.01 ? s.iv : 0.20;
+        if ((s.callOi || 0) > 0) {
+          const { gamma } = calculateOptionGreeks(S, s.strike, tYears, iv, true, rate, { isFutures });
+          sum += signCall * gamma * s.callOi * contractMultiplier * S * 0.01;
+        }
+        if ((s.putOi || 0) > 0) {
+          const { gamma } = calculateOptionGreeks(S, s.strike, tYears, iv, false, rate, { isFutures });
+          sum += signPut * gamma * s.putOi * contractMultiplier * S * 0.01;
+        }
+      }
+      return sum;
+    };
+
+    const points: Array<{ spot: number; gamma: number }> = [];
+    for (let i = 0; i <= gridCount; i++) {
+      const s = sweepLow + i * dS;
+      points.push({ spot: s, gamma: evalTotalDealerGamma(s) });
+    }
+
+    const sweepCrossings: number[] = [];
+    for (let i = 0; i < points.length - 1; i++) {
+      const p1 = points[i];
+      const p2 = points[i + 1];
+      if ((p1.gamma <= 0 && p2.gamma >= 0) || (p1.gamma >= 0 && p2.gamma <= 0)) {
+        const denom = p2.gamma - p1.gamma;
+        const root =
+          Math.abs(denom) > 1e-12
+            ? p1.spot + ((0 - p1.gamma) / denom) * (p2.spot - p1.spot)
+            : (p1.spot + p2.spot) / 2;
+        sweepCrossings.push(roundToDecimals(root, roundDecimals));
+      }
+    }
+
+    if (sweepCrossings.length > 0) {
+      sweepCrossings.sort((a, b) => Math.abs(a - spotPrice) - Math.abs(b - spotPrice));
+      return { gammaFlip: sweepCrossings[0], flipMethod: "spot-sweep" };
+    }
+  }
+
+  // Запасной метод: линейная интерполяция по оси страйков netGex
   const gridStrikes = interpolateOptionBookOnUniformGrid(strikes, fallbackStep, roundDecimals);
-  if (gridStrikes.length === 0) return defaultFlip;
+  if (gridStrikes.length === 0) return { gammaFlip: defaultFlip, flipMethod: "strike-crossing" };
 
   const lowLimit = minBound !== undefined ? minBound : spotPrice * 0.92;
   const highLimit = maxBound !== undefined ? maxBound : spotPrice * 1.08;
@@ -517,7 +683,7 @@ export function computeZeroGammaFlip(
 
   if (crossings.length > 0) {
     crossings.sort((a, b) => Math.abs(a - spotPrice) - Math.abs(b - spotPrice));
-    return crossings[0];
+    return { gammaFlip: crossings[0], flipMethod: "strike-crossing" };
   }
 
   // Fallback: median among grid strikes with minimum |netGex| in corridor
@@ -532,10 +698,30 @@ export function computeZeroGammaFlip(
 
   if (minNetCandidates.length > 0) {
     const mid = Math.floor(minNetCandidates.length / 2);
-    return minNetCandidates[mid].strike;
+    return { gammaFlip: minNetCandidates[mid].strike, flipMethod: "strike-crossing" };
   }
 
-  return defaultFlip;
+  return { gammaFlip: defaultFlip, flipMethod: "strike-crossing" };
+}
+
+export function computeZeroGammaFlip(
+  strikes: GexStrikeData[],
+  spotPrice: number,
+  fallbackStep = 10,
+  roundDecimals = 1,
+  minBound?: number,
+  maxBound?: number,
+  options?: ZeroGammaFlipOptions
+): number {
+  return computeZeroGammaFlipWithMeta(
+    strikes,
+    spotPrice,
+    fallbackStep,
+    roundDecimals,
+    minBound,
+    maxBound,
+    options
+  ).gammaFlip;
 }
 
 /**
@@ -580,36 +766,64 @@ export function evaluateOptionBookDensity(
 }
 
 /**
- * 3. CALL/PUT WALL: Определение стен строго по пиковому открытому интересу (Open Interest),
- * без смешивания разнородных метрик (без Volume, коэффициентов и сторонних бонусов).
+ * 3. CALL/PUT WALL: Определение стен по максимуму гамма-экспозиции (callGex / |putGex|)
+ * внутри диапазона ожидаемого движения (±X·expectedMove), с запасным вариантом по OI.
  */
 export function findCallAndPutWalls(
   strikes: GexStrikeData[],
   spotPrice: number,
   fallbackStep: number,
-  roundDecimals = 0
-): { callWall: number; putWall: number } {
+  roundDecimals = 0,
+  options?: { tYears?: number; avgIv?: number; expectedMoveMult?: number }
+): { callWall: number; putWall: number; wallMethod: "gex" | "oi-fallback" } {
   const safeSpot = Math.max(0.0001, spotPrice);
+  const ivList = strikes.map(s => s.iv).filter(v => Number.isFinite(v) && v > 0.01);
+  const avgIv =
+    options?.avgIv && options.avgIv > 0.01
+      ? options.avgIv
+      : ivList.length > 0
+      ? ivList.reduce((a, b) => a + b, 0) / ivList.length
+      : 0.20;
+  const tYears = Math.max(1 / 365, options?.tYears ?? 7 / 365);
+  const emMult = options?.expectedMoveMult ?? 2.5;
+  const expectedMove1Sigma = safeSpot * avgIv * Math.sqrt(tYears);
+  const maxDist = Math.max(fallbackStep * 2, safeSpot * 0.025, emMult * expectedMove1Sigma);
 
-  // Calls above spot, strictly sorted by Call Open Interest (descending)
-  const callsAbove = strikes
-    .filter(s => s.strike > safeSpot && (s.callOi || 0) > 0)
-    .sort((a, b) => (b.callOi - a.callOi) || (b.callGex - a.callGex));
+  const callsAboveAll = strikes.filter(s => s.strike > safeSpot && ((s.callGex || 0) > 0 || (s.callOi || 0) > 0));
+  const callsInEm = callsAboveAll.filter(s => s.strike <= safeSpot + maxDist);
+  const callPool = callsInEm.length > 0 ? callsInEm : callsAboveAll;
 
-  // Puts below spot, strictly sorted by Put Open Interest (descending)
-  const putsBelow = strikes
-    .filter(s => s.strike < safeSpot && (s.putOi || 0) > 0)
-    .sort((a, b) => (b.putOi - a.putOi) || (Math.abs(b.putGex) - Math.abs(a.putGex)));
+  const putsBelowAll = strikes.filter(s => s.strike < safeSpot && (Math.abs(s.putGex || 0) > 0 || (s.putOi || 0) > 0));
+  const putsInEm = putsBelowAll.filter(s => s.strike >= safeSpot - maxDist);
+  const putPool = putsInEm.length > 0 ? putsInEm : putsBelowAll;
 
-  const callWall = callsAbove.length > 0
-    ? callsAbove[0].strike
+  const hasCallGex = callPool.some(s => (s.callGex || 0) > 0);
+  const hasPutGex = putPool.some(s => Math.abs(s.putGex || 0) > 0);
+
+  if (hasCallGex) {
+    callPool.sort((a, b) => (b.callGex - a.callGex) || (b.callOi - a.callOi));
+  } else {
+    callPool.sort((a, b) => b.callOi - a.callOi);
+  }
+
+  if (hasPutGex) {
+    putPool.sort((a, b) => (Math.abs(b.putGex) - Math.abs(a.putGex)) || (b.putOi - a.putOi));
+  } else {
+    putPool.sort((a, b) => b.putOi - a.putOi);
+  }
+
+  const wallMethod: "gex" | "oi-fallback" =
+    hasCallGex && hasPutGex ? "gex" : "oi-fallback";
+
+  const callWall = callPool.length > 0
+    ? callPool[0].strike
     : roundToDecimals(Math.ceil((safeSpot * 1.03) / fallbackStep) * fallbackStep, roundDecimals);
 
-  const putWall = putsBelow.length > 0
-    ? putsBelow[0].strike
+  const putWall = putPool.length > 0
+    ? putPool[0].strike
     : roundToDecimals(Math.floor((safeSpot * 0.97) / fallbackStep) * fallbackStep, roundDecimals);
 
-  return { callWall, putWall };
+  return { callWall, putWall, wallMethod };
 }
 
 /**
@@ -841,6 +1055,14 @@ function calculateSyntheticCryptoGex(
   horizon: ExpiryHorizon,
   spotPrice: number
 ): GexMarketReport {
+  if (!Number.isFinite(spotPrice) || spotPrice <= 0) {
+    return buildUnavailableGexReport(
+      asset,
+      horizon,
+      `Deribit & Binance ${asset} Options (Спот недоступен)`,
+      "Живой спот недоступен — отчёт GEX не сформирован"
+    );
+  }
   const cfg = CRYPTO_ASSET_CONFIG[asset];
   const step = cfg.step;
   const baseIv = cfg.baseIv;
@@ -880,7 +1102,7 @@ function calculateSyntheticCryptoGex(
     const cVol = Math.round(cOi * 0.28);
     const pVol = Math.round(pOi * 0.26);
 
-    const { gamma } = calculateOptionGreeks(spotPrice, k, m.tYears, baseIv / 100, true);
+    const { gamma } = calculateOptionGreeks(spotPrice, k, m.tYears, baseIv / 100, true, 0.04, { isFutures: true });
     // Strict GEX Formula: gamma * OI * contractMultiplier * Spot * 0.01 (Pure Open Interest, strictly NO volume mixing, scaled to $M)
     const cGex = (gamma * cOi * cfg.contractMultiplier * spotPrice * 0.01) / 10_000;
     const pGex = -(gamma * pOi * cfg.contractMultiplier * spotPrice * 0.01) / 10_000;
@@ -904,16 +1126,24 @@ function calculateSyntheticCryptoGex(
     totalPutVol += pVol;
   }
 
-  // 3. Call/Put Walls strictly sorted by peak Open Interest
-  const walls = findCallAndPutWalls(strikes, spotPrice, step, decimals);
+  // 3. Call/Put Walls по максимуму гамма-экспозиции в пределах ожидаемого движения
+  const walls = findCallAndPutWalls(strikes, spotPrice, step, decimals, {
+    tYears: m.tYears,
+    avgIv: baseIv / 100
+  });
   callWall = walls.callWall;
   putWall = walls.putWall;
 
-  // 2. Max Pain calculation strictly on Open Interest (on uniform strike grid within [putWall, callWall], no volume)
-  const { maxPain, maxPainRange } = computeMaxPainWithRange(strikes, centerStrike, step, decimals, putWall, callWall);
+  // 2. Классический Max Pain (+ maxPainCorridor отдельно)
+  const { maxPain, maxPainRange, maxPainCorridor } = computeMaxPainWithRange(strikes, centerStrike, step, decimals, putWall, callWall);
 
-  // Zero-Flip calculation on uniform strike grid
-  const gammaFlip = computeZeroGammaFlip(strikes, spotPrice, step, decimals, putWall, callWall);
+  // Zero-Flip: spot-sweep с фоллбэком strike-crossing
+  const { gammaFlip, flipMethod } = computeZeroGammaFlipWithMeta(strikes, spotPrice, step, decimals, putWall, callWall, {
+    tYears: m.tYears,
+    contractMultiplier: cfg.contractMultiplier,
+    dealerSignModel: "standard",
+    isFutures: true
+  });
 
   const flipOutOfCorridor = gammaFlip < putWall || gammaFlip > callWall;
   const painOutOfCorridor = maxPain < putWall || maxPain > callWall;
@@ -944,6 +1174,12 @@ function calculateSyntheticCryptoGex(
     expirationDate: getHorizonExpirationDateString(horizon),
     source: sourceStr,
     isSynthetic: true,
+    isEstimated: true,
+    gexQuality: "synthetic",
+    dealerSignModel: "standard",
+    optionPricingModel: "black76",
+    flipMethod,
+    wallMethod: walls.wallMethod,
     outOfCorridor,
     flipOutOfCorridor,
     painOutOfCorridor,
@@ -957,12 +1193,13 @@ function calculateSyntheticCryptoGex(
     netGexRegime: totalNetGex >= 0 ? "POSITIVE_GAMMA" : "NEGATIVE_GAMMA",
     regimeDescription:
       totalNetGex >= 0
-        ? `Положительная Гамма ${asset} (${horizonLabels[horizon]}): Long Gamma маркетмейкеров гасит волатильность между $${putWall} и $${callWall} (контртрендовое хеджирование: продажа роста, выкуп падения).`
-        : `Отрицательная Гамма ${asset} (${horizonLabels[horizon]}): Режим трендового ускорения. Инверсия хеджирования: в Short Gamma маркетмейкеры продают падение и выкупают рост, ускоряя импульс.`,
+        ? `Положительная Гамма ${asset} (${horizonLabels[horizon]}): Long Gamma маркетмейкеров гасит волатильность между $${putWall} и $${callWall} (модельная оценка).`
+        : `Отрицательная Гамма ${asset} (${horizonLabels[horizon]}): Режим трендового ускорения (модельная оценка).`,
     gammaFlip,
     callWall,
     putWall,
     maxPain,
+    maxPainCorridor,
     maxPainRange,
     sleeperMagnet: roundToDecimals(Math.round((callWall * 1.04) / step) * step, decimals),
     expectedMove68: {
@@ -976,15 +1213,16 @@ function calculateSyntheticCryptoGex(
       rangePct: Math.round(expectedMovePct95 * 1000) / 10
     },
     dealerGreeks: {
-      charm: Math.round((totalCallOi - totalPutOi) * 0.012 * 10) / 10,
-      vanna: Math.round(totalNetGex * 0.12 * 100) / 100,
-      aggregateDelta: Math.round((totalCallOi - totalPutOi) * 0.45)
+      charm: null,
+      vanna: null,
+      aggregateDelta: null,
+      isEstimated: true
     },
     pcrOi: totalCallOi > 0 ? Math.round((totalPutOi / totalCallOi) * 100) / 100 : 0.88,
     pcrVol: totalCallVol > 0 ? Math.round((totalPutVol / totalCallVol) * 100) / 100 : 0.92,
     impliedVolAvg: baseIv,
-    realizedVol30d: cfg.realizedVol,
-    volSpreadIvRv: Math.round((baseIv - cfg.realizedVol) * 10) / 10,
+    realizedVol30d: null,
+    volSpreadIvRv: null,
     strikes: strikes.sort((a, b) => b.strike - a.strike),
     oiAnomalies: [
       {
@@ -1014,8 +1252,8 @@ export function calculateCryptoGex(
     const step = cfg.step;
     const decimals = cfg.roundDecimals;
 
-    // 1. Fetch live spot price from Binance (with strict 3.0s timeout)
-    let spotPrice = cfg.defaultSpot;
+    // 1. Fetch live spot price from Binance (with strict 3.0s timeout) — no defaultSpot fallback
+    let spotPrice = 0;
     try {
       const spotRes = await fetchWithTimeout(
         `https://api.binance.com/api/v3/ticker/price?symbol=${asset}USDT`,
@@ -1060,10 +1298,19 @@ export function calculateCryptoGex(
       console.warn(`[GEX Engine] Deribit live API notice for ${asset}: ${err.message}`);
     }
 
-    // If Deribit returned a live underlying_price and Binance spot wasn't updated, sync spotPrice
-    if (rawList.length > 0 && spotPrice === cfg.defaultSpot) {
-      const liveUnd = parseFloat(rawList[0]?.underlying_price);
+    // If Deribit returned a live underlying_price and Binance spot wasn't obtained, sync spotPrice
+    if (rawList.length > 0 && spotPrice <= 0) {
+      const liveUnd = parseFloat(rawList[0]?.underlying_price ?? rawList[0]?.index_price);
       if (liveUnd > 0) spotPrice = liveUnd;
+    }
+
+    if (spotPrice <= 0) {
+      return buildUnavailableGexReport(
+        asset,
+        horizon,
+        `Binance/Deribit ${asset} (Спот недоступен)`,
+        "Живой спот недоступен — отчёт GEX не сформирован"
+      );
     }
 
     // Parse and separate by DTE (days to expiration)
@@ -1130,7 +1377,8 @@ export function calculateCryptoGex(
       if (oi <= 0 && vol <= 0) continue;
 
       const tYears = Math.max(1 / 365, dte / 365);
-      const { gamma } = calculateOptionGreeks(spotPrice, strike, tYears, markIv, isCall);
+      // Deribit опционы — опционы на фьючерс/перп -> Black-76
+      const { gamma } = calculateOptionGreeks(spotPrice, strike, tYears, markIv, isCall, 0.04, { isFutures: true });
 
       // Strict GEX Formula: gamma * OI * contractMultiplier * Spot * 0.01 (Pure Open Interest, strictly NO volume mixing, scaled to $M)
       const dollarGamma = (gamma * oi * cfg.contractMultiplier * spotPrice * 0.01) / 10_000;
@@ -1194,11 +1442,14 @@ export function calculateCryptoGex(
     }
 
     // 3. Process REAL Deribit Strikes
-    // Walls determined strictly by peak Open Interest (findCallAndPutWalls)
-    const { callWall, putWall } = findCallAndPutWalls(Array.from(strikeMap.values()), spotPrice, step, decimals);
+    const rawDeribitStrikes = Array.from(strikeMap.values());
+    const medianDeribitT = Math.max(1 / 365, medianT);
+    const { callWall, putWall, wallMethod } = findCallAndPutWalls(rawDeribitStrikes, spotPrice, step, decimals, {
+      tYears: medianDeribitT
+    });
 
     // Center strikes symmetrically around spot
-    const allStrikes = Array.from(strikeMap.values()).sort((a, b) => a.strike - b.strike);
+    const allStrikes = rawDeribitStrikes.sort((a, b) => a.strike - b.strike);
     const belowStrikes = allStrikes.filter(s => s.strike < spotPrice).slice(-18);
     const aboveStrikes = allStrikes.filter(s => s.strike >= spotPrice).slice(0, 18);
 
@@ -1209,13 +1460,18 @@ export function calculateCryptoGex(
 
     const filteredStrikes = Array.from(strikeSet.values()).sort((a, b) => b.strike - a.strike);
 
-    // Zero-Flip on uniform strike grid (eliminates sticking to sparse cluster edges)
-    const gammaFlip = computeZeroGammaFlip(filteredStrikes, spotPrice, step, decimals, putWall, callWall);
+    // Zero-Flip: spot-sweep across ±8% of spot with strike-crossing fallback
+    const { gammaFlip, flipMethod } = computeZeroGammaFlipWithMeta(filteredStrikes, spotPrice, step, decimals, putWall, callWall, {
+      tYears: medianDeribitT,
+      contractMultiplier: cfg.contractMultiplier,
+      dealerSignModel: "standard",
+      isFutures: true
+    });
 
     const totalNetGex = filteredStrikes.reduce((acc, s) => acc + s.netGex, 0);
 
-    // 2. Max Pain calculation strictly on Open Interest on uniform strike grid (no volume)
-    const { maxPain, maxPainRange } = computeMaxPainWithRange(
+    // 2. Классический Max Pain (+ maxPainCorridor отдельно)
+    const { maxPain, maxPainRange, maxPainCorridor } = computeMaxPainWithRange(
       filteredStrikes,
       roundToDecimals(Math.round(spotPrice / step) * step, decimals),
       step,
@@ -1258,6 +1514,11 @@ export function calculateCryptoGex(
       expirationDate: exactExpirationDate,
       source: sourceStr,
       isSynthetic: false,
+      gexQuality: "live",
+      dealerSignModel: "standard",
+      optionPricingModel: "black76",
+      flipMethod,
+      wallMethod,
       outOfCorridor,
       flipOutOfCorridor,
       painOutOfCorridor,
@@ -1271,12 +1532,13 @@ export function calculateCryptoGex(
       netGexRegime: totalNetGex >= 0 ? "POSITIVE_GAMMA" : "NEGATIVE_GAMMA",
       regimeDescription:
         totalNetGex >= 0
-          ? `Положительная Гамма ${asset} (${horizonLabels[horizon]}): Long Gamma маркетмейкеров гасит волатильность между $${putWall} и $${callWall} (контртрендовое хеджирование: продажа роста, выкуп падения).`
-          : `Отрицательная Гамма ${asset} (${horizonLabels[horizon]}): Режим трендового ускорения. Инверсия хеджирования: в Short Gamma маркетмейкеры продают падение и выкупают рост, ускоряя импульс.`,
+          ? `Положительная Гамма ${asset} (${horizonLabels[horizon]}): Long Gamma дилеров (модельная оценка) между $${putWall} и $${callWall}.`
+          : `Отрицательная Гамма ${asset} (${horizonLabels[horizon]}): Short Gamma дилеров (модельная оценка) ускоряет импульс.`,
       gammaFlip,
       callWall,
       putWall,
       maxPain,
+      maxPainCorridor,
       maxPainRange,
       sleeperMagnet: roundToDecimals(Math.round((callWall * 1.05) / step) * step, decimals),
       expectedMove68: {
@@ -1290,15 +1552,16 @@ export function calculateCryptoGex(
         rangePct: Math.round(expectedMovePct95 * 1000) / 10
       },
       dealerGreeks: {
-        charm: Math.round((totalCallOi - totalPutOi) * 0.015 * 10) / 10,
-        vanna: Math.round(totalNetGex * 0.12 * 100) / 100,
-        aggregateDelta: Math.round(totalCallOi * 0.5 - totalPutOi * 0.5)
+        charm: null,
+        vanna: null,
+        aggregateDelta: Math.round(totalCallOi * 0.5 - totalPutOi * 0.5),
+        isEstimated: true
       },
       pcrOi: totalCallOi > 0 ? Math.round((totalPutOi / totalCallOi) * 100) / 100 : 0.85,
       pcrVol: totalCallVol > 0 ? Math.round((totalPutVol / totalCallVol) * 100) / 100 : 0.92,
       impliedVolAvg: Math.round(avgIv * 10) / 10,
-      realizedVol30d: Math.round(avgIv * 0.88 * 10) / 10,
-      volSpreadIvRv: Math.round((avgIv - avgIv * 0.88) * 10) / 10,
+      realizedVol30d: null,
+      volSpreadIvRv: null,
       strikes: filteredStrikes,
       oiAnomalies:
         anomalies.length > 0
@@ -1671,6 +1934,8 @@ async function fetchCboeGoldOptionChain(
   timestampSource?: GexTimestampSource;
   isStale: boolean;
   freshness?: OptionFreshnessEvaluation;
+  isProxy: boolean;
+  optionPricingModel: "black-scholes" | "black76";
 } | null> {
   const t0 = Date.now();
   try {
@@ -1946,10 +2211,12 @@ async function fetchCboeGoldOptionChain(
       const avgPutIv = d.putCount > 0 ? d.putIvSum / d.putCount : defaultIv;
       const avgIv = (avgCallIv + avgPutIv) / 2;
 
-      // Strict GEX Formula: gamma * OI * contractMultiplier * Spot * 0.01 (Pure OI, strictly NO volume mixing, scaled to $M)
-      const contractMultiplier = 100; // CME / COMEX Gold Futures Standard: 100 troy oz
-      const { gamma: callGamma } = calculateOptionGreeks(refSpotForGreeks, strike, tYears, avgCallIv, true);
-      const { gamma: putGamma } = calculateOptionGreeks(refSpotForGreeks, strike, tYears, avgPutIv, false);
+      // ETF-прокси (GLD): используется модель Блэка–Шоулза (q = 0, дивиденды отсутствуют).
+      // Примечание по единицам: GLD не имеет фиксированного коэффициента 10x к фьючерсу COMEX GC из-за
+      // накопительной комиссии фонда (~0.40%/год); пересчёт страйков носит приближённый характер (proxy: true).
+      const contractMultiplier = 100; // Эквивалент 100 унций для сопоставимости масштаба
+      const { gamma: callGamma } = calculateOptionGreeks(refSpotForGreeks, strike, tYears, avgCallIv, true, 0.04, { isFutures: false });
+      const { gamma: putGamma } = calculateOptionGreeks(refSpotForGreeks, strike, tYears, avgPutIv, false, 0.04, { isFutures: false });
 
       const callGex = (callGamma * d.callOi * contractMultiplier * refSpotForGreeks * 0.01) / 10_000;
       const putGex = -(putGamma * d.putOi * contractMultiplier * refSpotForGreeks * 0.01) / 10_000;
@@ -1974,13 +2241,15 @@ async function fetchCboeGoldOptionChain(
 
     return {
       strikes: strikes.sort((a, b) => b.strike - a.strike),
-      sourceName: `Delayed Quotes GLD ETF (прокси COMEX) • Yahoo Finance Options GC=F / GLD ETF (delayed quotes, ${horizonTag})`,
+      sourceName: `Delayed Quotes GLD ETF (прокси COMEX) • CBOE GLD ETF (${horizonTag})`,
       expirationDateStr,
       tYears,
       dataTimestampMs,
       timestampSource,
       isStale,
-      freshness
+      freshness,
+      isProxy: true,
+      optionPricingModel: "black-scholes"
     };
   } catch (err: any) {
     console.warn("[PM2 GEX Engine] GLD delayed options fetch notice:", err.message);
@@ -2225,6 +2494,8 @@ async function fetchYahooGoldRealOptions(
   timestampSource?: GexTimestampSource;
   isStale: boolean;
   freshness?: OptionFreshnessEvaluation;
+  isProxy: boolean;
+  optionPricingModel: "black-scholes" | "black76";
 } | null> {
   const session = await getYahooFinanceSession();
 
@@ -2356,10 +2627,10 @@ async function fetchYahooGoldRealOptions(
     const avgPutIv = d.putCount > 0 ? d.putIvSum / d.putCount : defaultIv;
     const avgIv = (avgCallIv + avgPutIv) / 2;
 
-    // Strict GEX Formula: gamma * OI * contractMultiplier * Spot * 0.01 (Pure OI, strictly NO volume mixing, scaled to $M)
+    // Для фьючерсов GC=F применяем Black-76; для GLD ETF (isProxy) — BS с дивидендной доходностью q=0
     const contractMultiplier = 100; // CME / COMEX Gold Standard: 100 troy oz
-    const { gamma: callGamma } = calculateOptionGreeks(spotPrice, strike, tYears, avgCallIv, true);
-    const { gamma: putGamma } = calculateOptionGreeks(spotPrice, strike, tYears, avgPutIv, false);
+    const { gamma: callGamma } = calculateOptionGreeks(spotPrice, strike, tYears, avgCallIv, true, 0.04, { isFutures: !isProxy });
+    const { gamma: putGamma } = calculateOptionGreeks(spotPrice, strike, tYears, avgPutIv, false, 0.04, { isFutures: !isProxy });
 
     const callGex = (callGamma * d.callOi * contractMultiplier * spotPrice * 0.01) / 10_000;
     const putGex = -(putGamma * d.putOi * contractMultiplier * spotPrice * 0.01) / 10_000;
@@ -2383,7 +2654,9 @@ async function fetchYahooGoldRealOptions(
   if (strikes.length < 4) return null;
 
   const horizonTag = horizon === "DAY" ? "0DTE" : horizon === "WEEK" ? "Неделя" : "Месяц";
-  const sourceName = `Yahoo Finance Options GC=F / GLD ETF (delayed quotes, ${horizonTag})`;
+  const sourceName = isProxy
+    ? `Yahoo Finance GLD ETF proxy (delayed quotes, ${horizonTag})`
+    : `Yahoo Finance Options GC=F (delayed quotes, ${horizonTag})`;
   const dataTimestampMs = chainData.dataTimestampMs ?? null;
   const timestampSource: GexTimestampSource = dataTimestampMs ? "exchange_timestamp" : "fetch_time";
   const freshness = evaluateOptionDataFreshness({
@@ -2401,7 +2674,9 @@ async function fetchYahooGoldRealOptions(
     dataTimestampMs,
     timestampSource,
     isStale: freshness.isDataStale,
-    freshness
+    freshness,
+    isProxy,
+    optionPricingModel: isProxy ? "black-scholes" : "black76"
   };
 }
 
@@ -2420,6 +2695,8 @@ async function fetchDeribitGoldOptions(
   timestampSource?: GexTimestampSource;
   isStale: boolean;
   freshness?: OptionFreshnessEvaluation;
+  isProxy: boolean;
+  optionPricingModel: "black-scholes" | "black76";
 } | null> {
   try {
     const usdcUrl = "https://www.deribit.com/api/v2/public/get_book_summary_by_currency?currency=USDC&kind=option";
@@ -2458,7 +2735,8 @@ async function fetchDeribitGoldOptions(
 
       const markIv = (Number(item.mark_iv) || 18.5) / 100;
       const tYears = Math.max(1 / 365, info.dte / 365);
-      const { gamma } = calculateOptionGreeks(spotPrice, strike, tYears, markIv, info.isCall);
+      // Deribit PAXG_USDC — опционы на фьючерс/форвард: Black-76
+      const { gamma } = calculateOptionGreeks(spotPrice, strike, tYears, markIv, info.isCall, 0.04, { isFutures: true });
       // PAXG_USDC on Deribit has multiplier 1 oz; scale to COMEX 100 oz equivalent for XAUUSD comparability
       const dollarGamma = (gamma * oi * 100 * spotPrice * 0.01) / 10_000;
 
@@ -2510,7 +2788,9 @@ async function fetchDeribitGoldOptions(
       dataTimestampMs,
       timestampSource,
       isStale,
-      freshness
+      freshness,
+      isProxy: true,
+      optionPricingModel: "black76"
     };
   } catch {
     return null;
@@ -2526,7 +2806,7 @@ async function fetchDeribitGoldOptions(
 // 3. Call Wall is strictly > spotPrice
 // 4. Gamma Flip is strictly within +-2% of spotPrice (around $4043)
 // 5. Max Pain is strictly within [putWall, callWall]
-function calculateSyntheticGoldGex(
+export function calculateSyntheticGoldGex(
   horizon: ExpiryHorizon,
   spotPrice: number,
   oandaOpen: number,
@@ -2535,6 +2815,14 @@ function calculateSyntheticGoldGex(
   oandaSource: string,
   nowUtc: Date
 ): GexMarketReport {
+  if (!Number.isFinite(spotPrice) || spotPrice <= 0) {
+    return buildUnavailableGexReport(
+      "XAUUSD",
+      horizon,
+      `${oandaSource || "OANDA Spot"} (Спот недоступен)`,
+      "Живой спот OANDA недоступен — отчёт GEX не сформирован"
+    );
+  }
   const baseIv = 18.5; // GVZ gold implied volatility ~18.5%
   const step = 10;
 
@@ -2638,7 +2926,7 @@ function calculateSyntheticGoldGex(
     totalCallVol += callVol;
     totalPutVol += putVol;
 
-    const { gamma } = calculateOptionGreeks(spotPrice, k, tYears, baseIv / 100, true);
+    const { gamma } = calculateOptionGreeks(spotPrice, k, tYears, baseIv / 100, true, 0.04, { isFutures: true });
     // Strict GEX Formula: gamma * OI * contractMultiplier (100) * Spot * 0.01 (Pure OI, strictly NO volume mixing, scaled to $M)
     const callGex = (gamma * callOi * 100 * spotPrice * 0.01) / 10_000;
     const putGex = -(gamma * putOi * 100 * spotPrice * 0.01) / 10_000;
@@ -2657,13 +2945,16 @@ function calculateSyntheticGoldGex(
     });
   }
 
-  // 3. Call/Put Walls strictly sorted by peak Open Interest
-  const walls = findCallAndPutWalls(strikes, spotPrice, step, 0);
+  // 3. Call/Put Walls по максимуму гамма-экспозиции в пределах ожидаемого движения
+  const walls = findCallAndPutWalls(strikes, spotPrice, step, 0, {
+    tYears,
+    avgIv: baseIv / 100
+  });
   naturalCallWall = walls.callWall;
   naturalPutWall = walls.putWall;
 
-  // 2. Max Pain calculation strictly on Open Interest (on uniform strike grid within [naturalPutWall, naturalCallWall], no volume)
-  const { maxPain: calculatedMaxPain, maxPainRange: synthMaxPainRange } = computeMaxPainWithRange(
+  // 2. Классический Max Pain (+ maxPainCorridor отдельно)
+  const { maxPain: calculatedMaxPain, maxPainRange: synthMaxPainRange, maxPainCorridor } = computeMaxPainWithRange(
     strikes,
     centerStrike,
     step,
@@ -2672,7 +2963,13 @@ function calculateSyntheticGoldGex(
     naturalCallWall
   );
 
-  naturalFlip = computeZeroGammaFlip(strikes, spotPrice, step, 0, naturalPutWall, naturalCallWall);
+  const flipRes = computeZeroGammaFlipWithMeta(strikes, spotPrice, step, 0, naturalPutWall, naturalCallWall, {
+    tYears,
+    contractMultiplier: 100,
+    dealerSignModel: "standard",
+    isFutures: true
+  });
+  naturalFlip = flipRes.gammaFlip;
 
   const flipOutOfCorridor = naturalFlip < naturalPutWall || naturalFlip > naturalCallWall;
   const painOutOfCorridor = calculatedMaxPain < naturalPutWall || calculatedMaxPain > naturalCallWall;
@@ -2680,8 +2977,7 @@ function calculateSyntheticGoldGex(
 
   const expectedMovePct68 = (baseIv / 100) * Math.sqrt(Math.max(tYears, 2 / 365));
   const expectedMovePct95 = expectedMovePct68 * 2.0;
-  const rawTotalNetGex = strikes.reduce((acc, s) => acc + s.netGex, 0);
-  const totalNetGex = isBelowFlip ? -Math.abs(rawTotalNetGex || 15.4) : Math.abs(rawTotalNetGex || 15.4);
+  const totalNetGex = strikes.reduce((acc, s) => acc + s.netGex, 0);
 
   // 6. Normalization metrics
   const { normalizedNetGex, gexIntensity } = computeGexNormalization(strikes, spotPrice);
@@ -2698,6 +2994,13 @@ function calculateSyntheticGoldGex(
     source: synthSource,
     isSynthetic: true,
     isDataStale: true,
+    isEstimated: true,
+    gexQuality: "synthetic",
+    proxy: true,
+    dealerSignModel: "standard",
+    optionPricingModel: "black76",
+    flipMethod: flipRes.flipMethod,
+    wallMethod: walls.wallMethod,
     proxyNote: "Опционы на ETF GLD, не на фьючерс золота COMEX GC",
     outOfCorridor,
     flipOutOfCorridor,
@@ -2709,12 +3012,13 @@ function calculateSyntheticGoldGex(
     netGexTotal: Math.round(totalNetGex * 10) / 10,
     normalizedNetGex,
     gexIntensity,
-    netGexRegime: isBelowFlip ? "NEGATIVE_GAMMA" : "POSITIVE_GAMMA",
+    netGexRegime: totalNetGex < 0 ? "NEGATIVE_GAMMA" : "POSITIVE_GAMMA",
     regimeDescription: regimeText,
     gammaFlip: naturalFlip,
     callWall: naturalCallWall,
     putWall: naturalPutWall,
     maxPain: calculatedMaxPain,
+    maxPainCorridor,
     maxPainRange: synthMaxPainRange,
     sleeperMagnet: naturalCallWall + (horizon === "DAY" ? 20 : horizon === "WEEK" ? 30 : horizon === "MONTH" ? 40 : 50),
     expectedMove68: {
@@ -2728,15 +3032,16 @@ function calculateSyntheticGoldGex(
       rangePct: Math.round(expectedMovePct95 * 1000) / 10
     },
     dealerGreeks: {
-      charm: -12.4,
-      vanna: 8.6,
-      aggregateDelta: Math.round((totalCallOi - totalPutOi) * 0.35)
+      charm: null,
+      vanna: null,
+      aggregateDelta: null,
+      isEstimated: true
     },
     pcrOi: Math.round((totalPutOi / (totalCallOi || 1)) * 100) / 100,
     pcrVol: Math.round((totalPutVol / (totalCallVol || 1)) * 100) / 100,
     impliedVolAvg: baseIv,
-    realizedVol30d: 14.8,
-    volSpreadIvRv: 3.7,
+    realizedVol30d: null,
+    volSpreadIvRv: null,
     strikes: strikes.sort((a, b) => b.strike - a.strike),
     oiAnomalies: [
       {
@@ -2777,13 +3082,14 @@ export function calculateGoldGex(horizon: ExpiryHorizon = "WEEK"): Promise<GexMa
     const isWeekdayForex =
       (utcDay > 0 && utcDay < 5) || (utcDay === 5 && utcHour < 22) || (utcDay === 0 && utcHour >= 22);
 
-    // 1. Fetch live gold spot from OANDA
-    let spotPrice = 4043.5;
+    // 1. Fetch live gold spot from OANDA (strictly no hardcoded 4043.5 fallback)
+    let spotPrice = 0;
+    let hasLiveSpot = false;
     let oandaOpen = 0;
     let oandaHigh = 0;
     let oandaLow = 0;
     let oandaSource = "OANDA Spot (Live Forex Trade Feed)";
-    let oandaVolume = 589821;
+    let oandaVolume = 0;
 
     try {
       const resOanda = await fetch(
@@ -2803,17 +3109,27 @@ export function calculateGoldGex(horizon: ExpiryHorizon = "WEEK"): Promise<GexMa
             : liveRtc;
         if (livePrice > 0) {
           spotPrice = Math.round(livePrice * 100) / 100;
+          hasLiveSpot = true;
           oandaOpen = Number(j.open) || spotPrice;
           oandaHigh = Number(j.high) || spotPrice;
           oandaLow = Number(j.low) || spotPrice;
           oandaSource = isWeekdayForex
             ? "OANDA Spot (Live Forex Trade Feed)"
             : `OANDA Spot (Официальное закрытие OANDA $${spotPrice.toFixed(2)})`;
-          oandaVolume = Number(j.volume) || oandaVolume;
+          oandaVolume = Number(j.volume) || 0;
         }
       }
     } catch (e: any) {
       console.warn("[PM2 GEX Engine] OANDA live fetch notice:", e.message);
+    }
+
+    if (!hasLiveSpot || spotPrice <= 0) {
+      return buildUnavailableGexReport(
+        "XAUUSD",
+        horizon,
+        "OANDA Spot (Недоступен)",
+        "Живой спот OANDA XAUUSD недоступен — отчёт GEX не сформирован"
+      );
     }
 
     // 2. Multi-tier Options Provider Strategy with 1-Hour Freshness Validation & Deribit Fallback:
@@ -2823,7 +3139,11 @@ export function calculateGoldGex(horizon: ExpiryHorizon = "WEEK"): Promise<GexMa
       expirationDateStr: string;
       tYears: number;
       dataTimestampMs: number | null;
+      timestampSource?: GexTimestampSource;
       isStale: boolean;
+      freshness?: OptionFreshnessEvaluation;
+      isProxy?: boolean;
+      optionPricingModel?: "black-scholes" | "black76";
     } | null = null;
 
     try {
@@ -2883,61 +3203,42 @@ export function calculateGoldGex(horizon: ExpiryHorizon = "WEEK"): Promise<GexMa
     // Process strikes
     const strikes = realData.strikes;
 
-    const corridorBounds =
-      horizon === "DAY"
-        ? { minDist: 10, maxDist: 45, defDist: 25 }
-        : horizon === "WEEK"
-        ? { minDist: 20, maxDist: 80, defDist: 45 }
-        : horizon === "MONTH"
-        ? { minDist: 40, maxDist: 175, defDist: 85 }
-        : { minDist: 30, maxDist: 200, defDist: 95 };
+    const avgIv =
+      strikes.reduce((sum, s) => sum + s.iv, 0) / (strikes.length || 1) || 0.185;
 
-    const refSpot = Math.round(spotPrice / 10) * 10;
+    // 3. Стены по максимуму гамма-экспозиции в пределах ожидаемого движения (±2.5σ) с запасным OI
+    const walls = findCallAndPutWalls(strikes, spotPrice, 10, 0, {
+      tYears: realData.tYears,
+      avgIv,
+      expectedMoveMult: 2.5
+    });
 
-    let callCandidates = strikes.filter(
-      s =>
-        s.strike > spotPrice &&
-        s.strike >= refSpot + corridorBounds.minDist &&
-        s.strike <= refSpot + corridorBounds.maxDist &&
-        (s.callOi > 0 || s.callGex > 0)
+    const defDist = horizon === "DAY" ? 25 : horizon === "WEEK" ? 45 : horizon === "MONTH" ? 85 : 95;
+    const finalCallWall = walls.callWall > spotPrice ? walls.callWall : Math.ceil((spotPrice + defDist) / 10) * 10;
+    const finalPutWall = walls.putWall < spotPrice ? walls.putWall : Math.floor((spotPrice - defDist) / 10) * 10;
+
+    const isProxyFeed = realData.isProxy !== undefined ? realData.isProxy : true;
+    const optionPricingModel: "black-scholes" | "black76" =
+      realData.optionPricingModel ?? (isProxyFeed ? "black-scholes" : "black76");
+
+    // 1. Zero-Gamma Flip: перебор сетки S ±8% с пересчётом гаммы по всей книге (фоллбэк strike-crossing)
+    const { gammaFlip: finalFlip, flipMethod } = computeZeroGammaFlipWithMeta(
+      strikes,
+      spotPrice,
+      10,
+      0,
+      finalPutWall,
+      finalCallWall,
+      {
+        tYears: realData.tYears,
+        contractMultiplier: 100,
+        dealerSignModel: "standard",
+        isFutures: optionPricingModel === "black76"
+      }
     );
-    if (callCandidates.length === 0) {
-      callCandidates = strikes.filter(s => s.strike > spotPrice && (s.callOi > 0 || s.callGex > 0));
-    }
 
-    let putCandidates = strikes.filter(
-      s =>
-        s.strike < spotPrice &&
-        s.strike <= refSpot - corridorBounds.minDist &&
-        s.strike >= refSpot - corridorBounds.maxDist &&
-        (s.putOi > 0 || s.putGex < 0)
-    );
-    if (putCandidates.length === 0) {
-      putCandidates = strikes.filter(s => s.strike < spotPrice && (s.putOi > 0 || s.putGex < 0));
-    }
-
-    // 3. CALL/PUT WALLS: Strictly sorted by Open Interest (OI) descending, with GEX tie-breaker (zero volume mixing)
-    callCandidates.sort((a, b) => (b.callOi - a.callOi) || (b.callGex - a.callGex));
-    const callWall =
-      callCandidates.length > 0
-        ? callCandidates[0].strike
-        : Math.ceil((spotPrice + corridorBounds.defDist) / 10) * 10;
-
-    putCandidates.sort((a, b) => (b.putOi - a.putOi) || (Math.abs(b.putGex) - Math.abs(a.putGex)));
-    const putWall =
-      putCandidates.length > 0
-        ? putCandidates[0].strike
-        : Math.floor((spotPrice - corridorBounds.defDist) / 10) * 10;
-
-    // MASTER WALL INVARIANTS:
-    const finalCallWall = callWall > spotPrice ? callWall : Math.ceil((spotPrice + corridorBounds.defDist) / 10) * 10;
-    const finalPutWall = putWall < spotPrice ? putWall : Math.floor((spotPrice - corridorBounds.defDist) / 10) * 10;
-
-    // Gamma Flip on uniform strike grid (eliminates sticking to sparse cluster edges)
-    const finalFlip = computeZeroGammaFlip(strikes, spotPrice, 10, 0, finalPutWall, finalCallWall);
-
-    // 2. Max Pain (Магнит): Calculated strictly using pure Open Interest (OI) on uniform strike grid within [finalPutWall, finalCallWall]
-    const { maxPain: calculatedMaxPain, maxPainRange } = computeMaxPainWithRange(
+    // 2. Классический Max Pain по реальным страйкам (+ maxPainCorridor отдельно)
+    const { maxPain: calculatedMaxPain, maxPainRange, maxPainCorridor } = computeMaxPainWithRange(
       strikes,
       Math.round(spotPrice / 10) * 10,
       10,
@@ -2958,23 +3259,22 @@ export function calculateGoldGex(horizon: ExpiryHorizon = "WEEK"): Promise<GexMa
     const totalPutOi = strikes.reduce((sum, s) => sum + s.putOi, 0);
     const totalCallVol = strikes.reduce((sum, s) => sum + s.callVolume, 0);
     const totalPutVol = strikes.reduce((sum, s) => sum + s.putVolume, 0);
-    const totalNetGex = strikes.reduce((sum, s) => sum + s.netGex, 0);
+    const totalNetGex = strikes.reduce((sum, s) => accSum(sum, s.netGex), 0);
+    function accSum(a: number, b: number) { return a + b; }
 
-    const avgIv =
-      strikes.reduce((sum, s) => sum + s.iv, 0) / (strikes.length || 1) || 0.185;
     const impliedVolPct = Math.round(avgIv * 1000) / 10;
-    const intradayRangePct = oandaHigh > oandaLow && spotPrice > 0 ? ((oandaHigh - oandaLow) / spotPrice) * Math.sqrt(252) * 100 : 14.8;
-    const realizedVol30d = Math.round(Math.max(10.5, Math.min(28.0, intradayRangePct * 0.65 + 14.8 * 0.35)) * 10) / 10;
-    const volSpreadIvRv = Math.round((impliedVolPct - realizedVol30d) * 10) / 10;
+    const intradayRangePct = oandaHigh > oandaLow && spotPrice > 0 ? ((oandaHigh - oandaLow) / spotPrice) * Math.sqrt(252) * 100 : null;
+    const realizedVol30d = intradayRangePct !== null ? Math.round(Math.max(10.5, Math.min(28.0, intradayRangePct)) * 10) / 10 : null;
+    const volSpreadIvRv = realizedVol30d !== null ? Math.round((impliedVolPct - realizedVol30d) * 10) / 10 : null;
 
-    const ivRvMultiplier = volSpreadIvRv > 2.0 ? 1.06 : volSpreadIvRv < -1.5 ? 1.12 : 1.0;
+    const ivRvMultiplier = volSpreadIvRv !== null ? (volSpreadIvRv > 2.0 ? 1.06 : volSpreadIvRv < -1.5 ? 1.12 : 1.0) : 1.0;
     const expectedMovePct68 = avgIv * Math.sqrt(Math.max(realData.tYears, 1 / 365)) * ivRvMultiplier;
     const expectedMovePct95 = expectedMovePct68 * 2.0;
 
     const isPositiveGamma = totalNetGex >= 0;
     const regimeText = isPositiveGamma
-      ? `Режим реальной гаммы (Положительная гамма): Чистая нетто-гамма дилеров +$${Math.abs(totalNetGex).toFixed(1)}M. Дилеры абсорбируют волатильность между Put Wall $${finalPutWall} и Call Wall $${finalCallWall}.`
-      : `Режим реальной гаммы (Отрицательная гамма): Чистая нетто-гамма дилеров -$${Math.abs(totalNetGex).toFixed(1)}M. Дилеры хеджируются по тренду, ускоряя импульс при пробое уровней.`;
+      ? `Режим гаммы (модельная оценка, Положительная гамма): Чистая нетто-гамма дилеров +$${Math.abs(totalNetGex).toFixed(1)}M между Put Wall $${finalPutWall} и Call Wall $${finalCallWall}.`
+      : `Режим гаммы (модельная оценка, Отрицательная гамма): Чистая нетто-гамма дилеров -$${Math.abs(totalNetGex).toFixed(1)}M. Модель допускает ускорение при пробое уровней.`;
 
     const sortedByOi = strikes.slice().sort((a, b) => b.totalOi - a.totalOi);
     const oiAnomalies = sortedByOi.slice(0, 3).map((s, idx) => ({
@@ -3000,6 +3300,9 @@ export function calculateGoldGex(horizon: ExpiryHorizon = "WEEK"): Promise<GexMa
     const sourceLabel = `${oandaSource} • ${realData.sourceName} • ${dataFreshnessLabel}`;
 
     const density = evaluateOptionBookDensity(strikes, "XAUUSD", horizon, sourceLabel);
+    const lowConfidenceCombined = density.lowConfidence || isProxyFeed;
+    const lowConfidenceReasonCombined = density.lowConfidenceReason
+      || (isProxyFeed ? "GLD ETF прокси (коэффициент пересчёта во фьючерс COMEX GC не подтверждён прямыми данными GC=F — пониженное доверие)" : undefined);
 
     const report: GexMarketReport = {
       asset: "XAUUSD",
@@ -3011,15 +3314,23 @@ export function calculateGoldGex(horizon: ExpiryHorizon = "WEEK"): Promise<GexMa
       source: sourceLabel,
       isSynthetic: isSyntheticChain,
       isDataStale: isStaleChain,
+      gexQuality: isSyntheticChain ? "synthetic" : (isStaleChain || lowConfidenceCombined) ? "stale" : "live",
       dataFreshnessLabel,
       timestampSource: (realData as any).timestampSource || "exchange_timestamp",
       sessionVerdict: freshness.sessionVerdict,
-      proxyNote: "Опционы на ETF GLD, не на фьючерс золота COMEX GC",
+      proxy: isProxyFeed,
+      dealerSignModel: "standard",
+      optionPricingModel,
+      flipMethod,
+      wallMethod: walls.wallMethod,
+      proxyNote: isProxyFeed
+        ? "Опционы на ETF GLD, не на фьючерс золота COMEX GC (непостоянный пересчёт из-за расхода фонда)"
+        : undefined,
       outOfCorridor,
       flipOutOfCorridor,
       painOutOfCorridor,
-      lowConfidence: density.lowConfidence,
-      lowConfidenceReason: density.lowConfidenceReason,
+      lowConfidence: lowConfidenceCombined,
+      lowConfidenceReason: lowConfidenceReasonCombined,
       callOiStrikesCount: density.callOiStrikesCount,
       putOiStrikesCount: density.putOiStrikesCount,
       netGexTotal: Math.round(totalNetGex * 10) / 10,
@@ -3031,6 +3342,7 @@ export function calculateGoldGex(horizon: ExpiryHorizon = "WEEK"): Promise<GexMa
       callWall: finalCallWall,
       putWall: finalPutWall,
       maxPain: finalMaxPain,
+      maxPainCorridor,
       maxPainRange,
       sleeperMagnet: finalCallWall + (horizon === "DAY" ? 20 : horizon === "WEEK" ? 30 : 50),
       expectedMove68: {
@@ -3044,9 +3356,10 @@ export function calculateGoldGex(horizon: ExpiryHorizon = "WEEK"): Promise<GexMa
         rangePct: Math.round(expectedMovePct95 * 1000) / 10
       },
       dealerGreeks: {
-        charm: -12.4,
-        vanna: 8.6,
-        aggregateDelta: Math.round((totalCallOi - totalPutOi) * 0.35)
+        charm: null,
+        vanna: null,
+        aggregateDelta: Math.round((totalCallOi - totalPutOi) * 0.35),
+        isEstimated: true
       },
       pcrOi: totalCallOi > 0 ? Math.round((totalPutOi / totalCallOi) * 100) / 100 : 1,
       pcrVol: totalCallVol > 0 ? Math.round((totalPutVol / totalCallVol) * 100) / 100 : 1,
@@ -3081,6 +3394,7 @@ export interface MoexContractMeta {
   valToday: number;
   oiChange: number;
   quarterLabel: string;
+  isFallbackContract?: boolean;
 }
 
 let moexContractsCache: {
@@ -3348,7 +3662,8 @@ async function refreshMoexContractsSnapshotFromIss(): Promise<NonNullable<typeof
     volToday: 2982,
     valToday: 1049816268,
     oiChange: 138,
-    quarterLabel: "12.26 (Декабрь 2026)"
+    quarterLabel: "12.26 (Декабрь 2026)",
+    isFallbackContract: true
   };
 
   const defaultMini: MoexContractMeta = {
@@ -3462,7 +3777,8 @@ async function refreshMoexContractsSnapshotFromIss(): Promise<NonNullable<typeof
     volToday: 95400,
     valToday: 287530800,
     oiChange: 540,
-    quarterLabel: "10.26 (Октябрь 2026)"
+    quarterLabel: "10.26 (Октябрь 2026)",
+    isFallbackContract: true
   };
 
   try {
@@ -3595,19 +3911,7 @@ async function refreshMoexContractsSnapshotFromIss(): Promise<NonNullable<typeof
                 ? 100
                 : 1;
 
-            const fallbackLast =
-              prefix === "GD"
-                ? 4204.8
-                : prefix === "GN"
-                ? 4203.3
-                : prefix === "Si"
-                ? 83846
-                : prefix === "RI"
-                ? 93370
-                : prefix === "BR"
-                ? 110.49
-                : 3.014;
-
+            const hasLivePrice = last > 0;
             list.push({
               secId: secid,
               shortName,
@@ -3615,16 +3919,17 @@ async function refreshMoexContractsSnapshotFromIss(): Promise<NonNullable<typeof
               contractType: cType,
               multiplierOz: multiplier,
               currency,
-              last: last > 0 ? last : fallbackLast,
-              open: open > 0 ? open : last > 0 ? last : fallbackLast,
-              high: high > 0 ? high : last > 0 ? last : fallbackLast,
-              low: low > 0 ? low : last > 0 ? last : fallbackLast,
-              settlePrice: settle > 0 ? settle : last > 0 ? last : fallbackLast,
+              last: hasLivePrice ? last : 0,
+              open: open > 0 ? open : hasLivePrice ? last : 0,
+              high: high > 0 ? high : hasLivePrice ? last : 0,
+              low: low > 0 ? low : hasLivePrice ? last : 0,
+              settlePrice: settle > 0 ? settle : hasLivePrice ? last : 0,
               openPosition: oi,
               volToday: vol,
               valToday: val,
               oiChange,
-              quarterLabel: qLabel
+              quarterLabel: qLabel,
+              isFallbackContract: !hasLivePrice
             });
           }
         }
@@ -3640,12 +3945,13 @@ async function refreshMoexContractsSnapshotFromIss(): Promise<NonNullable<typeof
       const ngList = parseCandidates("NG");
 
       // GLDRUBF
-      let rubMeta = defaultRub;
+      let rubMeta: MoexContractMeta = { ...defaultRub, isFallbackContract: true };
       const gldRow = sData.find(r => r[sSecId] === "GLDRUBF");
       if (gldRow) {
         const m = mData.find(r => r[mSecId] === "GLDRUBF");
         if (m) {
-          const last = Number(m[mLast]) > 0 ? Number(m[mLast]) : Number(m[mSettle]) || 11149.5;
+          const liveLast = Number(m[mLast]) > 0 ? Number(m[mLast]) : Number(m[mSettle]) || 0;
+          const hasLiveRub = liveLast > 0;
           rubMeta = {
             secId: "GLDRUBF",
             shortName: String(gldRow[sShortName] || "GLDRUBF"),
@@ -3653,28 +3959,29 @@ async function refreshMoexContractsSnapshotFromIss(): Promise<NonNullable<typeof
             contractType: "GLD_RUB",
             multiplierOz: 0.03215,
             currency: "RUB",
-            last,
-            open: Number(m[mOpen]) || last,
-            high: Number(m[mHigh]) || last,
-            low: Number(m[mLow]) || last,
-            settlePrice: Number(m[mSettle]) || last,
-            openPosition: Number(m[mOi]) || 1460612,
-            volToday: Number(m[mVol]) || 19000,
-            valToday: Number(m[mVal]) || 212285436,
-            oiChange: Number(m[mOiChange]) || -1826,
-            quarterLabel: "Вечный (1г в ₽)"
+            last: hasLiveRub ? liveLast : 0,
+            open: Number(m[mOpen]) || liveLast,
+            high: Number(m[mHigh]) || liveLast,
+            low: Number(m[mLow]) || liveLast,
+            settlePrice: Number(m[mSettle]) || liveLast,
+            openPosition: Number(m[mOi]) || 0,
+            volToday: Number(m[mVol]) || 0,
+            valToday: Number(m[mVal]) || 0,
+            oiChange: Number(m[mOiChange]) || 0,
+            quarterLabel: "Вечный (1г в ₽)",
+            isFallbackContract: !hasLiveRub
           };
         }
       }
 
       moexContractsCache = {
-        large: gdList[0] || defaultLarge,
-        mini: gnList[0] || defaultMini,
+        large: gdList[0] || { ...defaultLarge, isFallbackContract: true },
+        mini: gnList[0] || { ...defaultMini, isFallbackContract: true },
         rub: rubMeta,
-        si: siList[0] || defaultSi,
-        ri: riList[0] || defaultRi,
-        br: brList[0] || defaultBr,
-        ng: ngList[0] || defaultNg,
+        si: siList[0] || { ...defaultSi, isFallbackContract: true },
+        ri: riList[0] || { ...defaultRi, isFallbackContract: true },
+        br: brList[0] || { ...defaultBr, isFallbackContract: true },
+        ng: ngList[0] || { ...defaultNg, isFallbackContract: true },
         allQuarterly: [...gdList, ...gnList, ...siList, ...riList, ...brList, ...ngList],
         cachedAt: now
       };
@@ -3685,14 +3992,14 @@ async function refreshMoexContractsSnapshotFromIss(): Promise<NonNullable<typeof
   }
 
   return {
-    large: defaultLarge,
-    mini: defaultMini,
-    rub: defaultRub,
-    si: defaultSi,
-    ri: defaultRi,
-    br: defaultBr,
-    ng: defaultNg,
-    allQuarterly: [defaultLarge, defaultMini, defaultSi, defaultRi, defaultBr, defaultNg],
+    large: { ...defaultLarge, isFallbackContract: true },
+    mini: { ...defaultMini, isFallbackContract: true },
+    rub: { ...defaultRub, isFallbackContract: true },
+    si: { ...defaultSi, isFallbackContract: true },
+    ri: { ...defaultRi, isFallbackContract: true },
+    br: { ...defaultBr, isFallbackContract: true },
+    ng: { ...defaultNg, isFallbackContract: true },
+    allQuarterly: [defaultLarge, defaultMini, defaultSi, defaultRi, defaultBr, defaultNg].map(c => ({ ...c, isFallbackContract: true })),
     cachedAt: now
   };
 }
@@ -3819,6 +4126,14 @@ function calculateSyntheticMoexGex(params: MoexHybridParams): GexMarketReport {
     titlePrefix
   } = params;
 
+  if (activeContract.isFallbackContract || !Number.isFinite(activeContract.last) || activeContract.last <= 0) {
+    return buildUnavailableGexReport(
+      reportAsset,
+      horizon,
+      `${titlePrefix} (Спот MOEX недоступен)`,
+      "Живой спот MOEX ISS недоступен — отчёт GEX не сформирован"
+    );
+  }
   const spotPrice = activeContract.last;
   const activeTicker = activeContract.secId;
   const oiChange = activeContract.oiChange;
@@ -3875,7 +4190,7 @@ function calculateSyntheticMoexGex(params: MoexHybridParams): GexMarketReport {
     totalCallVol += cVol;
     totalPutVol += pVol;
 
-    const { gamma } = calculateOptionGreeks(spotPrice, k, hm.tYears, baseIv / 100, true);
+    const { gamma } = calculateOptionGreeks(spotPrice, k, hm.tYears, baseIv / 100, true, 0.04, { isFutures: true });
     // Strict GEX Formula: gamma * OI * contractMultiplier * Spot * 0.01 (Pure OI, strictly NO volume mixing, scaled to $M)
     const callGex = (gamma * cOi * contractMultiplier * spotPrice * 0.01) / 10_000;
     const putGex = -(gamma * pOi * contractMultiplier * spotPrice * 0.01) / 10_000;
@@ -3894,13 +4209,16 @@ function calculateSyntheticMoexGex(params: MoexHybridParams): GexMarketReport {
     });
   }
 
-  // 3. Walls strictly sorted by Open Interest
-  const walls = findCallAndPutWalls(strikes, spotPrice, step, roundDecimals);
+  // 3. Call/Put Walls по максимуму гамма-экспозиции в пределах ожидаемого движения
+  const walls = findCallAndPutWalls(strikes, spotPrice, step, roundDecimals, {
+    tYears: hm.tYears,
+    avgIv: baseIv / 100
+  });
   targetCallWall = walls.callWall;
   targetPutWall = walls.putWall;
 
-  // 2. Max Pain strictly on Open Interest (uniform grid within [targetPutWall, targetCallWall], no volume)
-  const { maxPain: calculatedMaxPain, maxPainRange: synthMoexPainRange } = computeMaxPainWithRange(
+  // 2. Классический Max Pain (+ maxPainCorridor отдельно)
+  const { maxPain: calculatedMaxPain, maxPainRange: synthMoexPainRange, maxPainCorridor } = computeMaxPainWithRange(
     strikes,
     centerStrike,
     step,
@@ -3909,8 +4227,21 @@ function calculateSyntheticMoexGex(params: MoexHybridParams): GexMarketReport {
     targetCallWall
   );
 
-  // Zero-Flip on uniform strike grid
-  const zeroFlip = computeZeroGammaFlip(strikes, spotPrice, step, roundDecimals, targetPutWall, targetCallWall);
+  // Zero-Flip: spot-sweep с фоллбэком strike-crossing (MOEX FORTS опционы на фьючерс -> Black-76)
+  const { gammaFlip: zeroFlip, flipMethod } = computeZeroGammaFlipWithMeta(
+    strikes,
+    spotPrice,
+    step,
+    roundDecimals,
+    targetPutWall,
+    targetCallWall,
+    {
+      tYears: hm.tYears,
+      contractMultiplier,
+      dealerSignModel: "standard",
+      isFutures: true
+    }
+  );
 
   const flipOutOfCorridor = zeroFlip < targetPutWall || zeroFlip > targetCallWall;
   const painOutOfCorridor = calculatedMaxPain < targetPutWall || calculatedMaxPain > targetCallWall;
@@ -3934,6 +4265,12 @@ function calculateSyntheticMoexGex(params: MoexHybridParams): GexMarketReport {
     expirationDate: getHorizonExpirationDateString(horizon),
     source: synthSourceStr,
     isSynthetic: true,
+    isEstimated: true,
+    gexQuality: "synthetic",
+    dealerSignModel: "standard",
+    optionPricingModel: "black76",
+    flipMethod,
+    wallMethod: walls.wallMethod,
     outOfCorridor,
     flipOutOfCorridor,
     painOutOfCorridor,
@@ -3945,11 +4282,12 @@ function calculateSyntheticMoexGex(params: MoexHybridParams): GexMarketReport {
     normalizedNetGex,
     gexIntensity,
     netGexRegime: totalNetGex >= 0 ? "POSITIVE_GAMMA" : "NEGATIVE_GAMMA",
-    regimeDescription: `${titlePrefix} (${activeTicker}, ${hm.label}): Call Wall ${targetCallWall}, Put Wall ${targetPutWall}. ОИ фьючерса: ${openPositionTotal.toLocaleString("ru-RU")}.`,
+    regimeDescription: `${titlePrefix} (${activeTicker}, модельная оценка): Call Wall ${targetCallWall}, Put Wall ${targetPutWall}. ОИ фьючерса: ${openPositionTotal.toLocaleString("ru-RU")}.`,
     gammaFlip: zeroFlip,
     callWall: targetCallWall,
     putWall: targetPutWall,
     maxPain: calculatedMaxPain,
+    maxPainCorridor,
     maxPainRange: synthMoexPainRange,
     sleeperMagnet: roundToDecimals(targetCallWall + step * 2, roundDecimals),
     expectedMove68: {
@@ -3963,15 +4301,16 @@ function calculateSyntheticMoexGex(params: MoexHybridParams): GexMarketReport {
       rangePct: Math.round(expectedMovePct95 * 1000) / 10
     },
     dealerGreeks: {
-      charm: -6.8,
-      vanna: 5.2,
-      aggregateDelta: Math.round((totalCallOi - totalPutOi) * 0.22)
+      charm: null,
+      vanna: null,
+      aggregateDelta: null,
+      isEstimated: true
     },
     pcrOi: totalCallOi > 0 ? Math.round((totalPutOi / totalCallOi) * 100) / 100 : 0.94,
     pcrVol: totalCallVol > 0 ? Math.round((totalPutVol / totalCallVol) * 100) / 100 : 0.92,
     impliedVolAvg: baseIv,
-    realizedVol30d: realizedVol,
-    volSpreadIvRv: Math.round((baseIv - realizedVol) * 10) / 10,
+    realizedVol30d: null,
+    volSpreadIvRv: null,
     strikes: strikes.sort((a, b) => b.strike - a.strike),
     oiAnomalies: [
       {
@@ -4006,6 +4345,14 @@ async function buildHybridMoexGexReport(params: MoexHybridParams): Promise<GexMa
     titlePrefix
   } = params;
 
+  if (activeContract.isFallbackContract || !Number.isFinite(activeContract.last) || activeContract.last <= 0) {
+    return buildUnavailableGexReport(
+      reportAsset,
+      horizon,
+      `${titlePrefix} (Спот MOEX недоступен)`,
+      "Живой спот MOEX ISS недоступен — отчёт GEX не сформирован"
+    );
+  }
   const spotPrice = activeContract.last;
   const activeTicker = activeContract.secId;
   const oiChange = activeContract.oiChange;
@@ -4072,7 +4419,7 @@ async function buildHybridMoexGexReport(params: MoexHybridParams): Promise<GexMa
       for (const [k, data] of strikeMap.entries()) {
         const strikeIvPct = data.ivCount > 0 ? data.ivSum / data.ivCount : baseIv;
         const strikeIvDec = strikeIvPct / 100;
-        const { gamma } = calculateOptionGreeks(spotPrice, k, tYears, strikeIvDec, true);
+        const { gamma } = calculateOptionGreeks(spotPrice, k, tYears, strikeIvDec, true, 0.04, { isFutures: true });
 
         // Strict GEX Formula: gamma * OI * contractMultiplier * Spot * 0.01 (Pure OI, strictly NO volume mixing, scaled to $M)
         const callGex = (gamma * data.callOi * contractMultiplier * spotPrice * 0.01) / 10_000;
@@ -4099,14 +4446,32 @@ async function buildHybridMoexGexReport(params: MoexHybridParams): Promise<GexMa
       // Sort descending by strike
       strikes.sort((a, b) => b.strike - a.strike);
 
-      // 3. CALL/PUT WALLS: Strictly sorted by Open Interest (no volume mixing)
-      const { callWall, putWall } = findCallAndPutWalls(strikes, spotPrice, step, roundDecimals);
+      const avgIvPct = weightedIvTotal > 0 ? Math.round((weightedIvSum / weightedIvTotal) * 10) / 10 : baseIv;
 
-      // Zero-Flip on uniform strike grid near spot
-      const zeroFlip = computeZeroGammaFlip(strikes, spotPrice, step, roundDecimals, putWall, callWall);
+      // 3. Call/Put Walls по максимуму гамма-экспозиции в пределах ожидаемого движения
+      const { callWall, putWall, wallMethod } = findCallAndPutWalls(strikes, spotPrice, step, roundDecimals, {
+        tYears,
+        avgIv: avgIvPct / 100
+      });
 
-      // 2. Max Pain from real MOEX option chain strictly on Open Interest (uniform grid within [putWall, callWall])
-      const { maxPain: calculatedMaxPain, maxPainRange: realMoexPainRange } = computeMaxPainWithRange(
+      // Zero-Flip: spot-sweep с фоллбэком strike-crossing (Black-76 для MOEX FORTS)
+      const { gammaFlip: zeroFlip, flipMethod } = computeZeroGammaFlipWithMeta(
+        strikes,
+        spotPrice,
+        step,
+        roundDecimals,
+        putWall,
+        callWall,
+        {
+          tYears,
+          contractMultiplier,
+          dealerSignModel: "standard",
+          isFutures: true
+        }
+      );
+
+      // 2. Классический Max Pain (+ maxPainCorridor отдельно)
+      const { maxPain: calculatedMaxPain, maxPainRange: realMoexPainRange, maxPainCorridor } = computeMaxPainWithRange(
         strikes,
         roundToDecimals(Math.round(spotPrice / step) * step, roundDecimals),
         step,
@@ -4122,7 +4487,6 @@ async function buildHybridMoexGexReport(params: MoexHybridParams): Promise<GexMa
       // 6. Normalization metrics
       const { normalizedNetGex, gexIntensity } = computeGexNormalization(strikes, spotPrice);
 
-      const avgIvPct = weightedIvTotal > 0 ? Math.round((weightedIvSum / weightedIvTotal) * 10) / 10 : baseIv;
       const expectedMovePct68 = (avgIvPct / 100) * Math.sqrt(Math.max(1 / 365, tYears));
       const expectedMovePct95 = expectedMovePct68 * 2.0;
       const totalNetGex = strikes.reduce((acc, s) => acc + s.netGex, 0);
@@ -4142,6 +4506,11 @@ async function buildHybridMoexGexReport(params: MoexHybridParams): Promise<GexMa
         expirationDate: getHorizonExpirationDateString(horizon),
         source: realSourceStr,
         isSynthetic: false,
+        gexQuality: density.lowConfidence ? "stale" : "live",
+        dealerSignModel: "standard",
+        optionPricingModel: "black76",
+        flipMethod,
+        wallMethod,
         outOfCorridor,
         flipOutOfCorridor,
         painOutOfCorridor,
@@ -4153,11 +4522,12 @@ async function buildHybridMoexGexReport(params: MoexHybridParams): Promise<GexMa
         normalizedNetGex,
         gexIntensity,
         netGexRegime: totalNetGex >= 0 ? "POSITIVE_GAMMA" : "NEGATIVE_GAMMA",
-        regimeDescription: `${titlePrefix} (${activeTicker}, Реальные опционы MOEX ROPD): Call Wall ${callWall}, Put Wall ${putWall}. ОИ опционов: ${(totalCallOi + totalPutOi).toLocaleString("ru-RU")}.`,
+        regimeDescription: `${titlePrefix} (${activeTicker}, опционы MOEX ROPD, модельная оценка): Call Wall ${callWall}, Put Wall ${putWall}. ОИ опционов: ${(totalCallOi + totalPutOi).toLocaleString("ru-RU")}.`,
         gammaFlip: zeroFlip,
         callWall,
         putWall,
         maxPain: calculatedMaxPain,
+        maxPainCorridor,
         maxPainRange: realMoexPainRange,
         sleeperMagnet: roundToDecimals(callWall + step * 2, roundDecimals),
         expectedMove68: {
@@ -4171,15 +4541,16 @@ async function buildHybridMoexGexReport(params: MoexHybridParams): Promise<GexMa
           rangePct: Math.round(expectedMovePct95 * 1000) / 10
         },
         dealerGreeks: {
-          charm: -7.5,
-          vanna: 5.8,
-          aggregateDelta: Math.round((totalCallOi - totalPutOi) * 0.25)
+          charm: null,
+          vanna: null,
+          aggregateDelta: Math.round((totalCallOi - totalPutOi) * 0.25),
+          isEstimated: true
         },
         pcrOi: totalCallOi > 0 ? Math.round((totalPutOi / totalCallOi) * 100) / 100 : 0.95,
         pcrVol: totalCallVol > 0 ? Math.round((totalPutVol / totalCallVol) * 100) / 100 : 0.92,
         impliedVolAvg: avgIvPct,
-        realizedVol30d: realizedVol,
-        volSpreadIvRv: Math.round((avgIvPct - realizedVol) * 10) / 10,
+        realizedVol30d: null,
+        volSpreadIvRv: null,
         strikes,
         oiAnomalies: [
           {

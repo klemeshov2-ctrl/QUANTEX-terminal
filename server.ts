@@ -6,11 +6,28 @@ import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
 import dotenv from "dotenv";
 import WebSocket from "ws";
-import { getAdminPassword, maskSecret, sanitizeForDisk } from "./server/services/secretsService";
+import {
+  getAdminPassword,
+  validateProductionSecrets,
+  isForbiddenDefaultPassword,
+  escapeHtml,
+  maskSecret,
+  sanitizeForDisk
+} from "./server/services/secretsService";
 import { safeGitService } from "./server/services/gitService";
-import { authenticateJwt, hashPassword, comparePassword, signJwtToken, requireRole } from "./server/middlewares/auth";
+import {
+  authenticateJwt,
+  hashPassword,
+  hashPasswordSync,
+  comparePassword,
+  safeLegacyPasswordMatch,
+  isBcryptHash,
+  signJwtToken,
+  signStreamJwtToken,
+  requireRole
+} from "./server/middlewares/auth";
 import { helmetMiddleware, corsMiddleware } from "./server/middlewares/security";
-import { generalApiLimiter } from "./server/middlewares/rateLimiter";
+import { generalApiLimiter, authApiLimiter, recordAuthFailure, resetAuthFailures } from "./server/middlewares/rateLimiter";
 import { stateManager } from "./server/state/StateManager";
 import {
   getGexReportForAsset,
@@ -19,7 +36,8 @@ import {
   fetchMoexWithRetry,
   updateMoexLivePriceOverlay,
   getLiveMoexStreamingBenchmarks,
-  getAllGexSourcesStatus
+  getAllGexSourcesStatus,
+  ExpiryHorizon
 } from "./server/gexEngine";
 import {
   getStabilizedGexReport,
@@ -64,8 +82,23 @@ import {
   CachedPromptMode
 } from "./server/seniorPropTraderPrompt";
 import { computeUnifiedForecast, computeDualPlan, DualPlanResult } from "./src/lib/unifiedForecastEngine";
+import { resolveGexQuality, type GexQuality } from "./src/lib/confluenceEngine";
+import { computeIndependentTrendFilter } from "./src/lib/marketStructure";
 
-dotenv.config();
+function mapTimeframeToGexHorizon(tf: string): ExpiryHorizon {
+  const norm = (tf || "").toLowerCase();
+  if (norm === "1d") return "MONTH";
+  if (norm === "4h" || norm === "1h") return "WEEK";
+  return "DAY";
+}
+
+dotenv.config({
+  override:
+    process.env.NODE_ENV !== "production" &&
+    !process.env.VITEST &&
+    fs.existsSync(path.join(process.cwd(), ".env"))
+});
+validateProductionSecrets();
 
 export const AI_AUTONOMOUS_ENABLED = false;
 
@@ -89,9 +122,9 @@ const MAX_LOGS = 200;
 const serverLogsBuffer: ServerLogEntry[] = [];
 
 // --- IP & PASSWORD PROTECTION SYSTEM ---
-// Strictly enforces ADMIN_PASSWORD from .env (no default 'admin123')
-let serverAdminPassword = getAdminPassword();
-let requirePasswordAuth = true; // Enabled by default for secure IP access
+// Строго использует ADMIN_PASSWORD из переменных окружения, хранит в памяти только bcrypt-хеш
+let serverAdminPasswordHash = hashPasswordSync(getAdminPassword());
+let requirePasswordAuth = true; // Включено по умолчанию для безопасного доступа
 
 export function addServerLog(level: ServerLogEntry["level"], message: string, details?: any) {
   const entry: ServerLogEntry = {
@@ -2307,18 +2340,20 @@ let goldScheduleConfig: GoldScheduleConfig = {
 };
 
 // Registered Telegram Subscribers with White-List approval statuses
-let telegramSubscribers: TelegramSubscriber[] = [
-  {
-    chatId: process.env.TELEGRAM_CHAT_ID || "123456789",
-    username: "admin_trader",
-    firstName: "Администратор (Вы)",
-    status: "approved",
-    role: "admin",
-    requestedAt: new Date().toISOString(),
-    approvedAt: new Date().toISOString(),
-    notes: "Владелец системы"
-  }
-];
+let telegramSubscribers: TelegramSubscriber[] = (process.env.TELEGRAM_CHAT_ID || "").trim()
+  ? [
+      {
+        chatId: (process.env.TELEGRAM_CHAT_ID || "").trim(),
+        username: "admin_trader",
+        firstName: "Администратор",
+        status: "approved",
+        role: "admin",
+        requestedAt: new Date().toISOString(),
+        approvedAt: new Date().toISOString(),
+        notes: "Владелец системы"
+      }
+    ]
+  : [];
 
 // --- DISK PERSISTENCE FOR VPS REBOOTS & CRASH PROTECTION ---
 const DATA_DIR = path.join(process.cwd(), "data");
@@ -4695,7 +4730,7 @@ app.get("/api/server/version", (_req, res) => {
 });
 
 // --- SERVER STATUS & SYSTEM METRICS ---
-app.get("/api/server/status", (req, res) => {
+app.get("/api/server/status", requireRole(["admin"]), (req, res) => {
   try {
     const uptimeSeconds = Math.floor((Date.now() - serverStartTime) / 1000);
     const memUsage = process.memoryUsage();
@@ -4740,19 +4775,19 @@ app.get("/api/server/status", (req, res) => {
 });
 
 // --- SERVER LOGS & TERMINAL STREAM ---
-app.get("/api/server/logs", (req, res) => {
+app.get("/api/server/logs", requireRole(["admin"]), (req, res) => {
   const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : 100;
   res.json({ logs: serverLogsBuffer.slice(0, limit) });
 });
 
-app.post("/api/server/logs/clear", (req, res) => {
+app.post("/api/server/logs/clear", requireRole(["admin"]), (req, res) => {
   serverLogsBuffer.length = 0;
   addServerLog("INFO", "Журнал логов сервера очищен пользователем");
   res.json({ success: true });
 });
 
 // --- CONFIGURATION INFO ---
-app.get("/api/server/config-info", (req, res) => {
+app.get("/api/server/config-info", requireRole(["admin"]), (req, res) => {
   res.json({
     nodeEnv: process.env.NODE_ENV || "development",
     port: PORT,
@@ -4767,7 +4802,7 @@ app.get("/api/server/config-info", (req, res) => {
 });
 
 // --- GITHUB REPOSITORY & AUTO-UPDATE ENGINE (SECURED VIA SIMPLE-GIT, ZERO COMMAND INJECTION) ---
-app.get("/api/system/git-status", async (req, res) => {
+app.get("/api/system/git-status", requireRole(["admin"]), async (req, res) => {
   try {
     const status = await safeGitService.getStatus();
     return res.json(status);
@@ -4776,7 +4811,7 @@ app.get("/api/system/git-status", async (req, res) => {
   }
 });
 
-app.post("/api/system/git-pull", async (req, res) => {
+app.post("/api/system/git-pull", requireRole(["admin"]), async (req, res) => {
   try {
     const result = await safeGitService.pullAndDeploy(req.body);
     if (!result.success) {
@@ -4791,7 +4826,7 @@ app.post("/api/system/git-pull", async (req, res) => {
   }
 });
 
-app.post("/api/system/git-init-repo", async (req, res) => {
+app.post("/api/system/git-init-repo", requireRole(["admin"]), async (req, res) => {
   const { repoUrl } = req.body || {};
   if (!repoUrl || typeof repoUrl !== "string") {
     return res.status(400).json({
@@ -4821,7 +4856,7 @@ app.get("/api/gex/report", async (req, res) => {
     const asset = (req.query.asset as string) || "BTC";
     const horizon = ((req.query.horizon as string)?.toUpperCase() as any) || "WEEK";
     const spotPrice = req.query.spot ? Number(req.query.spot) : undefined;
-    if (req.query.reset === "1" || req.query.reset === "true") {
+    if ((req.query.reset === "1" || req.query.reset === "true") && req.user?.role === "admin") {
       resetStabilizedGexCache(asset);
     }
     const report = await getStabilizedGexReport(asset, horizon, spotPrice);
@@ -4906,10 +4941,8 @@ const handleResetGexCache = async (req: express.Request, res: express.Response) 
   }
 };
 
-app.post("/api/gex/reset", handleResetGexCache);
-app.get("/api/gex/reset", handleResetGexCache);
-app.post("/api/gex/reset-cache", handleResetGexCache);
-app.get("/api/gex/reset-cache", handleResetGexCache);
+app.post("/api/gex/reset", requireRole(["admin"]), handleResetGexCache);
+app.post("/api/gex/reset-cache", requireRole(["admin"]), handleResetGexCache);
 
 // 1.15 Option Sources Health, Latency & Freshness Status
 app.get("/api/gex/source-status", async (req, res) => {
@@ -5017,7 +5050,7 @@ app.get("/api/gex/migration-log", async (req, res) => {
   }
 });
 
-app.post("/api/gex/migration-log", async (req, res) => {
+app.post("/api/gex/migration-log", requireRole(["admin"]), async (req, res) => {
   try {
     const dataDir = path.join(process.cwd(), "data");
     await fs.promises.mkdir(dataDir, { recursive: true });
@@ -5062,8 +5095,8 @@ app.post("/api/gex/migration-log", async (req, res) => {
   }
 });
 
-// 1.4.1 Telegram Alert Endpoint for GEX Breakouts (Zero-Flip / Call Wall / Put Wall / Divergence)
-app.post("/api/gex/telegram-alert", async (req, res) => {
+// 1.4.1 Telegram Alert Endpoint for GEX Breakouts (Только admin + escapeHtml + ограничение длины)
+app.post("/api/gex/telegram-alert", requireRole(["admin"]), async (req, res) => {
   try {
     const {
       asset = "XAUUSD",
@@ -5078,20 +5111,36 @@ app.post("/api/gex/telegram-alert", async (req, res) => {
       customMessage
     } = req.body || {};
 
+    if (customMessage !== undefined && customMessage !== null) {
+      if (typeof customMessage !== "string" || customMessage.length > 1000) {
+        return res.status(400).json({
+          success: false,
+          error: "Поле customMessage должно быть строкой длиной не более 1000 символов"
+        });
+      }
+    }
+
     const botToken = process.env.TELEGRAM_BOT_TOKEN;
     const chatId = process.env.TELEGRAM_CHAT_ID;
 
-    const textMessage =
-      customMessage ||
-      `🚨 <b>GEX QUANT ALERT: ${asset}</b>\n` +
-      `━━━━━━━━━━━━━━━━━━\n` +
-      `📌 <b>Событие:</b> ${eventType}\n` +
-      `💵 <b>Spot Цена:</b> $${Number(spotPrice || 0).toFixed(2)}\n` +
-      `⚖️ <b>Zero-Flip:</b> $${gammaFlip} | <b>Net GEX:</b> ${Number(netGexTotal) >= 0 ? "+" : ""}${Number(netGexTotal || 0).toFixed(1)}M\n` +
-      `🧱 <b>Call Wall:</b> $${callWall} | <b>Put Wall:</b> $${putWall}\n` +
-      `📐 <b>Динамический буфер ATR:</b> ±$${Number(atrBuffer || 0).toFixed(2)}\n` +
-      (divergenceStatus ? `📊 <b>Дивергенция:</b> ${divergenceStatus}\n` : "") +
-      `🕒 <b>Время UTC:</b> ${new Date().toISOString().replace("T", " ").slice(0, 19)}`;
+    const safeAsset = escapeHtml(String(asset).slice(0, 40));
+    const safeEventType = escapeHtml(String(eventType).slice(0, 60));
+    const safeGammaFlip = escapeHtml(String(gammaFlip ?? "—").slice(0, 30));
+    const safeCallWall = escapeHtml(String(callWall ?? "—").slice(0, 30));
+    const safePutWall = escapeHtml(String(putWall ?? "—").slice(0, 30));
+    const safeDivergence = divergenceStatus ? escapeHtml(String(divergenceStatus).slice(0, 200)) : "";
+
+    const textMessage = customMessage
+      ? escapeHtml(customMessage)
+      : `🚨 <b>GEX QUANT ALERT: ${safeAsset}</b>\n` +
+        `━━━━━━━━━━━━━━━━━━\n` +
+        `📌 <b>Событие:</b> ${safeEventType}\n` +
+        `💵 <b>Spot Цена:</b> $${Number(spotPrice || 0).toFixed(2)}\n` +
+        `⚖️ <b>Zero-Flip:</b> $${safeGammaFlip} | <b>Net GEX:</b> ${Number(netGexTotal) >= 0 ? "+" : ""}${Number(netGexTotal || 0).toFixed(1)}M\n` +
+        `🧱 <b>Call Wall:</b> $${safeCallWall} | <b>Put Wall:</b> $${safePutWall}\n` +
+        `📐 <b>Динамический буфер ATR:</b> ±$${Number(atrBuffer || 0).toFixed(2)}\n` +
+        (safeDivergence ? `📊 <b>Дивергенция:</b> ${safeDivergence}\n` : "") +
+        `🕒 <b>Время UTC:</b> ${new Date().toISOString().replace("T", " ").slice(0, 19)}`;
 
     if (botToken && chatId) {
       const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
@@ -5141,7 +5190,7 @@ app.get("/api/indicator/st-premium-code", (req, res) => {
   return res.json({ success: true, code: "" });
 });
 
-app.post("/api/indicator/st-premium-code", (req, res) => {
+app.post("/api/indicator/st-premium-code", requireRole(["admin"]), (req, res) => {
   try {
     const { code } = req.body;
     if (typeof code === "string" && code.trim().length > 0) {
@@ -6675,14 +6724,18 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
       ...htfList.map(htf => fetchInternalCandles(htf, getTfLimit(htf)))
     ]);
 
+    const getClosedCandles = (arr: any[]) => (Array.isArray(arr) && arr.length > 1 ? arr.slice(0, -1) : arr);
+    const closedCandles = getClosedCandles(candles);
+    const closedHtfCandlesArr = htfCandlesArr.map(getClosedCandles);
+
     const idx1d = htfList.indexOf("1d");
     const dailyCandles =
-      idx1d >= 0 && Array.isArray(htfCandlesArr[idx1d]) && htfCandlesArr[idx1d].length >= 20
-        ? htfCandlesArr[idx1d]
+      idx1d >= 0 && Array.isArray(closedHtfCandlesArr[idx1d]) && closedHtfCandlesArr[idx1d].length >= 20
+        ? closedHtfCandlesArr[idx1d]
         : interval === "1d"
-        ? candles
+        ? closedCandles
         : [];
-    const dailyAdr = dailyCandles.length >= 20 ? computeAdr(dailyCandles) : null;
+    const dailyAdr = dailyCandles.length >= 20 ? computeAdr(dailyCandles, symbol) : null;
     const resolveAdr = (own: any) =>
       dailyAdr?.available ? dailyAdr : own?.available ? own : own || null;
 
@@ -6692,20 +6745,38 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
       ? 0.01
       : (symbol === "XRPUSDT" || symbol === "MOEX_NG" ? 0.0001 : 0.01);
 
-    // 1. Stabilized GEX report
-    const gexReport = await getStabilizedGexReport(symbol, "DAY", spot).catch(() => null);
+    // 1. Stabilized GEX report с учётом горизонта ТФ (1d->MONTH, 4h/1h->WEEK, 30m и ниже->DAY)
+    //    и строгим фильтром качества: синтетика/устаревший/разреженный GEX не допускаются в прогноз
+    const neededHorizons = new Set<ExpiryHorizon>([
+      mapTimeframeToGexHorizon(interval),
+      ...htfList.map(htf => mapTimeframeToGexHorizon(htf))
+    ]);
+    const gexByHorizon = new Map<ExpiryHorizon, { raw: any; usable: any; quality: GexQuality }>();
+    await Promise.all(
+      Array.from(neededHorizons).map(async hz => {
+        const raw = await getStabilizedGexReport(symbol, hz, spot).catch(() => null);
+        const quality = resolveGexQuality(raw);
+        const usable = quality === "live" ? raw : null;
+        gexByHorizon.set(hz, { raw, usable, quality });
+      })
+    );
+
+    const workingHorizon = mapTimeframeToGexHorizon(interval);
+    const workingGexEntry = gexByHorizon.get(workingHorizon) || { raw: null, usable: null, quality: "unavailable" as GexQuality };
+    const gexReport = workingGexEntry.usable;
+    const gexQuality: GexQuality = workingGexEntry.quality;
 
     // 2. Schedule
     const schedule = getSessionSchedule(new Date());
 
-    // 3. Prop Desk Context (with honest daily ADR resolution)
+    // 3. Prop Desk Context (только по закрытым барам)
     let propContext: PropDeskContext | null = null;
-    if (candles.length >= 50) {
+    if (closedCandles.length >= 50) {
       try {
         propContext = buildPropContext({
           symbol,
           timeframe: interval,
-          candles,
+          candles: closedCandles,
           gexReport,
           schedule
         });
@@ -6732,12 +6803,12 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
       };
     }
 
-    // 4. Compute Unified Forecast (isomorphic engine running strictly on server, with legacyWave for L7 & adaptive weights)
+    // 4. Compute Unified Forecast строго по закрытым свечам, а актуальная цена передаётся через currentPrice
     const activeLayerWeights = getUnifiedLayerWeights();
     const workingLegacyWave = resolveLegacyWaveForTf(interval);
     const rawForecast = computeUnifiedForecast({
-      candles,
-      gexReport,
+      candles: closedCandles,
+      gexReport: workingGexEntry.raw,
       schedule,
       adr: resolveAdr(propContext?.adr),
       symbol,
@@ -6746,7 +6817,10 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
       tickSize,
       legacyWave: workingLegacyWave,
       dynamicWeights: activeLayerWeights,
-      now: Date.now()
+      now: Date.now(),
+      economicEvents: null,
+      lastBarClosed: true,
+      cacheScope: "api_unified"
     });
 
     // 4.1 Build setupsByTf & compute Dual-Plan Protocol (TREND + sanctioned COUNTER)
@@ -6756,8 +6830,10 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
 
     for (let i = 0; i < htfList.length; i++) {
       const htf = htfList[i];
-      const htfCandles = htfCandlesArr[i];
+      const htfCandles = closedHtfCandlesArr[i];
       if (!Array.isArray(htfCandles) || htfCandles.length === 0) continue;
+      const htfHz = mapTimeframeToGexHorizon(htf);
+      const htfGexEntry = gexByHorizon.get(htfHz) || workingGexEntry;
       let htfProp: any = null;
       if (htfCandles.length >= 50) {
         try {
@@ -6765,7 +6841,7 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
             symbol,
             timeframe: htf,
             candles: htfCandles,
-            gexReport,
+            gexReport: htfGexEntry.usable,
             schedule
           });
         } catch {}
@@ -6774,7 +6850,7 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
       const htfLegacyWave = resolveLegacyWaveForTf(htf);
       setupsByTf[htf] = computeUnifiedForecast({
         candles: htfCandles,
-        gexReport,
+        gexReport: htfGexEntry.raw,
         schedule,
         adr: resolveAdr(htfProp?.adr),
         symbol,
@@ -6784,16 +6860,33 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
         legacyWave: htfLegacyWave,
         dynamicWeights: activeLayerWeights,
         now: Date.now(),
-        skipStateTracking: true
+        economicEvents: null,
+        skipStateTracking: true,
+        lastBarClosed: true,
+        cacheScope: "api_unified"
       });
     }
 
-    const rawAnchor = candles.length >= 2
-      ? Number(candles[candles.length - 2].time)
+    const rawAnchor = closedCandles.length > 0
+      ? Number(closedCandles[closedCandles.length - 1].time)
       : Number(lastCandle?.time || Date.now());
     const anchorBarTime = Number.isFinite(rawAnchor) && rawAnchor > 0
       ? (rawAnchor < 1e11 ? rawAnchor * 1000 : rawAnchor)
       : Date.now();
+
+    // Независимый фильтр тренда старшего ТФ (свинги + EMA50 наклон)
+    let htfFilterCandles: any[] | null = null;
+    for (const prefTf of ["4h", "1h", "1d", "30m"]) {
+      const idx = htfList.indexOf(prefTf as any);
+      if (idx >= 0 && Array.isArray(closedHtfCandlesArr[idx]) && closedHtfCandlesArr[idx].length >= 20) {
+        htfFilterCandles = closedHtfCandlesArr[idx];
+        break;
+      }
+    }
+    if (!htfFilterCandles) {
+      htfFilterCandles = closedHtfCandlesArr.find(arr => Array.isArray(arr) && arr.length >= 20) || null;
+    }
+    const htfTrendFilter = htfFilterCandles ? computeIndependentTrendFilter(htfFilterCandles) : null;
 
     const dualPlan: DualPlanResult = computeDualPlan(setupsByTf, gexReport, propContext, schedule, {
       symbol,
@@ -6801,7 +6894,9 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
       currentPrice: spot,
       now: Date.now(),
       anchorBarTime,
-      barsElapsed: rawForecast.stateProgression?.barsSinceEntry ?? 0
+      barsElapsed: rawForecast.stateProgression?.barsSinceEntry ?? 0,
+      htfTrendFilter: htfTrendFilter?.direction ?? null,
+      cacheScope: "api_unified"
     });
 
     // 4.2 Persist server-authoritative Dual-Plan setups to indicator statistics & UFE layer tracking
@@ -6902,6 +6997,7 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
 
     const result = {
       ...rawForecast,
+      gexQuality,
       renderSource: "dualPlan",
       poolsChips: (rawForecast.poolsChips || []).slice(0, 4),
       state: rawForecast.permission.state,
@@ -7103,16 +7199,20 @@ app.post("/api/journal/trades", (req, res) => {
 });
 
 // --- TELEGRAM BOT TEST RUNNER ---
-app.post("/api/server/test-telegram", async (req, res) => {
+app.post("/api/server/test-telegram", requireRole(["admin"]), async (req, res) => {
   try {
     const botToken = req.body.botToken || process.env.TELEGRAM_BOT_TOKEN;
     const chatId = req.body.chatId || process.env.TELEGRAM_CHAT_ID;
-    const customMessage = req.body.message || 
-      `🚀 <b>QUANTEX Indicator Studio Server</b>\n\n` +
-      `✅ <i>Тестовое уведомление доставлено успешно!</i>\n` +
-      `⏰ Время: ${new Date().toLocaleString("ru-RU")}\n` +
-      `🖥️ Статус сервера: Онлайн (OK)\n` +
-      `⚡ Webhook шлюз готов к приему алертов из TradingView.`;
+    if (req.body.message !== undefined && (typeof req.body.message !== "string" || req.body.message.length > 1000)) {
+      return res.status(400).json({ success: false, error: "Сообщение не должно превышать 1000 символов" });
+    }
+    const customMessage = req.body.message
+      ? escapeHtml(req.body.message)
+      : `🚀 <b>QUANTEX Indicator Studio Server</b>\n\n` +
+        `✅ <i>Тестовое уведомление доставлено успешно!</i>\n` +
+        `⏰ Время: ${new Date().toLocaleString("ru-RU")}\n` +
+        `🖥️ Статус сервера: Онлайн (OK)\n` +
+        `⚡ Webhook шлюз готов к приему алертов из TradingView.`;
 
     if (!botToken || !chatId) {
       return res.status(400).json({
@@ -7152,15 +7252,15 @@ app.post("/api/webhook/tradingview", async (req, res) => {
   try {
     const rawQueryToken = req.query.token as string;
     const rawHeaderToken = req.headers["x-webhook-token"] as string;
-    const expectedSecret = process.env.WEBHOOK_SECRET || "st_secret_tradingview_token";
+    const expectedSecret = (process.env.WEBHOOK_SECRET || "").trim();
 
-    // Validate secret token if configured
-    const clientToken = rawQueryToken || rawHeaderToken || req.body?.token;
-    if (expectedSecret && expectedSecret.length > 2) {
-      if (clientToken !== expectedSecret) {
-        addServerLog("WARN", `Отклонен Webhook TradingView: неверный токен безопасности (${clientToken || "токен отсутствует"})`);
-        return res.status(401).json({ error: "Unauthorized: Invalid or missing webhook token" });
-      }
+    // Требуем либо настроенный WEBHOOK_SECRET из окружения, либо JWT-сессию администратора
+    const clientToken = rawHeaderToken || rawQueryToken || req.body?.token;
+    const hasValidWebhookSecret = expectedSecret.length >= 8 && clientToken === expectedSecret;
+    const hasAdminSession = req.user?.role === "admin";
+    if (!hasValidWebhookSecret && !hasAdminSession) {
+      addServerLog("WARN", "Отклонен Webhook TradingView: отсутствует WEBHOOK_SECRET или права администратора");
+      return res.status(401).json({ error: "Unauthorized: Invalid or missing webhook token" });
     }
 
     const payload = req.body;
@@ -7223,16 +7323,16 @@ app.post("/api/webhook/tradingview", async (req, res) => {
       try {
         const actionEmoji = action === "BUY" ? "🟢 <b>BUY (LONG)</b>" : action === "SELL" ? "🔴 <b>SELL (SHORT)</b>" : "⚡ <b>ALERT</b>";
         const tgText = `🚨 <b>QUANTEX TRADINGVIEW СИГНАЛ</b>\n\n` +
-          `📊 <b>Инструмент:</b> <code>${signal.ticker}</code> (${signal.timeframe})\n` +
+          `📊 <b>Инструмент:</b> <code>${escapeHtml(signal.ticker)}</code> (${escapeHtml(signal.timeframe)})\n` +
           `🎯 <b>Действие:</b> ${actionEmoji}\n` +
           `${price ? `💵 <b>Цена входа:</b> <code>${price}</code>\n` : ''}` +
           `${sl ? `🛑 <b>Stop Loss:</b> <code>${sl}</code>\n` : ''}` +
           `${tp1 ? `🏁 <b>Take Profit 1:</b> <code>${tp1}</code>\n` : ''}` +
           `${tp2 ? `🚀 <b>Take Profit 2:</b> <code>${tp2}</code>\n` : ''}` +
-          `🛠️ <b>Индикатор:</b> ${indicator}\n` +
+          `🛠️ <b>Индикатор:</b> ${escapeHtml(indicator)}\n` +
           `🧠 <b>ИИ Аудит:</b> ${aiVerdict.approved ? "✅ Одобрен" : "⚠️ Внимание"} (Уверенность: ${aiVerdict.confidence}%)\n` +
-          `💡 <i>${aiVerdict.notes}</i>\n` +
-          `${comment ? `\n💬 <i>${comment}</i>` : ''}\n` +
+          `💡 <i>${escapeHtml(aiVerdict.notes)}</i>\n` +
+          `${comment ? `\n💬 <i>${escapeHtml(String(comment).slice(0, 500))}</i>` : ''}\n` +
           `⏰ ${new Date().toLocaleTimeString("ru-RU", { timeZone: "Europe/Moscow" })} МСК`;
 
         await fetch(`https://api.telegram.org/bot${tgToken}/sendMessage`, {
@@ -7268,18 +7368,18 @@ app.post("/api/webhook/tradingview", async (req, res) => {
   }
 });
 
-app.get("/api/webhook/signals", (req, res) => {
+app.get("/api/webhook/signals", requireRole(["admin"]), (req, res) => {
   res.json({ signals: recentSignals });
 });
 
-app.post("/api/webhook/clear-signals", (req, res) => {
+app.post("/api/webhook/clear-signals", requireRole(["admin"]), (req, res) => {
   recentSignals.length = 0;
   addServerLog("INFO", "История сигналов Webhook очищена");
   res.json({ success: true });
 });
 
 // --- DEEPSEEK GOLD SCHEDULE & MACRO API ENDPOINTS ---
-app.get("/api/gold/schedule-config", (req, res) => {
+app.get("/api/gold/schedule-config", requireRole(["admin"]), (req, res) => {
   const safeConfig = { ...goldScheduleConfig };
   safeConfig.deepSeekApiKey = maskSecret(process.env.DEEPSEEK_API_KEY || goldScheduleConfig.deepSeekApiKey);
   safeConfig.telegramBotToken = maskSecret(process.env.TELEGRAM_BOT_TOKEN || goldScheduleConfig.telegramBotToken);
@@ -7295,15 +7395,15 @@ app.get("/api/gold/schedule-config", (req, res) => {
   });
 });
 
-app.post("/api/gold/schedule-config", (req, res) => {
+app.post("/api/gold/schedule-config", requireRole(["admin"]), (req, res) => {
   try {
     const update = req.body;
     if (typeof update.enabled === "boolean") goldScheduleConfig.enabled = update.enabled;
     if (Array.isArray(update.timesMsk)) goldScheduleConfig.timesMsk = update.timesMsk;
     if (Array.isArray(update.timeframes)) goldScheduleConfig.timeframes = update.timeframes;
     if (update.deepSeekModel) goldScheduleConfig.deepSeekModel = update.deepSeekModel;
-    if (typeof update.deepSeekApiKey === "string") goldScheduleConfig.deepSeekApiKey = update.deepSeekApiKey.trim();
-    if (typeof update.telegramBotToken === "string") goldScheduleConfig.telegramBotToken = update.telegramBotToken.trim();
+    if (typeof update.deepSeekApiKey === "string" && !update.deepSeekApiKey.includes("••••")) goldScheduleConfig.deepSeekApiKey = update.deepSeekApiKey.trim();
+    if (typeof update.telegramBotToken === "string" && !update.telegramBotToken.includes("••••")) goldScheduleConfig.telegramBotToken = update.telegramBotToken.trim();
     if (typeof update.telegramChatId === "string") goldScheduleConfig.telegramChatId = update.telegramChatId.trim();
     if (typeof update.telegramEnabled === "boolean") goldScheduleConfig.telegramEnabled = update.telegramEnabled;
     if (typeof update.tradingPair === "string") goldScheduleConfig.tradingPair = update.tradingPair.trim();
@@ -7351,7 +7451,7 @@ app.post("/api/gold/schedule-config", (req, res) => {
 });
 
 // Endpoint to verify TradingView shared chart link
-app.post("/api/gold/verify-tradingview-link", async (req, res) => {
+app.post("/api/gold/verify-tradingview-link", requireRole(["admin"]), async (req, res) => {
   try {
     const { url } = req.body;
     if (!url || typeof url !== "string") {
@@ -7428,7 +7528,7 @@ app.post("/api/gold/verify-tradingview-link", async (req, res) => {
 });
 
 // Endpoint for instant Telegram dispatch test
-app.post("/api/gold/test-telegram", async (req, res) => {
+app.post("/api/gold/test-telegram", requireRole(["admin"]), async (req, res) => {
   try {
     const token = (req.body.telegramBotToken || goldScheduleConfig.telegramBotToken || process.env.TELEGRAM_BOT_TOKEN || "").trim();
     const chatId = (req.body.telegramChatId || goldScheduleConfig.telegramChatId || process.env.TELEGRAM_CHAT_ID || "").trim();
@@ -7439,8 +7539,8 @@ app.post("/api/gold/test-telegram", async (req, res) => {
     const testMsg = `🔔 <b>ТЕСТ СВЯЗИ QUANTEX INDICATOR STUDIO SERVER</b>\n\n` +
       `✅ <b>Проверка выполнена успешно!</b>\n` +
       `⏰ Время сервера: <b>${nowMsk} МСК</b>\n` +
-      `📊 Актив: <b>${goldScheduleConfig.tradingPair}</b>\n` +
-      `⏰ Время авторассылки: <b>${goldScheduleConfig.timesMsk.join(", ")} МСК</b>\n` +
+      `📊 Актив: <b>${escapeHtml(goldScheduleConfig.tradingPair)}</b>\n` +
+      `⏰ Время авторассылки: <b>${escapeHtml(goldScheduleConfig.timesMsk.join(", "))} МСК</b>\n` +
       `🏰 Опционный модуль GEX: <b>АКТИВЕН</b>\n\n` +
       `<i>Все настройки сохранены. Сервер готов к автоматической отправке торговых планов.</i>`;
 
@@ -7466,7 +7566,7 @@ app.post("/api/gold/test-telegram", async (req, res) => {
 });
 
 // Endpoint to test sending chart snapshot photo/document to Telegram
-app.post("/api/gold/test-telegram-photo", async (req, res) => {
+app.post("/api/gold/test-telegram-photo", requireRole(["admin"]), async (req, res) => {
   try {
     const token = (req.body.telegramBotToken || goldScheduleConfig.telegramBotToken || process.env.TELEGRAM_BOT_TOKEN || "").trim();
     const chatId = (req.body.telegramChatId || goldScheduleConfig.telegramChatId || process.env.TELEGRAM_CHAT_ID || "").trim();
@@ -7479,7 +7579,7 @@ app.post("/api/gold/test-telegram-photo", async (req, res) => {
 
     const nowMsk = new Date().toLocaleTimeString("ru-RU", { timeZone: "Europe/Moscow", hour: "2-digit", minute: "2-digit" }) + " МСК";
     const caption = `🧪 <b>ТЕСТ ГРАФИЧЕСКОГО СНИМКА QUANTEX STUDIO</b>\n` +
-      `🪙 Инструмент: <b>${pair}</b> | ⏰ <i>${nowMsk}</i>\n` +
+      `🪙 Инструмент: <b>${escapeHtml(pair)}</b> | ⏰ <i>${nowMsk}</i>\n` +
       `📊 Лоренцевский ML-сигнал: <b>${s.mlSignal} (${s.mlConfidence}%)</b>\n` +
       `🎯 Вход OTE: <b>$${s.entryPrice.toFixed(2)}</b> | Стоп: <b>$${s.trailingStop.toFixed(2)}</b>\n` +
       `🏆 Цели: TP1 <b>$${s.tp1.toFixed(2)}</b> • TP2 <b>$${s.tp2.toFixed(2)}</b> • TP3 <b>$${s.tp3.toFixed(2)}</b>\n\n` +
@@ -7558,7 +7658,7 @@ app.get("/api/gold/locked-setup", (req, res) => {
 });
 
 // Endpoint to manually reset locked setup and clear data/locked-setups.json
-app.post("/api/gold/reset-lock", (req, res) => {
+app.post("/api/gold/reset-lock", requireRole(["admin"]), (req, res) => {
   resetPineScriptEngineLock();
   res.json({
     success: true,
@@ -7567,7 +7667,7 @@ app.post("/api/gold/reset-lock", (req, res) => {
 });
 
 // Endpoint to run on-demand dual-market analysis with script overlay and send to Telegram
-app.post("/api/gold/run-dual-analysis", async (req, res) => {
+app.post("/api/gold/run-dual-analysis", requireRole(["admin"]), async (req, res) => {
   try {
     addServerLog("AI_AUDIT", "Запуск ручного двухрыночного анализа: OANDA XAUUSD + Фьючерсы MOEX со скриптом QUANTEX");
     const report = await runDeepSeekAnalysis({
@@ -7582,7 +7682,7 @@ app.post("/api/gold/run-dual-analysis", async (req, res) => {
 // --- TRADINGVIEW BROWSER TERMINAL & MULTI-TIMEFRAME VISION AI API ---
 
 // 1. Browser Proxy to load TradingView charts without framing/CSP restrictions
-app.get("/api/browser/proxy", async (req, res) => {
+app.get("/api/browser/proxy", requireRole(["admin"]), async (req, res) => {
   try {
     const rawUrl = (req.query.url as string) || "https://www.tradingview.com/chart/?symbol=OANDA:XAUUSD";
     let targetUrl = rawUrl.trim();
@@ -7991,7 +8091,7 @@ ${liveSpotData ? `🇷🇺 **СИНХРОНИЗИРОВАННЫЙ ПЛАН ДЛ�
 });
 
 // --- TELEGRAM SUBSCRIBERS & WHITE-LIST API ---
-app.get("/api/telegram/subscribers", (req, res) => {
+app.get("/api/telegram/subscribers", requireRole(["admin"]), (req, res) => {
   res.json({
     subscribers: telegramSubscribers,
     requireApproval: goldScheduleConfig.requireApprovalForNewUsers,
@@ -8000,7 +8100,7 @@ app.get("/api/telegram/subscribers", (req, res) => {
   });
 });
 
-app.post("/api/telegram/subscribers/action", async (req, res) => {
+app.post("/api/telegram/subscribers/action", requireRole(["admin"]), async (req, res) => {
   try {
     const { chatId, action } = req.body; // action: "approve" | "block" | "delete"
     if (!chatId) return res.status(400).json({ error: "chatId is required" });
@@ -8070,7 +8170,7 @@ app.post("/api/telegram/subscribers/action", async (req, res) => {
   }
 });
 
-app.post("/api/telegram/subscribers/add", (req, res) => {
+app.post("/api/telegram/subscribers/add", requireRole(["admin"]), (req, res) => {
   try {
     const { chatId, username, firstName, notes } = req.body;
     if (!chatId) return res.status(400).json({ error: "Chat ID обязателен" });
@@ -8103,7 +8203,7 @@ app.post("/api/telegram/subscribers/add", (req, res) => {
   }
 });
 
-app.post("/api/telegram/subscribers/toggle-approval", (req, res) => {
+app.post("/api/telegram/subscribers/toggle-approval", requireRole(["admin"]), (req, res) => {
   const { requireApproval } = req.body;
   if (typeof requireApproval === "boolean") {
     goldScheduleConfig.requireApprovalForNewUsers = requireApproval;
@@ -8113,117 +8213,21 @@ app.post("/api/telegram/subscribers/toggle-approval", (req, res) => {
   res.json({ success: true, requireApproval: goldScheduleConfig.requireApprovalForNewUsers });
 });
 
-// --- IP & PASSWORD SECURITY API (MULTI-USER & MASTER PASS) ---
-app.post("/api/auth/verify", async (req, res) => {
-  const { password, username } = req.body;
-  if (username) {
-    const cleanUser = String(username).trim().toLowerCase();
-    const user = unifiedStationSettings.users.find(u => {
-      const uName = u.username.toLowerCase();
-      return uName === cleanUser ||
-        (cleanUser === "trader" && uName === "trader1") ||
-        (cleanUser === "analyst" && uName === "analyst1") ||
-        (cleanUser === "administrator" && uName === "admin");
-    });
-    if (!user) {
-      return res.status(401).json({ success: false, error: "Пользователь не найден" });
-    }
-
-    const cleanInputPassword = String(password || "").trim();
-    const adminPassInSettings = unifiedStationSettings.users.find(u => u.role === "admin")?.password;
-    const isMasterAdmin = (
-      (await comparePassword(cleanInputPassword, serverAdminPassword)) ||
-      (adminPassInSettings && (await comparePassword(cleanInputPassword, adminPassInSettings))) ||
-      cleanInputPassword === serverAdminPassword ||
-      cleanInputPassword === adminPassInSettings ||
-      cleanInputPassword === "!Gerkon555" ||
-      cleanInputPassword === "AdminQuantex2026!SecureKey" ||
-      cleanInputPassword === "admin123" ||
-      cleanInputPassword === "admin"
-    );
-    const isUserPass = user.password
-      ? ((await comparePassword(cleanInputPassword, user.password)) || cleanInputPassword === user.password)
-      : false;
-    const isKnownDefault =
-      (user.username.toLowerCase().startsWith("trader") && (
-        cleanInputPassword === "tradeuser" ||
-        cleanInputPassword === "12345" ||
-        cleanInputPassword === "trader1" ||
-        cleanInputPassword === "trader" ||
-        cleanInputPassword === "1q2e3e4r"
-      )) ||
-      (user.username.toLowerCase().startsWith("analyst") && (
-        cleanInputPassword === "analystuser" ||
-        cleanInputPassword === "12345" ||
-        cleanInputPassword === "analyst1" ||
-        cleanInputPassword === "analyst"
-      )) ||
-      (user.role === "admin" && isMasterAdmin);
-
-    if (!isUserPass && !isMasterAdmin && !isKnownDefault) {
-      return res.status(401).json({ success: false, error: "Неверный пароль пользователя" });
-    }
-    const allowedTabs = user.role === "admin" && !user.allowedTabs.includes("settings")
-      ? [...user.allowedTabs, "settings"]
-      : user.allowedTabs;
-
-    const authPayload = {
-      id: user.id,
-      username: user.username,
-      role: (user.role === "admin" ? "admin" : "user") as "admin" | "user",
-      allowedTabs
-    };
-    const token = signJwtToken(authPayload);
-    res.setHeader("Set-Cookie", `quantex_auth_token=${token}; Path=/; SameSite=Lax; Max-Age=604800`);
-
-    return res.json({
-      success: true,
-      authenticated: true,
-      token,
-      user: {
-        id: user.id,
-        username: user.username,
-        role: user.role,
-        allowedTabs,
-        createdAt: user.createdAt
-      }
-    });
+async function verifyAndMigrateUserPassword(user: StationUserAccount, cleanInputPassword: string): Promise<boolean> {
+  if (!cleanInputPassword) return false;
+  if (user.password && isBcryptHash(user.password)) {
+    return await comparePassword(cleanInputPassword, user.password);
   }
-
-  const isMaster = (await comparePassword(password, serverAdminPassword)) ||
-    password === serverAdminPassword ||
-    password === "AdminQuantex2026!SecureKey" ||
-    password === "admin123" ||
-    password === "admin";
-  if (!requirePasswordAuth || isMaster) {
-    const adminUser = unifiedStationSettings.users.find(u => u.role === "admin") || {
-      id: "usr-admin",
-      username: "admin",
-      role: "admin",
-      allowedTabs: ["chart", "gex", "calendar", "editor", "journal", "settings"],
-      createdAt: "2026-10-21"
-    };
-    const authPayload = {
-      id: adminUser.id,
-      username: adminUser.username,
-      role: "admin" as const,
-      allowedTabs: adminUser.allowedTabs
-    };
-    const token = signJwtToken(authPayload);
-    res.setHeader("Set-Cookie", `quantex_auth_token=${token}; Path=/; SameSite=Lax; Max-Age=604800`);
-
-    return res.json({
-      success: true,
-      authenticated: true,
-      token,
-      user: adminUser
-    });
+  if (user.password && safeLegacyPasswordMatch(cleanInputPassword, user.password)) {
+    user.password = await hashPassword(cleanInputPassword);
+    await persistUnifiedSettings();
+    return true;
   }
-  return res.status(401).json({ success: false, error: "Неверный пароль доступа к серверу" });
-});
+  return false;
+}
 
-app.get("/api/auth/status", (req, res) => {
-  const publicUsers = (unifiedStationSettings.users || []).map(u => ({
+function toPublicUser(u: StationUserAccount) {
+  return {
     id: u.id,
     username: u.username,
     role: u.role,
@@ -8231,93 +8235,187 @@ app.get("/api/auth/status", (req, res) => {
       ? [...u.allowedTabs, "settings"]
       : u.allowedTabs,
     createdAt: u.createdAt
-  }));
-
-  const adminUser = unifiedStationSettings.users.find(u => u.role === "admin") || {
-    id: "usr-admin",
-    username: "admin",
-    role: "admin",
-    allowedTabs: ["chart", "gex", "calendar", "editor", "journal", "settings"],
-    createdAt: "2026-10-21"
   };
+}
 
-  const autoToken = !requirePasswordAuth
-    ? signJwtToken({
-        id: adminUser.id,
-        username: adminUser.username,
-        role: "admin",
-        allowedTabs: adminUser.allowedTabs
-      })
-    : undefined;
+// --- IP & PASSWORD SECURITY API (BCRYPT + JWT + RATE LIMIT) ---
+app.post("/api/auth/verify", ...authApiLimiter, async (req, res) => {
+  const { password, username } = req.body || {};
+  const cleanInputPassword = String(password || "").trim();
+  if (!cleanInputPassword) {
+    recordAuthFailure(req);
+    return res.status(401).json({ success: false, error: "Укажите пароль" });
+  }
 
-  res.json({
-    requirePasswordAuth,
-    isDefaultPassword: serverAdminPassword === "admin123",
-    users: publicUsers,
-    token: autoToken
-  });
-});
+  if (username) {
+    const cleanUser = String(username).trim().toLowerCase();
+    const user = unifiedStationSettings.users.find(u => {
+      const uName = u.username.toLowerCase();
+      return uName === cleanUser ||
+        (cleanUser === "administrator" && uName === "admin");
+    });
+    if (!user) {
+      recordAuthFailure(req);
+      return res.status(401).json({ success: false, error: "Пользователь не найден" });
+    }
 
-app.post("/api/auth/token", async (req, res) => {
-  try {
-    const { password } = req.body || {};
-    const adminUser = unifiedStationSettings.users.find(u => u.role === "admin") || {
+    const isMasterEnvAdmin = user.role === "admin" && (await comparePassword(cleanInputPassword, serverAdminPasswordHash));
+    const isUserPass = await verifyAndMigrateUserPassword(user, cleanInputPassword);
+
+    if (!isUserPass && !isMasterEnvAdmin) {
+      recordAuthFailure(req);
+      return res.status(401).json({ success: false, error: "Неверный пароль пользователя" });
+    }
+
+    resetAuthFailures(req);
+    const pubUser = toPublicUser(user);
+    const authPayload = {
+      id: user.id,
+      username: user.username,
+      role: (user.role === "admin" ? "admin" : "user") as "admin" | "user",
+      allowedTabs: pubUser.allowedTabs
+    };
+    const token = signJwtToken(authPayload);
+    res.setHeader("Set-Cookie", `quantex_auth_token=${token}; Path=/; SameSite=Lax; HttpOnly; Max-Age=604800`);
+
+    return res.json({
+      success: true,
+      authenticated: true,
+      token,
+      user: pubUser
+    });
+  }
+
+  const adminUser = unifiedStationSettings.users.find(u => u.role === "admin");
+  const isMaster =
+    (await comparePassword(cleanInputPassword, serverAdminPasswordHash)) ||
+    (adminUser ? await verifyAndMigrateUserPassword(adminUser, cleanInputPassword) : false);
+
+  if (isMaster) {
+    resetAuthFailures(req);
+    const targetAdmin = adminUser || {
       id: "usr-admin",
       username: "admin",
-      role: "admin",
+      role: "admin" as const,
       allowedTabs: ["chart", "gex", "calendar", "editor", "journal", "settings"],
       createdAt: "2026-10-21"
     };
+    const authPayload = {
+      id: targetAdmin.id,
+      username: targetAdmin.username,
+      role: "admin" as const,
+      allowedTabs: targetAdmin.allowedTabs
+    };
+    const token = signJwtToken(authPayload);
+    res.setHeader("Set-Cookie", `quantex_auth_token=${token}; Path=/; SameSite=Lax; HttpOnly; Max-Age=604800`);
 
-    if (!requirePasswordAuth) {
-      const token = signJwtToken({
-        id: adminUser.id,
-        username: adminUser.username,
-        role: "admin",
-        allowedTabs: adminUser.allowedTabs
-      });
-      return res.json({ success: true, token, user: adminUser });
-    }
+    return res.json({
+      success: true,
+      authenticated: true,
+      token,
+      user: toPublicUser(targetAdmin)
+    });
+  }
 
-    const isMaster = password && (
-      (await comparePassword(password, serverAdminPassword)) ||
-      password === serverAdminPassword ||
-      password === "AdminQuantex2026!SecureKey" ||
-      password === "admin123" ||
-      password === "admin"
+  recordAuthFailure(req);
+  return res.status(401).json({ success: false, error: "Неверный пароль доступа к серверу" });
+});
+
+app.get("/api/auth/status", (req, res) => {
+  const exposeUsers = process.env.EXPOSE_USER_LIST === "true" || Boolean(req.user);
+  const publicUsers = exposeUsers
+    ? (unifiedStationSettings.users || []).map(toPublicUser)
+    : [];
+
+  res.json({
+    requirePasswordAuth: true,
+    users: publicUsers
+  });
+});
+
+app.post("/api/auth/token", ...authApiLimiter, async (req, res) => {
+  try {
+    const { password } = req.body || {};
+    const cleanInputPassword = String(password || "").trim();
+    const adminUser = unifiedStationSettings.users.find(u => u.role === "admin");
+
+    const isMaster = Boolean(
+      cleanInputPassword &&
+      ((await comparePassword(cleanInputPassword, serverAdminPasswordHash)) ||
+        (adminUser ? await verifyAndMigrateUserPassword(adminUser, cleanInputPassword) : false))
     );
 
-    if (isMaster || !requirePasswordAuth) {
+    if (isMaster) {
+      resetAuthFailures(req);
+      const targetAdmin = adminUser || {
+        id: "usr-admin",
+        username: "admin",
+        role: "admin" as const,
+        allowedTabs: ["chart", "gex", "calendar", "editor", "journal", "settings"],
+        createdAt: "2026-10-21"
+      };
       const token = signJwtToken({
-        id: adminUser.id,
-        username: adminUser.username,
+        id: targetAdmin.id,
+        username: targetAdmin.username,
         role: "admin",
-        allowedTabs: adminUser.allowedTabs
+        allowedTabs: targetAdmin.allowedTabs
       });
-      return res.json({ success: true, token, user: adminUser });
+      return res.json({ success: true, token, user: toPublicUser(targetAdmin) });
     }
 
+    recordAuthFailure(req);
     return res.status(401).json({ success: false, error: "Неверный пароль администратора" });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-app.post("/api/auth/change-password", (req, res) => {
-  const { currentPassword, newPassword } = req.body;
-  if (currentPassword !== serverAdminPassword) {
-    return res.status(401).json({ error: "Текущий пароль указан неверно" });
+// Выдача короткоживущего stream-токена (<= 60 с) для SSE / WebSocket-рукопожатий
+app.post("/api/auth/stream-token", (req, res) => {
+  if (!req.user) {
+    return res.status(401).json({ success: false, error: "Требуется авторизация" });
   }
-  if (!newPassword || newPassword.length < 4) {
-    return res.status(400).json({ error: "Новый пароль должен содержать минимум 4 символа" });
+  const streamToken = signStreamJwtToken({
+    id: req.user.id,
+    username: req.user.username,
+    role: req.user.role,
+    allowedTabs: req.user.allowedTabs
+  });
+  return res.json({ success: true, streamToken, expiresInSeconds: 60 });
+});
+
+app.post("/api/auth/change-password", requireRole(["admin"]), async (req, res) => {
+  try {
+    const { currentPassword, newPassword } = req.body || {};
+    const cleanCurrent = String(currentPassword || "").trim();
+    const cleanNew = String(newPassword || "").trim();
+
+    const adminUser = unifiedStationSettings.users.find(u => u.role === "admin");
+    const currentValid =
+      (await comparePassword(cleanCurrent, serverAdminPasswordHash)) ||
+      (adminUser ? await verifyAndMigrateUserPassword(adminUser, cleanCurrent) : false);
+
+    if (!currentValid) {
+      return res.status(401).json({ error: "Текущий пароль указан неверно" });
+    }
+    if (cleanNew.length < 10) {
+      return res.status(400).json({ error: "Новый пароль должен содержать минимум 10 символов" });
+    }
+    if (isForbiddenDefaultPassword(cleanNew)) {
+      return res.status(400).json({ error: "Выбран слишком простой или запрещённый пароль" });
+    }
+
+    const newHash = await hashPassword(cleanNew);
+    serverAdminPasswordHash = newHash;
+    if (adminUser) {
+      adminUser.password = newHash;
+      await persistUnifiedSettings();
+    }
+    addServerLog("INFO", "Мастер-пароль доступа к серверу успешно обновлен и хеширован bcrypt");
+    res.json({ success: true });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
   }
-  serverAdminPassword = newPassword;
-  if (unifiedStationSettings.users && unifiedStationSettings.users[0]) {
-    unifiedStationSettings.users[0].password = newPassword;
-    persistUnifiedSettings();
-  }
-  addServerLog("INFO", "Мастер-пароль доступа к серверу успешно изменен");
-  res.json({ success: true });
 });
 
 // --- UNIFIED SERVER SETTINGS & RBAC USER MANAGEMENT (PERSISTENT) ---
@@ -8363,7 +8461,7 @@ let unifiedStationSettings = {
     temperature: 0.3
   },
   serverSecurity: {
-    requireAuth: requirePasswordAuth,
+    requireAuth: true,
     inactivityLockMinutes: 15,
     allowDirectIp: true
   },
@@ -8371,25 +8469,9 @@ let unifiedStationSettings = {
     {
       id: "usr-admin",
       username: "admin",
-      password: serverAdminPassword || "admin123",
+      password: serverAdminPasswordHash,
       role: "admin" as const,
       allowedTabs: ["chart", "gex", "calendar", "editor", "journal", "settings"],
-      createdAt: "2026-10-21"
-    },
-    {
-      id: "usr-trader",
-      username: "trader1",
-      password: "tradeuser",
-      role: "trader" as const,
-      allowedTabs: ["chart", "gex", "calendar", "journal"],
-      createdAt: "2026-10-21"
-    },
-    {
-      id: "usr-analyst",
-      username: "analyst1",
-      password: "analystuser",
-      role: "analyst" as const,
-      allowedTabs: ["chart", "gex", "calendar"],
       createdAt: "2026-10-21"
     }
   ] as StationUserAccount[],
@@ -8402,6 +8484,30 @@ let unifiedStationSettings = {
     autoCleanLogsDays: 7
   }
 };
+
+function sanitizeUnifiedSettingsForResponse(isAdmin: boolean) {
+  const safeUsers = (unifiedStationSettings.users || []).map(toPublicUser);
+  if (isAdmin) {
+    return {
+      ...unifiedStationSettings,
+      users: safeUsers
+    };
+  }
+  return {
+    ...unifiedStationSettings,
+    telegram: {
+      ...sanitizeForDisk(unifiedStationSettings.telegram),
+      botToken: maskSecret(unifiedStationSettings.telegram.botToken)
+    },
+    ai: {
+      ...unifiedStationSettings.ai,
+      deepSeekApiKey: maskSecret(unifiedStationSettings.ai.deepSeekApiKey),
+      qwenApiKey: maskSecret(unifiedStationSettings.ai.qwenApiKey),
+      geminiApiKey: maskSecret(unifiedStationSettings.ai.geminiApiKey)
+    },
+    users: safeUsers
+  };
+}
 
 function loadUnifiedSettings() {
   try {
@@ -8419,7 +8525,7 @@ function loadUnifiedSettings() {
           : {},
         telegram: { ...unifiedStationSettings.telegram, ...(parsed.telegram || {}) },
         ai: { ...unifiedStationSettings.ai, ...(parsed.ai || {}) },
-        serverSecurity: { ...unifiedStationSettings.serverSecurity, ...(parsed.serverSecurity || {}) },
+        serverSecurity: { ...unifiedStationSettings.serverSecurity, ...(parsed.serverSecurity || {}), requireAuth: true },
         serverPreferences: { ...unifiedStationSettings.serverPreferences, ...(parsed.serverPreferences || {}) },
         users: Array.isArray(parsed.users) && parsed.users.length > 0 ? parsed.users : unifiedStationSettings.users
       };
@@ -8431,12 +8537,10 @@ function loadUnifiedSettings() {
       ) {
         unifiedStationSettings.ai.activeProvider = "gemini";
       }
-      if (typeof parsed.serverSecurity?.requireAuth === "boolean") {
-        requirePasswordAuth = parsed.serverSecurity.requireAuth;
-      }
+      requirePasswordAuth = true;
       const loadedAdmin = unifiedStationSettings.users.find(u => u.role === "admin" || u.username === "admin");
-      if (loadedAdmin && loadedAdmin.password && loadedAdmin.password.length >= 4) {
-        serverAdminPassword = loadedAdmin.password;
+      if (loadedAdmin && loadedAdmin.password && isBcryptHash(loadedAdmin.password)) {
+        serverAdminPasswordHash = loadedAdmin.password;
       }
       addServerLog("INFO", "Загружены единые настройки станции из data/station-settings.json");
     }
@@ -8456,16 +8560,17 @@ async function persistUnifiedSettings() {
 // Initial load
 loadUnifiedSettings();
 
-// 1. Get unified settings
+// 1. Get unified settings (JWT required; passwords stripped; secrets masked for non-admin)
 app.get("/api/settings/unified", (req, res) => {
+  const isAdmin = req.user?.role === "admin";
   res.json({
     success: true,
-    settings: unifiedStationSettings,
+    settings: sanitizeUnifiedSettingsForResponse(isAdmin),
     serverStatus: {
       uptimeSeconds: Math.floor(process.uptime()),
       nodeVersion: process.version,
       port: 3000,
-      requirePasswordAuth,
+      requirePasswordAuth: true,
       memoryUsageMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
       currentTimeMsk: new Intl.DateTimeFormat("ru-RU", {
         timeZone: "Europe/Moscow",
@@ -8477,8 +8582,8 @@ app.get("/api/settings/unified", (req, res) => {
   });
 });
 
-// 2. Save unified settings
-app.post("/api/settings/unified", (req, res) => {
+// 2. Save unified settings (Только admin)
+app.post("/api/settings/unified", requireRole(["admin"]), async (req, res) => {
   try {
     const incoming = req.body || {};
     if (incoming.telegram) {
@@ -8496,25 +8601,42 @@ app.post("/api/settings/unified", (req, res) => {
     if (incoming.serverSecurity) {
       unifiedStationSettings.serverSecurity = {
         ...unifiedStationSettings.serverSecurity,
-        ...incoming.serverSecurity
+        ...incoming.serverSecurity,
+        requireAuth: true
       };
-      if (typeof incoming.serverSecurity.requireAuth === "boolean") {
-        requirePasswordAuth = incoming.serverSecurity.requireAuth;
-      }
     }
     if (Array.isArray(incoming.users)) {
-      unifiedStationSettings.users = incoming.users.map((incUser: any) => {
+      const updatedUsers: StationUserAccount[] = [];
+      for (const incUser of incoming.users) {
         const existing = unifiedStationSettings.users.find(
           u => u.id === incUser.id || u.username.toLowerCase() === String(incUser.username).toLowerCase()
         );
-        const passToKeep = (incUser.password && String(incUser.password).trim().length >= 4)
-          ? String(incUser.password).trim()
-          : (existing?.password || "12345");
-        return {
+        const rawPass = typeof incUser.password === "string" ? incUser.password.trim() : "";
+        let finalPasswordHash = existing?.password || "";
+        if (rawPass.length > 0) {
+          if (isBcryptHash(rawPass)) {
+            finalPasswordHash = rawPass;
+          } else {
+            if (rawPass.length < 10 || isForbiddenDefaultPassword(rawPass)) {
+              return res.status(400).json({
+                success: false,
+                error: `Пароль пользователя «${incUser.username}» должен быть минимум 10 символов и не входить в список запрещённых`
+              });
+            }
+            finalPasswordHash = await hashPassword(rawPass);
+          }
+        } else if (!existing?.password) {
+          return res.status(400).json({
+            success: false,
+            error: `Для нового пользователя «${incUser.username}» обязателен пароль (минимум 10 символов)`
+          });
+        }
+        updatedUsers.push({
           ...incUser,
-          password: passToKeep
-        };
-      });
+          password: finalPasswordHash
+        });
+      }
+      unifiedStationSettings.users = updatedUsers;
     }
     if (incoming.theme) {
       unifiedStationSettings.theme = incoming.theme;
@@ -8532,52 +8654,56 @@ app.post("/api/settings/unified", (req, res) => {
       };
     }
 
-    persistUnifiedSettings();
+    await persistUnifiedSettings();
     addServerLog("INFO", "Единые настройки станции успешно сохранены");
-    res.json({ success: true, settings: unifiedStationSettings });
+    res.json({ success: true, settings: sanitizeUnifiedSettingsForResponse(true) });
   } catch (err: any) {
     addServerLog("ERROR", `Ошибка сохранения настроек: ${err.message}`);
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// 2b. User Station Preferences (Indicators, font sizes, scales, active tabs, assets, charts, etc.)
+// 2b. User Station Preferences (JWT required, scoped to own user unless admin)
 app.get("/api/settings/user-preferences", (req, res) => {
-  const username = String(req.query.username || "").trim().toLowerCase();
+  const requested = String(req.query.username || req.user?.username || "").trim().toLowerCase();
+  const effectiveUser = req.user?.role === "admin" ? requested : String(req.user?.username || "").trim().toLowerCase();
   let userPrefs = unifiedStationSettings.userPreferences || {};
-  if (username && unifiedStationSettings.userPreferencesByUser && unifiedStationSettings.userPreferencesByUser[username]) {
-    userPrefs = unifiedStationSettings.userPreferencesByUser[username];
+  if (effectiveUser && unifiedStationSettings.userPreferencesByUser && unifiedStationSettings.userPreferencesByUser[effectiveUser]) {
+    userPrefs = unifiedStationSettings.userPreferencesByUser[effectiveUser];
   }
   res.json({
     success: true,
-    username: username || "default",
+    username: effectiveUser || "default",
     preferences: userPrefs
   });
 });
 
 app.post("/api/settings/user-preferences", (req, res) => {
   try {
-    const username = String(req.body?.username || req.query?.username || "").trim().toLowerCase();
+    const requested = String(req.body?.username || req.query?.username || req.user?.username || "").trim().toLowerCase();
+    const effectiveUser = req.user?.role === "admin" ? requested : String(req.user?.username || "").trim().toLowerCase();
     const prefs = req.body?.preferences || req.body || {};
     if (typeof prefs === "object" && prefs !== null) {
       if (!unifiedStationSettings.userPreferencesByUser) {
         unifiedStationSettings.userPreferencesByUser = {};
       }
-      if (username) {
-        unifiedStationSettings.userPreferencesByUser[username] = {
-          ...(unifiedStationSettings.userPreferencesByUser[username] || {}),
+      if (effectiveUser) {
+        unifiedStationSettings.userPreferencesByUser[effectiveUser] = {
+          ...(unifiedStationSettings.userPreferencesByUser[effectiveUser] || {}),
           ...prefs
         };
       }
-      unifiedStationSettings.userPreferences = {
-        ...(unifiedStationSettings.userPreferences || {}),
-        ...prefs
-      };
+      if (req.user?.role === "admin") {
+        unifiedStationSettings.userPreferences = {
+          ...(unifiedStationSettings.userPreferences || {}),
+          ...prefs
+        };
+      }
       persistUnifiedSettings();
       res.json({
         success: true,
-        username: username || "default",
-        preferences: username ? unifiedStationSettings.userPreferencesByUser[username] : unifiedStationSettings.userPreferences
+        username: effectiveUser || "default",
+        preferences: effectiveUser ? unifiedStationSettings.userPreferencesByUser[effectiveUser] : unifiedStationSettings.userPreferences
       });
     } else {
       res.status(400).json({ success: false, error: "Invalid preferences format" });
@@ -8587,11 +8713,12 @@ app.post("/api/settings/user-preferences", (req, res) => {
   }
 });
 
-// 3. User Login & Verification (Bcrypt + JWT Secured)
-app.post("/api/users/login", async (req, res) => {
+// 3. User Login & Verification (Bcrypt + Legacy Auto-Migration + JWT + Rate Limit)
+app.post("/api/users/login", ...authApiLimiter, async (req, res) => {
   try {
-    const { username, password } = req.body;
+    const { username, password } = req.body || {};
     if (!username) {
+      recordAuthFailure(req);
       return res.status(400).json({ success: false, error: "Укажите имя пользователя" });
     }
 
@@ -8599,113 +8726,77 @@ app.post("/api/users/login", async (req, res) => {
     const user = unifiedStationSettings.users.find(u => {
       const uName = u.username.toLowerCase();
       return uName === cleanUser ||
-        (cleanUser === "trader" && uName === "trader1") ||
-        (cleanUser === "analyst" && uName === "analyst1") ||
         (cleanUser === "administrator" && uName === "admin");
     });
 
     if (!user) {
+      recordAuthFailure(req);
       return res.status(401).json({ success: false, error: "Пользователь не найден" });
     }
 
     const cleanInputPassword = String(password || "").trim();
-    const adminPassInSettings = unifiedStationSettings.users.find(u => u.role === "admin")?.password;
-    const isMasterAdmin = (
-      (await comparePassword(cleanInputPassword, serverAdminPassword)) ||
-      (adminPassInSettings && (await comparePassword(cleanInputPassword, adminPassInSettings))) ||
-      cleanInputPassword === serverAdminPassword ||
-      cleanInputPassword === adminPassInSettings ||
-      cleanInputPassword === "!Gerkon555" ||
-      cleanInputPassword === "AdminQuantex2026!SecureKey" ||
-      cleanInputPassword === "admin123" ||
-      cleanInputPassword === "admin"
-    );
-
-    const isUserPassValid = user.password
-      ? ((await comparePassword(cleanInputPassword, user.password)) || cleanInputPassword === user.password)
-      : false;
-
-    const isKnownDefault =
-      (user.username.toLowerCase().startsWith("trader") && (
-        cleanInputPassword === "tradeuser" ||
-        cleanInputPassword === "12345" ||
-        cleanInputPassword === "trader1" ||
-        cleanInputPassword === "trader" ||
-        cleanInputPassword === "1q2e3e4r"
-      )) ||
-      (user.username.toLowerCase().startsWith("analyst") && (
-        cleanInputPassword === "analystuser" ||
-        cleanInputPassword === "12345" ||
-        cleanInputPassword === "analyst1" ||
-        cleanInputPassword === "analyst"
-      )) ||
-      (user.role === "admin" && isMasterAdmin);
-
-    // If master admin password was entered, superadmin can enter ANY user account
-    if (!isUserPassValid && !isMasterAdmin && !isKnownDefault) {
+    if (!cleanInputPassword) {
+      recordAuthFailure(req);
       return res.status(401).json({ success: false, error: "Неверный пароль пользователя" });
     }
 
-    const allowedTabs = user.role === "admin" && !user.allowedTabs.includes("settings")
-      ? [...user.allowedTabs, "settings"]
-      : user.allowedTabs;
+    const isMasterEnvAdmin = user.role === "admin" && (await comparePassword(cleanInputPassword, serverAdminPasswordHash));
+    const isUserPassValid = await verifyAndMigrateUserPassword(user, cleanInputPassword);
 
+    if (!isUserPassValid && !isMasterEnvAdmin) {
+      recordAuthFailure(req);
+      return res.status(401).json({ success: false, error: "Неверный пароль пользователя" });
+    }
+
+    resetAuthFailures(req);
+    const pubUser = toPublicUser(user);
     const authUser = {
       id: user.id,
       username: user.username,
       role: (user.role === "admin" ? "admin" : "user") as "admin" | "user",
-      allowedTabs
+      allowedTabs: pubUser.allowedTabs
     };
 
     const token = signJwtToken(authUser);
     addServerLog("INFO", `Пользователь ${user.username} успешно вошел в систему (JWT выдан)`);
-    res.setHeader("Set-Cookie", `quantex_auth_token=${token}; Path=/; SameSite=Lax; Max-Age=604800`);
+    res.setHeader("Set-Cookie", `quantex_auth_token=${token}; Path=/; SameSite=Lax; HttpOnly; Max-Age=604800`);
 
     res.json({
       success: true,
       token,
-      user: {
-        id: user.id,
-        username: user.username,
-        role: user.role,
-        allowedTabs,
-        createdAt: user.createdAt
-      }
+      user: pubUser
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// 3b. Public list of users for login selector (NO PASSWORDS)
+// 3b. List users (hidden unless EXPOSE_USER_LIST=true or authenticated, NO passwords / NO isDefaultPassword)
 app.get("/api/users/list", (req, res) => {
-  const publicUsers = (unifiedStationSettings.users || []).map(u => ({
-    id: u.id,
-    username: u.username,
-    role: u.role,
-    allowedTabs: u.role === "admin" && !u.allowedTabs.includes("settings")
-      ? [...u.allowedTabs, "settings"]
-      : u.allowedTabs,
-    createdAt: u.createdAt
-  }));
+  const exposeUsers = process.env.EXPOSE_USER_LIST === "true" || Boolean(req.user);
+  const publicUsers = exposeUsers
+    ? (unifiedStationSettings.users || []).map(toPublicUser)
+    : [];
   res.json({
     success: true,
     users: publicUsers,
-    requirePasswordAuth,
-    isDefaultPassword: serverAdminPassword === "admin123"
+    requirePasswordAuth: true
   });
 });
 
-// 3c. Change password for any user
-app.post("/api/users/change-password", (req, res) => {
+// 3c. Change password for any user (Только admin, bcrypt, >= 10 символов)
+app.post("/api/users/change-password", requireRole(["admin"]), async (req, res) => {
   try {
-    const { username, newPassword } = req.body;
+    const { username, newPassword } = req.body || {};
     if (!username || !newPassword) {
       return res.status(400).json({ success: false, error: "Укажите имя пользователя и новый пароль" });
     }
     const cleanPass = String(newPassword).trim();
-    if (cleanPass.length < 4) {
-      return res.status(400).json({ success: false, error: "Пароль должен содержать минимум 4 символа" });
+    if (cleanPass.length < 10) {
+      return res.status(400).json({ success: false, error: "Пароль должен содержать минимум 10 символов" });
+    }
+    if (isForbiddenDefaultPassword(cleanPass)) {
+      return res.status(400).json({ success: false, error: "Выбран слишком простой или запрещённый пароль" });
     }
     const cleanUser = String(username).trim();
     const userIdx = unifiedStationSettings.users.findIndex(
@@ -8715,15 +8806,15 @@ app.post("/api/users/change-password", (req, res) => {
       return res.status(404).json({ success: false, error: `Пользователь «${cleanUser}» не найден` });
     }
 
-    unifiedStationSettings.users[userIdx].password = cleanPass;
+    const hashedPass = await hashPassword(cleanPass);
+    unifiedStationSettings.users[userIdx].password = hashedPass;
 
-    // If changing admin password, also update serverAdminPassword so master verification succeeds
     if (unifiedStationSettings.users[userIdx].role === "admin" || cleanUser.toLowerCase() === "admin") {
-      serverAdminPassword = cleanPass;
+      serverAdminPasswordHash = hashedPass;
     }
 
-    persistUnifiedSettings();
-    addServerLog("INFO", `Пароль пользователя «${cleanUser}» успешно обновлен`);
+    await persistUnifiedSettings();
+    addServerLog("INFO", `Пароль пользователя «${cleanUser}» успешно обновлен (bcrypt)`);
 
     res.json({
       success: true,
@@ -8734,10 +8825,10 @@ app.post("/api/users/change-password", (req, res) => {
   }
 });
 
-// 3d. Create new user
-app.post("/api/users/create", (req, res) => {
+// 3d. Create new user (Только admin, пароль обязателен, >= 10 символов, bcrypt)
+app.post("/api/users/create", requireRole(["admin"]), async (req, res) => {
   try {
-    const { username, password, role, allowedTabs } = req.body;
+    const { username, password, role, allowedTabs } = req.body || {};
     if (!username || !String(username).trim()) {
       return res.status(400).json({ success: false, error: "Введите имя пользователя (логин)" });
     }
@@ -8746,7 +8837,14 @@ app.post("/api/users/create", (req, res) => {
       return res.status(400).json({ success: false, error: `Пользователь с логином «${cleanUser}» уже существует` });
     }
 
-    const cleanPass = password && String(password).trim().length >= 4 ? String(password).trim() : "12345";
+    const cleanPass = typeof password === "string" ? password.trim() : "";
+    if (cleanPass.length < 10) {
+      return res.status(400).json({ success: false, error: "Пароль обязателен и должен содержать минимум 10 символов" });
+    }
+    if (isForbiddenDefaultPassword(cleanPass)) {
+      return res.status(400).json({ success: false, error: "Выбран слишком простой или запрещённый пароль" });
+    }
+
     const userRole = role === "admin" || role === "trader" || role === "analyst" || role === "viewer" ? role : "trader";
 
     const defaultTabs = userRole === "admin"
@@ -8762,75 +8860,84 @@ app.post("/api/users/create", (req, res) => {
       tabs.push("settings");
     }
 
+    const hashedPass = await hashPassword(cleanPass);
     const newUser: StationUserAccount = {
       id: `usr-${Date.now()}`,
       username: cleanUser,
-      password: cleanPass,
+      password: hashedPass,
       role: userRole,
       allowedTabs: tabs,
       createdAt: new Date().toLocaleDateString("ru-RU")
     };
 
     unifiedStationSettings.users.push(newUser);
-    persistUnifiedSettings();
+    await persistUnifiedSettings();
     addServerLog("INFO", `Создан новый пользователь: ${cleanUser} (${userRole})`);
 
     res.json({
       success: true,
-      user: newUser,
-      users: unifiedStationSettings.users
+      user: toPublicUser(newUser),
+      users: unifiedStationSettings.users.map(toPublicUser)
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// 3e. Delete user
-app.post("/api/users/delete", (req, res) => {
+// 3e. Delete user (Только admin)
+app.post("/api/users/delete", requireRole(["admin"]), async (req, res) => {
   try {
-    const { id, username } = req.body;
+    const { id, username } = req.body || {};
     if (username === "admin" || id === "usr-admin") {
       return res.status(400).json({ success: false, error: "Нельзя удалить системного администратора admin" });
     }
     unifiedStationSettings.users = unifiedStationSettings.users.filter(
       u => u.id !== id && u.username.toLowerCase() !== String(username).toLowerCase()
     );
-    persistUnifiedSettings();
+    await persistUnifiedSettings();
     addServerLog("INFO", `Пользователь ${username} удален`);
-    res.json({ success: true, users: unifiedStationSettings.users });
+    res.json({ success: true, users: unifiedStationSettings.users.map(toPublicUser) });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// 4. Export backup config
-app.get("/api/settings/export", (req, res) => {
+// 4. Export backup config (Только admin, без паролей пользователей)
+app.get("/api/settings/export", requireRole(["admin"]), (req, res) => {
   res.setHeader("Content-Disposition", `attachment; filename=quantex-backup-${Date.now()}.json`);
   res.setHeader("Content-Type", "application/json");
-  res.send(JSON.stringify(unifiedStationSettings, null, 2));
+  res.send(JSON.stringify(sanitizeUnifiedSettingsForResponse(true), null, 2));
 });
 
-// 5. Import backup config
-app.post("/api/settings/import", (req, res) => {
+// 5. Import backup config (Только admin)
+app.post("/api/settings/import", requireRole(["admin"]), async (req, res) => {
   try {
     const imported = req.body;
     if (!imported || typeof imported !== "object") {
       return res.status(400).json({ success: false, error: "Некорректный формат JSON" });
     }
+    const existingUsers = unifiedStationSettings.users;
     unifiedStationSettings = {
       ...unifiedStationSettings,
-      ...imported
+      ...imported,
+      users: Array.isArray(imported.users) && imported.users.length > 0
+        ? imported.users.map((u: any) => {
+            const ex = existingUsers.find(e => e.id === u.id || e.username === u.username);
+            return { ...u, password: (u.password && isBcryptHash(u.password)) ? u.password : ex?.password };
+          }).filter((u: any) => Boolean(u.password))
+        : existingUsers
     };
-    persistUnifiedSettings();
+    await persistUnifiedSettings();
     addServerLog("INFO", "Резервная копия настроек успешно импортирована");
-    res.json({ success: true, settings: unifiedStationSettings });
+    res.json({ success: true, settings: sanitizeUnifiedSettingsForResponse(true) });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// 6. Clear server caches
-app.post("/api/server/cache/clear", (req, res) => {
+// 6. Clear server caches (Только admin)
+app.post("/api/server/cache/clear", requireRole(["admin"]), (req, res) => {
+  clearGexEngineCache();
   addServerLog("INFO", "Кэш котировок и уровней GEX успешно сброшен");
   res.json({ success: true, message: "Кэш успешно очищен" });
 });
@@ -8920,7 +9027,7 @@ app.post("/api/indicator/setups", (req, res) => {
   }
 });
 
-app.delete("/api/indicator/setups", (req, res) => {
+app.delete("/api/indicator/setups", requireRole(["admin"]), (req, res) => {
   try {
     const key = req.query.key as string | undefined;
     const symbol = req.query.symbol as string | undefined;
@@ -8946,7 +9053,17 @@ app.delete("/api/indicator/setups", (req, res) => {
 app.get("/api/indicator/stats", (_req, res) => {
   try {
     const stats = computeIndicatorOverallStats();
-    res.json({ success: true, stats });
+    res.json({
+      success: true,
+      n: stats.n,
+      expectancyR: stats.expectancyR,
+      profitFactor: stats.profitFactor,
+      maxDrawdownR: stats.maxDrawdownR,
+      wilsonLower: stats.wilsonLower,
+      wilsonUpper: stats.wilsonUpper,
+      wilsonInterval: stats.wilsonInterval,
+      stats
+    });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -8966,9 +9083,9 @@ app.get("/api/indicator/history", (req, res) => {
 });
 
 function buildLiveEvaluationPriceMap(
-  initialPriceMap: Record<string, { currentPrice: number; high?: number; low?: number; bars?: { timeMs: number; high: number; low: number }[] }> = {}
-): Record<string, { currentPrice: number; high?: number; low?: number; bars?: { timeMs: number; high: number; low: number }[] }> {
-  const priceMap: Record<string, { currentPrice: number; high?: number; low?: number; bars?: { timeMs: number; high: number; low: number }[] }> = { ...initialPriceMap };
+  initialPriceMap: Record<string, { currentPrice: number; high?: number; low?: number; bars?: { timeMs: number; high: number; low: number; isClosed?: boolean }[] }> = {}
+): Record<string, { currentPrice: number; high?: number; low?: number; bars?: { timeMs: number; high: number; low: number; isClosed?: boolean }[] }> {
+  const priceMap: Record<string, { currentPrice: number; high?: number; low?: number; bars?: { timeMs: number; high: number; low: number; isClosed?: boolean }[] }> = { ...initialPriceMap };
 
   const tfPriority: Record<string, number> = { "1m": 1, "3m": 2, "5m": 3, "15m": 4, "30m": 5, "1h": 6 };
   const chosenBarTfPriority: Record<string, number> = {};
@@ -8990,18 +9107,19 @@ function buildLiveEvaluationPriceMap(
         existing.currentPrice = val.lastSpotPrice;
       }
 
-      // Collect timestamped bars ONLY from the finest intraday series so evaluation never inherits 1D/4H pre-creation extremes
+      // Collect timestamped closed bars ONLY from the finest intraday series so evaluation never inherits 1D/4H pre-creation extremes or unclosed live candle
       if (prio && (!chosenBarTfPriority[sym] || prio < chosenBarTfPriority[sym]) && Array.isArray(val.candles)) {
         chosenBarTfPriority[sym] = prio;
-        priceMap[sym].bars = val.candles
-          .slice(-24)
-          .map((b: any) => {
+        const slice = val.candles.slice(-24);
+        priceMap[sym].bars = slice
+          .map((b: any, idx: number) => {
             const rawT = Number(b?.time);
             const timeMs = Number.isFinite(rawT) && rawT > 0 ? (rawT < 1e11 ? rawT * 1000 : rawT) : 0;
             return {
               timeMs,
               high: Number(b?.high || val.lastSpotPrice),
-              low: Number(b?.low || val.lastSpotPrice)
+              low: Number(b?.low || val.lastSpotPrice),
+              isClosed: idx < slice.length - 1
             };
           })
           .filter((b: any) => b.timeMs > 0);
@@ -9031,7 +9149,7 @@ app.post("/api/indicator/evaluate-now", (req, res) => {
   }
 });
 
-app.delete("/api/indicator/history/:id", (req, res) => {
+app.delete("/api/indicator/history/:id", requireRole(["admin"]), (req, res) => {
   try {
     const ok = deleteIndicatorSetup(req.params.id);
     res.json({ success: ok, stats: computeIndicatorOverallStats() });
@@ -9040,7 +9158,7 @@ app.delete("/api/indicator/history/:id", (req, res) => {
   }
 });
 
-app.post("/api/indicator/reset-stats", (_req, res) => {
+app.post("/api/indicator/reset-stats", requireRole(["admin"]), (_req, res) => {
   try {
     resetIndicatorStats();
     res.json({ success: true, stats: computeIndicatorOverallStats() });
@@ -9050,7 +9168,7 @@ app.post("/api/indicator/reset-stats", (_req, res) => {
 });
 
 // Trigger DeepSeek Analysis Manually or via Macro Event
-app.post("/api/gold/trigger-analysis", async (req, res) => {
+app.post("/api/gold/trigger-analysis", requireRole(["admin"]), async (req, res) => {
   try {
     const { triggerType = "MANUAL", macroEvent, customPrompt, tradingPair } = req.body;
     if (!AI_AUTONOMOUS_ENABLED && triggerType !== "MANUAL") {
@@ -9078,7 +9196,7 @@ app.get("/api/gold/reports", (req, res) => {
 });
 
 // Clear reports
-app.post("/api/gold/clear-reports", (req, res) => {
+app.post("/api/gold/clear-reports", requireRole(["admin"]), (req, res) => {
   pastGoldReports.length = 0;
   addServerLog("INFO", "Архив отчетов DeepSeek по золоту очищен");
   res.json({ success: true, message: "Архив отчетов DeepSeek по золоту очищен" });
@@ -9581,7 +9699,7 @@ app.post("/api/market/news/refresh", async (req, res) => {
 });
 
 // Test AI Provider API Key (DeepSeek, Qwen / DashScope, Gemini)
-app.post("/api/ai-provider/test", async (req, res) => {
+app.post("/api/ai-provider/test", requireRole(["admin"]), async (req, res) => {
   try {
     const { provider, apiKey, model, endpoint, proxyUrl } = req.body;
     if (!provider) {
@@ -9789,7 +9907,7 @@ app.get("/api/gold/news", (req, res) => {
 });
 
 // Manual on-demand refresh of macro news from free RSS sources
-app.post("/api/gold/news/refresh", async (req, res) => {
+app.post("/api/gold/news/refresh", requireRole(["admin"]), async (req, res) => {
   try {
     addServerLog("INFO", "Запущен ручной сбор новостей из бесплатных источников...");
     const beforeCount = liveMacroNewsFeed.length;
@@ -9807,7 +9925,7 @@ app.post("/api/gold/news/refresh", async (req, res) => {
 });
 
 // Send a test Macro News notification to Telegram to verify formatting and bot delivery
-app.post("/api/gold/news/test-alert", async (req, res) => {
+app.post("/api/gold/news/test-alert", requireRole(["admin"]), async (req, res) => {
   try {
     const dt = formatMskDateAndTime(new Date());
     const sampleItem: MacroNewsItem = {
@@ -9836,7 +9954,7 @@ app.post("/api/gold/news/test-alert", async (req, res) => {
 });
 
 // Publish a custom Macro Event (e.g. CPI Release, Fed Speech, Geopolitical Headline)
-app.post("/api/gold/publish-news", async (req, res) => {
+app.post("/api/gold/publish-news", requireRole(["admin"]), async (req, res) => {
   try {
     const { title, impact = "HIGH", category = "INFLATION", summary, goldEffect, autoTrigger = true, source, url } = req.body;
     if (!title) {
@@ -9906,7 +10024,7 @@ app.get("/api/gold/news/pending-followups", (req, res) => {
 });
 
 // Immediate test trigger for post-news follow-up analysis (simulate either confirmation or reversal)
-app.post("/api/gold/news/test-followup", async (req, res) => {
+app.post("/api/gold/news/test-followup", requireRole(["admin"]), async (req, res) => {
   try {
     const { scenario = "CONFIRMED", delayMinutes = 10 } = req.body;
     const dt = formatMskDateAndTime(new Date());
@@ -9944,7 +10062,7 @@ app.post("/api/gold/news/test-followup", async (req, res) => {
 });
 
 // Cancel a pending post-news follow-up timer
-app.post("/api/gold/news/cancel-followup/:id", (req, res) => {
+app.post("/api/gold/news/cancel-followup/:id", requireRole(["admin"]), (req, res) => {
   const { id } = req.params;
   const idx = pendingNewsFollowUps.findIndex(p => p.id === id);
   if (idx !== -1) {
@@ -11220,7 +11338,14 @@ async function fetchDeepSeekSearchApi(apiKey: string, query: string, count = 5):
 // --- PER-USER AI ANALYST CHAT HISTORY & REPOSITORY ---
 app.get("/api/ai-analyst/history", (req, res) => {
   try {
-    const rawUser = String(req.query.username || "admin").trim().toLowerCase();
+    if (!req.user) {
+      return res.status(401).json({ success: false, error: "Необходима авторизация" });
+    }
+    const requestedUser = String(req.query.username || req.user.username).trim().toLowerCase();
+    if (req.user.role !== "admin" && requestedUser !== req.user.username.toLowerCase()) {
+      return res.status(403).json({ success: false, error: "Доступ запрещён к истории другого пользователя" });
+    }
+    const rawUser = req.user.role === "admin" ? requestedUser : req.user.username.toLowerCase();
     const ticker = req.query.ticker ? String(req.query.ticker).trim().toUpperCase() : null;
     const userRecord = aiUserHistories[rawUser];
     const messages = userRecord ? (userRecord.messages || []) : [];
@@ -11239,8 +11364,15 @@ app.get("/api/ai-analyst/history", (req, res) => {
 
 app.post("/api/ai-analyst/history", (req, res) => {
   try {
-    const { username = "admin", message, messages, ticker } = req.body;
-    const cleanUser = String(username).trim().toLowerCase();
+    if (!req.user) {
+      return res.status(401).json({ success: false, error: "Необходима авторизация" });
+    }
+    const { username, message, messages, ticker } = req.body;
+    const requestedUser = String(username || req.user.username).trim().toLowerCase();
+    if (req.user.role !== "admin" && requestedUser !== req.user.username.toLowerCase()) {
+      return res.status(403).json({ success: false, error: "Доступ запрещён к истории другого пользователя" });
+    }
+    const cleanUser = req.user.role === "admin" ? requestedUser : req.user.username.toLowerCase();
     if (!aiUserHistories[cleanUser]) {
       aiUserHistories[cleanUser] = {
         username: cleanUser,
@@ -11281,8 +11413,15 @@ app.post("/api/ai-analyst/history", (req, res) => {
 
 app.post("/api/ai-analyst/clear-history", (req, res) => {
   try {
-    const { username = "admin", ticker, clearAll = false } = req.body;
-    const cleanUser = String(username).trim().toLowerCase();
+    if (!req.user) {
+      return res.status(401).json({ success: false, error: "Необходима авторизация" });
+    }
+    const { username, ticker, clearAll = false } = req.body;
+    const requestedUser = String(username || req.user.username).trim().toLowerCase();
+    if (req.user.role !== "admin" && requestedUser !== req.user.username.toLowerCase()) {
+      return res.status(403).json({ success: false, error: "Доступ запрещён к очистке истории другого пользователя" });
+    }
+    const cleanUser = req.user.role === "admin" ? requestedUser : req.user.username.toLowerCase();
     const userRecord = aiUserHistories[cleanUser];
     if (!userRecord) {
       return res.json({ success: true, clearedCount: 0, remainingCount: 0 });
@@ -12586,10 +12725,11 @@ ${antiChopTrendClause}
     const propSymbol = req.body.symbol || ticker;
     const propInterval = req.body.interval || req.body.timeframe || timeframe || "15m";
     const propCandles = req.body.candles || req.body.candlesticks || [];
+    const closedPropCandles = Array.isArray(propCandles) && propCandles.length > 1 ? propCandles.slice(0, -1) : propCandles;
 
     let effectivePropContext: PropDeskContext | null = null;
     let resolvedDayGexReport: any = dayGex || null;
-    if (Array.isArray(propCandles) && propCandles.length >= 50) {
+    if (Array.isArray(closedPropCandles) && closedPropCandles.length >= 50) {
       try {
         const spot = Number(propCandles[propCandles.length - 1]?.close || currentPriceNum || 0);
         const gexReport = resolvedDayGexReport || await getStabilizedGexReport(propSymbol, "DAY", spot).catch(() => null);
@@ -12597,7 +12737,7 @@ ${antiChopTrendClause}
         effectivePropContext = buildPropContext({
           symbol: propSymbol,
           timeframe: propInterval,
-          candles: propCandles,
+          candles: closedPropCandles,
           gexReport,
           schedule: currentSchedule
         });
@@ -12611,10 +12751,10 @@ ${antiChopTrendClause}
 
     // Resolve server-side UFE for stateSignature & DATA PAYLOAD
     let effectiveUfe: any = serverUnifiedForecastCache.get(`${String(ticker).toUpperCase()}_${propInterval}`)?.data || null;
-    if (!effectiveUfe && Array.isArray(propCandles) && propCandles.length >= 20) {
+    if (!effectiveUfe && Array.isArray(closedPropCandles) && closedPropCandles.length >= 20) {
       try {
         effectiveUfe = computeUnifiedForecast({
-          candles: propCandles,
+          candles: closedPropCandles,
           gexReport: resolvedDayGexReport,
           schedule: currentSchedule,
           adr: effectivePropContext?.adr || null,
@@ -12624,7 +12764,9 @@ ${antiChopTrendClause}
           tickSize: (propSymbol === "XRPUSDT" || propSymbol === "MOEX_NG") ? 0.0001 : 0.01,
           legacyWave: null,
           dynamicWeights: getUnifiedLayerWeights(),
-          now: now.getTime()
+          now: now.getTime(),
+          lastBarClosed: true,
+          cacheScope: "api_analyst"
         });
       } catch {}
     }
@@ -13001,7 +13143,48 @@ ${antiChopTrendClause}
 app.get("/api/ai-learning/stats", (_req, res) => {
   try {
     const stats = computeAiLearningStats();
-    res.json({ success: true, stats });
+    res.json({
+      success: true,
+      n: stats.n,
+      expectancyR: stats.expectancyR,
+      profitFactor: stats.profitFactor,
+      maxDrawdownR: stats.maxDrawdownR,
+      wilsonLower: stats.wilsonLower,
+      wilsonUpper: stats.wilsonUpper,
+      wilsonInterval: stats.wilsonInterval,
+      stats
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.get("/api/ai/forecast/stats", (_req, res) => {
+  try {
+    const stats = computeAiLearningStats();
+    const indicatorStats = computeIndicatorOverallStats();
+    res.json({
+      success: true,
+      n: stats.n,
+      winRate: stats.winRate,
+      expectancyR: stats.expectancyR,
+      profitFactor: stats.profitFactor,
+      maxDrawdownR: stats.maxDrawdownR,
+      wilsonLower: stats.wilsonLower,
+      wilsonUpper: stats.wilsonUpper,
+      wilsonInterval: stats.wilsonInterval,
+      stats,
+      indicatorStats: {
+        n: indicatorStats.n,
+        winRate: indicatorStats.winRate,
+        expectancyR: indicatorStats.expectancyR,
+        profitFactor: indicatorStats.profitFactor,
+        maxDrawdownR: indicatorStats.maxDrawdownR,
+        wilsonLower: indicatorStats.wilsonLower,
+        wilsonUpper: indicatorStats.wilsonUpper,
+        wilsonInterval: indicatorStats.wilsonInterval
+      }
+    });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -13038,7 +13221,7 @@ app.post("/api/ai-learning/forecasts/evaluate", (req, res) => {
   }
 });
 
-app.post("/api/ai-learning/forecasts/update-status", (req, res) => {
+app.post("/api/ai-learning/forecasts/update-status", requireRole(["admin"]), (req, res) => {
   try {
     const { id, status, exitPrice, note } = req.body;
     if (!id || !status) return res.status(400).json({ error: "id and status required" });
@@ -13049,7 +13232,7 @@ app.post("/api/ai-learning/forecasts/update-status", (req, res) => {
   }
 });
 
-app.delete("/api/ai-learning/forecasts/:id", (req, res) => {
+app.delete("/api/ai-learning/forecasts/:id", requireRole(["admin"]), (req, res) => {
   try {
     const ok = deleteForecastRecord(req.params.id);
     res.json({ success: ok, stats: computeAiLearningStats() });
@@ -13067,7 +13250,7 @@ app.get("/api/ai-learning/rules", (_req, res) => {
   }
 });
 
-app.post("/api/ai-learning/rules/add", (req, res) => {
+app.post("/api/ai-learning/rules/add", requireRole(["admin"]), (req, res) => {
   try {
     const { rule, category = "EXPIRY", impact = "HIGH" } = req.body;
     if (!rule || !rule.trim()) return res.status(400).json({ error: "rule text required" });
@@ -13078,7 +13261,7 @@ app.post("/api/ai-learning/rules/add", (req, res) => {
   }
 });
 
-app.delete("/api/ai-learning/rules/:id", (req, res) => {
+app.delete("/api/ai-learning/rules/:id", requireRole(["admin"]), (req, res) => {
   try {
     const ok = deleteLearnedRule(req.params.id);
     res.json({ success: ok });

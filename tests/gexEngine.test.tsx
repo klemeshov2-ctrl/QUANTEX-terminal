@@ -29,6 +29,7 @@ import {
 } from "../server/gexStateManager";
 import { formatGexFreshDiffPreview } from "../src/lib/gexLabels";
 import { GexProbabilityHero } from "../src/components/GexProbabilityHero";
+import { registerSuite } from "./helpers/vitestCompat";
 import {
   recordGexMigrationSnapshot,
   clearGexTrackersHistory,
@@ -335,15 +336,25 @@ async function runTests() {
       `Expected Max Pain in zero-payout pinning zone [3920..4080] to be exact median 4000 (not stuck to cluster edge), got ${maxPainMedian}`
     );
 
-    const zeroFlip = computeZeroGammaFlip(separatedClusters, 4000, 10, 0);
+    const { computeZeroGammaFlipWithMeta } = await import("../server/gexEngine");
+    const flipMeta = computeZeroGammaFlipWithMeta(separatedClusters, 4000, 10, 0);
+    assert.equal(flipMeta.flipMethod, "spot-sweep", "Expected spot-sweep method when OI strikes exist");
+    assert.ok(
+      flipMeta.gammaFlip >= 3995 && flipMeta.gammaFlip <= 4005,
+      `Expected true Zero-Gamma spot-sweep between symmetric clusters [3900..3920] and [4080..4100] near 3999-4000, got ${flipMeta.gammaFlip}`
+    );
+
+    const zeroNetGexOnly = separatedClusters.map(s => ({ ...s, callOi: 0, putOi: 0, totalOi: 0 }));
+    const flipFallback = computeZeroGammaFlipWithMeta(zeroNetGexOnly, 4000, 10, 0);
+    assert.equal(flipFallback.flipMethod, "strike-crossing", "Expected strike-crossing fallback without OI");
     assert.equal(
-      zeroFlip,
+      flipFallback.gammaFlip,
       4000,
-      `Expected Zero-Flip interpolated on uniform grid between -10 at 3920 and +10 at 4080 to be 4000, got ${zeroFlip}`
+      `Expected strike-crossing fallback between -10 at 3920 and +10 at 4080 to be 4000, got ${flipFallback.gammaFlip}`
     );
 
     console.log(
-      `✅ [PASS] Test 6: Равномерная сетка (${uniformGrid.length} узлов, шаг 10) и зона нулевых выплат [3920..4080] → computeMaxPain=${maxPainMedian} (медиана зоны пиннинга, без прилипания к PW=3910/CW=4090), Zero-Flip=${zeroFlip}`
+      `✅ [PASS] Test 6: Зона нулевых выплат [3920..4080] → computeMaxPain=${maxPainMedian}, Zero-Flip (spot-sweep)=${flipMeta.gammaFlip}, fallback (strike-crossing)=${flipFallback.gammaFlip}`
     );
     passed++;
   }
@@ -474,10 +485,21 @@ async function runTests() {
       { strike: 3980, callOi: 4800, putOi: 1200, totalOi: 6000, callVolume: 0, putVolume: 0, callGex: 4, putGex: -1, netGex: 3, iv: 0.18 },
       { strike: 3990, callOi: 22000, putOi: 50000, totalOi: 72000, callVolume: 0, putVolume: 0, callGex: 18, putGex: -2, netGex: 16, iv: 0.18 }
     ];
-    const painInCorridor = computeMaxPain(skewedBoundaryChain, 3955, 10, 0, 3930, 3990);
+    const { computeMaxPainWithRange } = await import("../server/gexEngine");
+    const {
+      maxPain: classicPain,
+      maxPainCorridor: painInCorridor
+    } = computeMaxPainWithRange(skewedBoundaryChain, 3955, 10, 0, 3930, 3990);
+    // По аудиту 4.3 классический Max Pain по реальным страйкам даёт минимум выплат на 3990 (где 50 000 Put OI),
+    // а прежний внутрикоридорный вариант вынесен в отдельное поле maxPainCorridor строго внутри (3930, 3990).
+    assert.equal(
+      classicPain,
+      3990,
+      `Expected classic Max Pain on skewedBoundaryChain to equal 3990, got ${classicPain}`
+    );
     assert.ok(
       painInCorridor > 3930 && painInCorridor < 3990,
-      `Expected Max Pain strictly inside (PW=3930, CW=3990), got ${painInCorridor}`
+      `Expected maxPainCorridor strictly inside (PW=3930, CW=3990), got ${painInCorridor}`
     );
 
     resetStabilizedGexCache("XAUUSD");
@@ -487,13 +509,25 @@ async function runTests() {
 
     for (const rep of [dayRep, weekRep, monthRep]) {
       assert.ok(
-        rep.putWall < rep.maxPain && rep.maxPain < rep.callWall,
-        `Expected strict inequality PW (${rep.putWall}) < Pain (${rep.maxPain}) < CW (${rep.callWall}) for horizon ${rep.horizon}`
+        rep.putWall < rep.callWall,
+        `Expected PW (${rep.putWall}) < CW (${rep.callWall}) for horizon ${rep.horizon}`
+      );
+      if (rep.maxPainCorridor !== undefined) {
+        assert.ok(
+          rep.putWall < rep.maxPainCorridor && rep.maxPainCorridor < rep.callWall,
+          `Expected PW (${rep.putWall}) < maxPainCorridor (${rep.maxPainCorridor}) < CW (${rep.callWall}) for horizon ${rep.horizon}`
+        );
+      }
+      const isOut = rep.maxPain < rep.putWall || rep.maxPain > rep.callWall;
+      assert.equal(
+        Boolean(rep.painOutOfCorridor),
+        isOut,
+        `Expected painOutOfCorridor=${isOut} when classic maxPain=${rep.maxPain} vs [${rep.putWall}, ${rep.callWall}]`
       );
     }
 
     console.log(
-      `✅ [PASS] Test 9: Устранение вырожденности Pain==CW (boundary test pain=${painInCorridor} ∈ (3930, 3990)) и сброс кэша стабилизатора → DAY [${dayRep.putWall} < ${dayRep.maxPain} < ${dayRep.callWall}], WEEK [${weekRep.putWall} < ${weekRep.maxPain} < ${weekRep.callWall}], MONTH [${monthRep.putWall} < ${monthRep.maxPain} < ${monthRep.callWall}]`
+      `✅ [PASS] Test 9: Классический Max Pain (${classicPain}) отделён от maxPainCorridor (${painInCorridor} ∈ (3930, 3990)) и коридоры DAY/WEEK/MONTH согласованы`
     );
     passed++;
   }
@@ -2686,9 +2720,6 @@ async function runTests() {
   console.log(`═══════════════════════════════════════════════════════════════════`);
 }
 
-runTests().catch((err) => {
-  console.error("❌ TEST SUITE FAILED:", err);
-  process.exit(1);
-});
+registerSuite("Движок GEX и Anti-Ping-Pong v2 (40 сценариев)", runTests);
 
 

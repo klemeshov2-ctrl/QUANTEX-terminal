@@ -54,6 +54,28 @@ export interface ForecastArrow {
   customTp1Color?: string;
   customSecondaryColor?: string;
   forceDashed?: boolean;
+  /** Подпись схемы сценария (например, «схема сценария (не прогноз)») */
+  schemeLabel?: string;
+}
+
+export interface VolatilityConeRenderPoint {
+  step: number;
+  logical: number;
+  time: number;
+  upper1: number;
+  lower1: number;
+  upper2: number;
+  lower2: number;
+}
+
+export interface VolatilityConeRenderData {
+  startLogical: number;
+  startTime: number;
+  startPrice: number;
+  sigmaBar: number;
+  horizonBars: number;
+  source: "IV" | "ATR";
+  points: VolatilityConeRenderPoint[];
 }
 
 export interface BosMarker {
@@ -148,6 +170,7 @@ export interface TradingViewPrimitiveData {
   eqLine?: { startTime: number; endTime: number; startLogical?: number; endLogical?: number; price: number; label: string } | null;
   lines?: BoundedPriceLine[];
   gexProfile?: GexProfileData | null;
+  volatilityCone?: VolatilityConeRenderData | null;
   currentPriceCountdown?: CurrentPriceCountdown | null;
   floatingPriceAxisTags?: FloatingPriceAxisTag[];
   chartFontSize?: number;
@@ -764,6 +787,106 @@ class TradingViewBackgroundZonesRenderer implements IPrimitivePaneRenderer {
             );
           }
         }
+
+        // 3. Draw Volatility Cone (±1σ / ±2σ from last closed candle, growing as √t)
+        if (data.volatilityCone && data.volatilityCone.points && data.volatilityCone.points.length >= 2) {
+          const cone = data.volatilityCone;
+          const resolveConeX = (logical: number, time: number): number | null => {
+            let x: number | null = null;
+            const c = timeScale.logicalToCoordinate(logical as any);
+            if (c !== null) x = c as number;
+            if (x === null) {
+              const tc = timeScale.timeToCoordinate(time as any);
+              if (tc !== null) x = tc as number;
+            }
+            if (x === null && typeof data.lastCandleLogical === "number") {
+              const lastX = timeScale.logicalToCoordinate(data.lastCandleLogical as any);
+              if (lastX !== null) {
+                x = (lastX as number) + (logical - data.lastCandleLogical) * barSpacing;
+              }
+            }
+            return x !== null && isFinite(x) ? snapPx(x) : null;
+          };
+
+          const resolvedPts = cone.points
+            .map(pt => {
+              const x = resolveConeX(pt.logical, pt.time);
+              const u1 = series.priceToCoordinate(pt.upper1);
+              const l1 = series.priceToCoordinate(pt.lower1);
+              const u2 = series.priceToCoordinate(pt.upper2);
+              const l2 = series.priceToCoordinate(pt.lower2);
+              if (x === null || u1 === null || l1 === null || u2 === null || l2 === null) return null;
+              return {
+                x,
+                u1: snapPx(u1 as number),
+                l1: snapPx(l1 as number),
+                u2: snapPx(u2 as number),
+                l2: snapPx(l2 as number)
+              };
+            })
+            .filter((p): p is { x: number; u1: number; l1: number; u2: number; l2: number } => p !== null);
+
+          if (resolvedPts.length >= 2) {
+            // Outer band ±2σ
+            ctx.save();
+            ctx.beginPath();
+            ctx.moveTo(resolvedPts[0].x, resolvedPts[0].u2);
+            for (let i = 1; i < resolvedPts.length; i++) ctx.lineTo(resolvedPts[i].x, resolvedPts[i].u2);
+            for (let i = resolvedPts.length - 1; i >= 0; i--) ctx.lineTo(resolvedPts[i].x, resolvedPts[i].l2);
+            ctx.closePath();
+            ctx.fillStyle = "rgba(56, 189, 248, 0.05)";
+            ctx.fill();
+
+            ctx.strokeStyle = "rgba(56, 189, 248, 0.28)";
+            ctx.lineWidth = 1;
+            ctx.setLineDash([4, 4]);
+            ctx.beginPath();
+            ctx.moveTo(resolvedPts[0].x, resolvedPts[0].u2);
+            for (let i = 1; i < resolvedPts.length; i++) ctx.lineTo(resolvedPts[i].x, resolvedPts[i].u2);
+            ctx.moveTo(resolvedPts[0].x, resolvedPts[0].l2);
+            for (let i = 1; i < resolvedPts.length; i++) ctx.lineTo(resolvedPts[i].x, resolvedPts[i].l2);
+            ctx.stroke();
+
+            // Inner band ±1σ
+            ctx.beginPath();
+            ctx.moveTo(resolvedPts[0].x, resolvedPts[0].u1);
+            for (let i = 1; i < resolvedPts.length; i++) ctx.lineTo(resolvedPts[i].x, resolvedPts[i].u1);
+            for (let i = resolvedPts.length - 1; i >= 0; i--) ctx.lineTo(resolvedPts[i].x, resolvedPts[i].l1);
+            ctx.closePath();
+            ctx.fillStyle = "rgba(56, 189, 248, 0.09)";
+            ctx.fill();
+
+            ctx.strokeStyle = "rgba(56, 189, 248, 0.45)";
+            ctx.setLineDash([3, 3]);
+            ctx.beginPath();
+            ctx.moveTo(resolvedPts[0].x, resolvedPts[0].u1);
+            for (let i = 1; i < resolvedPts.length; i++) ctx.lineTo(resolvedPts[i].x, resolvedPts[i].u1);
+            ctx.moveTo(resolvedPts[0].x, resolvedPts[0].l1);
+            for (let i = 1; i < resolvedPts.length; i++) ctx.lineTo(resolvedPts[i].x, resolvedPts[i].l1);
+            ctx.stroke();
+            ctx.setLineDash([]);
+
+            const tail = resolvedPts[resolvedPts.length - 1];
+            const coneLabel = `Конус ±1σ / ±2σ (${cone.source}, ${cone.horizonBars}б)`;
+            const coneLabelX = Math.min(mediaW - 140, Math.max(4, tail.x - 110));
+            const isMobileCone = mediaW < 640;
+            const coneSafeTop = isMobileCone ? 64 : 46;
+            const coneLabelY = Math.max(coneSafeTop, Math.min(mediaH - 16, tail.u1 - 10));
+            drawBadge(
+              ctx,
+              coneLabel,
+              coneLabelX,
+              coneLabelY,
+              "rgba(8, 12, 21, 0.85)",
+              "rgba(56, 189, 248, 0.55)",
+              "#7dd3fc",
+              mediaW,
+              "left",
+              8.5
+            );
+            ctx.restore();
+          }
+        }
       } finally {
         ctx.restore();
       }
@@ -962,6 +1085,26 @@ class TradingViewForegroundForecastRenderer implements IPrimitivePaneRenderer {
             ctx.beginPath();
             ctx.arc(p3.x, p3.y, 2.8, 0, Math.PI * 2);
             ctx.fill();
+          }
+
+          if (fc.schemeLabel) {
+            const anchorPt = p2 || p1 || p0;
+            if (anchorPt) {
+              const schemeSafeTop = mediaW < 640 ? 64 : 46;
+              const schemeY = snapPx(Math.max(schemeSafeTop, anchorPt.y - 14));
+              drawBadge(
+                ctx,
+                fc.schemeLabel,
+                snapPx(Math.max(4, anchorPt.x - 40)),
+                schemeY,
+                "rgba(15, 23, 42, 0.92)",
+                primaryColor,
+                "#e2e8f0",
+                mediaW,
+                "left",
+                8.5
+              );
+            }
           }
           ctx.restore();
         };

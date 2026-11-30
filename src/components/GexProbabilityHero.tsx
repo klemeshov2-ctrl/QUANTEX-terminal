@@ -13,19 +13,22 @@ import {
 import { GexMarketReport } from "../../server/gexEngine";
 import {
   calculateGexProbabilityEngine,
-  GexProbabilityEngineOutput
+  GexProbabilityEngineOutput,
+  ScenarioCalibrationBucket
 } from "../lib/pineSuperIndicatorEngine";
 
 export interface GexProbabilityHeroProps {
   gexReport: GexMarketReport;
   candles?: Array<{ time: number; open: number; high: number; low: number; close: number }>;
   activeAsset: string;
+  empiricalCalibration?: ScenarioCalibrationBucket[];
 }
 
 export const GexProbabilityHero: React.FC<GexProbabilityHeroProps> = ({
   gexReport,
   candles = [],
-  activeAsset
+  activeAsset,
+  empiricalCalibration
 }) => {
   // Sum total Call and Put volume across all option strikes
   const volumeTotals = useMemo(() => {
@@ -52,7 +55,7 @@ export const GexProbabilityHero: React.FC<GexProbabilityHeroProps> = ({
     };
   }, [gexReport.strikes]);
 
-  // Execute the Quant Probability Engine
+  // Execute the Quant GEX Scenario Scoring Engine
   const probResult: GexProbabilityEngineOutput = useMemo(() => {
     return calculateGexProbabilityEngine({
       spotPrice: gexReport.spotPrice,
@@ -62,11 +65,12 @@ export const GexProbabilityHero: React.FC<GexProbabilityHeroProps> = ({
       totalCallVolume: volumeTotals.totalCallVolume,
       totalPutVolume: volumeTotals.totalPutVolume,
       iv: gexReport.impliedVolAvg || 18.5,
-      rv: gexReport.realizedVol30d || 14.8,
+      rv: gexReport.realizedVol30d ?? gexReport.impliedVolAvg ?? 18.5,
       normalTotalVolume: volumeTotals.normalTotalVolume,
-      maxPain: gexReport.maxPain
+      maxPain: gexReport.maxPain,
+      empiricalCalibration
     });
-  }, [gexReport, volumeTotals]);
+  }, [gexReport, volumeTotals, empiricalCalibration]);
 
   const migrationBadgeText = useMemo(() => {
     if (gexReport.lastMigrationAt) {
@@ -182,16 +186,16 @@ export const GexProbabilityHero: React.FC<GexProbabilityHeroProps> = ({
   const dominantBadge =
     probResult.dominantScenario === "LONG"
       ? {
-          label: `🟢 ПРИОРИТЕТ LONG (${probResult.probabilityLong}%)`,
+          label: `🟢 СЦЕНАРИЙ LONG (${probResult.scenarioScores.long} б.)`,
           cls: "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
         }
       : probResult.dominantScenario === "SHORT"
       ? {
-          label: `🔴 ПРИОРИТЕТ SHORT (${probResult.probabilityShort}%)`,
+          label: `🔴 СЦЕНАРИЙ SHORT (${probResult.scenarioScores.short} б.)`,
           cls: "bg-rose-500/20 text-rose-300 border-rose-500/40"
         }
       : {
-          label: `🔵 ПРИОРИТЕТ БОКОВИК (${probResult.probabilityFlat}%)`,
+          label: `🔵 СЦЕНАРИЙ БОКОВИК (${probResult.scenarioScores.flat} б.)`,
           cls: "bg-cyan-500/20 text-cyan-300 border-cyan-500/40"
         };
 
@@ -206,7 +210,7 @@ export const GexProbabilityHero: React.FC<GexProbabilityHeroProps> = ({
           <div>
             <div className="flex items-center gap-2 flex-wrap">
               <h4 className="font-bold text-sm sm:text-base text-white tracking-tight">
-                GEX Probability Engine (Вероятностный прогноз движения цены)
+                GEX Scenario Engine (Сценарные баллы • модельная оценка дилеров)
               </h4>
               <span className={`text-[11px] font-mono font-extrabold px-2.5 py-0.5 rounded-lg border ${dominantBadge.cls}`}>
                 {dominantBadge.label}
@@ -268,69 +272,75 @@ export const GexProbabilityHero: React.FC<GexProbabilityHeroProps> = ({
               {probResult.sweepRiskActive && (
                 <span className="text-[10.5px] font-mono font-bold px-2 py-0.5 rounded-lg bg-amber-500/20 text-amber-300 border border-amber-500/40 flex items-center gap-1">
                   <AlertTriangle className="h-3 w-3 text-amber-400" />
-                  <span>Риск Sweep (IV &gt; RV): {probResult.sweepProbability}%</span>
+                  <span>
+                    {probResult.sweepProbability !== null
+                      ? `Риск Sweep (IV > RV): ${probResult.sweepProbability}%`
+                      : "Риск Sweep (модельная оценка: IV > RV)"}
+                  </span>
                 </span>
               )}
             </div>
             <p className="text-xs text-gray-400 mt-0.5">
-              Многофакторная балльная модель (Score System): Zero-Flip, дистанция до Call/Put Wall, поток Volume и спред волатильности IV vs RV
+              Балльная модель экспозиции дилеров ({gexReport.dealerSignModel === "inverse" ? "inverse" : "standard"}, модельная оценка): Zero-Flip, стены, объёмы и спред IV vs RV
             </p>
           </div>
         </div>
 
-        {/* Confidence Gauge Pill */}
+        {/* Historical Calibration Gauge */}
         <div className="flex items-center gap-3 bg-[#090d16] border border-gray-800 px-3.5 py-2 rounded-xl self-start lg:self-auto shrink-0">
           <div className="text-right">
             <span className="text-[10px] font-mono uppercase tracking-wider text-gray-400 block">
-              Индекс уверенности (Confidence)
+              Калибровка ({probResult.calibration.bucketLabel})
             </span>
             <span className="text-sm font-mono font-black text-cyan-300">
-              {probResult.confidenceScore}% • Высокая точность
+              {probResult.isCalibrated && probResult.confidenceScore !== null
+                ? `Историческая частота: ${probResult.confidenceScore}% (n=${probResult.calibration.sampleSize})`
+                : "Историческая частота: н/д (мало данных)"}
             </span>
           </div>
           <div className="w-10 h-10 rounded-xl bg-cyan-500/15 border border-cyan-500/40 flex items-center justify-center font-mono font-black text-xs text-cyan-300">
-            {probResult.confidenceScore}
+            {probResult.isCalibrated && probResult.confidenceScore !== null ? `${probResult.confidenceScore}%` : "н/д"}
           </div>
         </div>
       </div>
 
-      {/* Main Content Grid: Visual Probability Cone Chart (7 cols) + Commentary & Score Breakdown (5 cols) */}
+      {/* Main Content Grid: Visual Trajectory Cone Chart (7 cols) + Commentary & Score Breakdown (5 cols) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
-        {/* LEFT 7 COLS: Visual Trajectory & Probability Distribution */}
+        {/* LEFT 7 COLS: Visual Trajectory & Scenario Scores Distribution */}
         <div className="lg:col-span-7 bg-[#080b12] border border-gray-800/90 rounded-xl p-3.5 flex flex-col justify-between space-y-3">
-          {/* 3 Probability Progress Bars */}
+          {/* 3 Scenario Score Bars */}
           <div className="space-y-2">
             <div className="flex items-center justify-between text-xs font-mono">
               <span className="text-emerald-400 font-bold flex items-center gap-1">
                 <TrendingUp className="h-3.5 w-3.5" />
-                <span>LONG (Рост / Отскок): {probResult.probabilityLong}%</span>
+                <span>LONG (балл): {probResult.scenarioScores.long}/100</span>
               </span>
               <span className="text-cyan-300 font-bold flex items-center gap-1">
                 <Activity className="h-3.5 w-3.5" />
-                <span>FLAT (Коридор к Max Pain): {probResult.probabilityFlat}%</span>
+                <span>FLAT (балл): {probResult.scenarioScores.flat}/100</span>
               </span>
               <span className="text-rose-400 font-bold flex items-center gap-1">
                 <TrendingDown className="h-3.5 w-3.5" />
-                <span>SHORT (Снижение / Откат): {probResult.probabilityShort}%</span>
+                <span>SHORT (балл): {probResult.scenarioScores.short}/100</span>
               </span>
             </div>
 
-            {/* Unified Multi-Segment Probability Bar */}
+            {/* Unified Multi-Segment Scenario Score Bar */}
             <div className="w-full h-3.5 rounded-full bg-gray-900 overflow-hidden flex border border-gray-800 p-0.5 gap-0.5">
               <div
-                style={{ width: `${probResult.probabilityLong}%` }}
+                style={{ width: `${probResult.scenarioScores.long}%` }}
                 className="h-full bg-gradient-to-r from-emerald-600 to-emerald-400 rounded-l-full transition-all duration-500"
-                title={`Вероятность LONG: ${probResult.probabilityLong}%`}
+                title={`Сценарный балл LONG (модельная оценка): ${probResult.scenarioScores.long}/100`}
               />
               <div
-                style={{ width: `${probResult.probabilityFlat}%` }}
+                style={{ width: `${probResult.scenarioScores.flat}%` }}
                 className="h-full bg-gradient-to-r from-cyan-600 to-cyan-400 transition-all duration-500"
-                title={`Вероятность FLAT: ${probResult.probabilityFlat}%`}
+                title={`Сценарный балл FLAT (модельная оценка): ${probResult.scenarioScores.flat}/100`}
               />
               <div
-                style={{ width: `${probResult.probabilityShort}%` }}
+                style={{ width: `${probResult.scenarioScores.short}%` }}
                 className="h-full bg-gradient-to-r from-rose-500 to-rose-600 rounded-r-full transition-all duration-500"
-                title={`Вероятность SHORT: ${probResult.probabilityShort}%`}
+                title={`Сценарный балл SHORT (модельная оценка): ${probResult.scenarioScores.short}/100`}
               />
             </div>
           </div>
@@ -377,7 +387,7 @@ export const GexProbabilityHero: React.FC<GexProbabilityHeroProps> = ({
                 fontWeight="bold"
                 textAnchor="start"
               >
-                Конус вероятностей GEX →
+                Сценарии GEX (модель) →
               </text>
 
               {/* Horizontal Level Lines: Call Wall, Max Pain, Zero-Flip, Put Wall */}
@@ -493,7 +503,7 @@ export const GexProbabilityHero: React.FC<GexProbabilityHeroProps> = ({
                 fontFamily="monospace"
                 fontWeight="bold"
               >
-                LONG {probResult.probabilityLong}% • CW
+                LONG {probResult.scenarioScores.long} б. • CW
               </text>
 
               {/* 2. FLAT / Max Pain Trajectory Curve */}
@@ -544,7 +554,7 @@ export const GexProbabilityHero: React.FC<GexProbabilityHeroProps> = ({
                 gexReport.maxPain < gexReport.putWall ||
                 gexReport.maxPain > gexReport.callWall
                   ? `⚠️ MP ${fmtPrice(gexReport.maxPain)} вне PW–CW`
-                  : `FLAT ${probResult.probabilityFlat}% • MP`}
+                  : `FLAT ${probResult.scenarioScores.flat} б. • MP`}
               </text>
 
               {/* 3. SHORT Trajectory Curve */}
@@ -573,7 +583,7 @@ export const GexProbabilityHero: React.FC<GexProbabilityHeroProps> = ({
                 fontFamily="monospace"
                 fontWeight="bold"
               >
-                SHORT {probResult.probabilityShort}% • PW
+                SHORT {probResult.scenarioScores.short} б. • PW
               </text>
 
               {/* Current Spot Anchor Node */}
@@ -632,8 +642,9 @@ export const GexProbabilityHero: React.FC<GexProbabilityHeroProps> = ({
             <div className="px-2.5 py-1.5 rounded-lg bg-[#0d121f] border border-gray-800/80 flex items-center justify-between">
               <span className="text-gray-400">Спред IV-RV:</span>
               <b className={probResult.sweepRiskActive ? "text-amber-300" : "text-gray-200"}>
-                {(gexReport.impliedVolAvg - gexReport.realizedVol30d) >= 0 ? "+" : ""}
-                {(gexReport.impliedVolAvg - gexReport.realizedVol30d).toFixed(1)}%
+                {gexReport.realizedVol30d != null
+                  ? `${(gexReport.impliedVolAvg - gexReport.realizedVol30d) >= 0 ? "+" : ""}${(gexReport.impliedVolAvg - gexReport.realizedVol30d).toFixed(1)}%`
+                  : "н/д"}
               </b>
             </div>
           </div>

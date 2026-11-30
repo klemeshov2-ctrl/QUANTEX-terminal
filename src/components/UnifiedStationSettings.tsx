@@ -329,53 +329,10 @@ export const UnifiedStationSettings: React.FC<UnifiedStationSettingsProps> = ({
   const [showEditingPassword, setShowEditingPassword] = useState<boolean>(false);
   const [passwordChangeLoading, setPasswordChangeLoading] = useState<boolean>(false);
 
-  // Helper to guarantee an active admin JWT token before executing management requests
+  // Helper to verify active admin JWT token before executing management requests
   const ensureAdminToken = async (): Promise<string | null> => {
-    let token = getStoredJwtToken();
+    const token = getStoredJwtToken();
     if (token) return token;
-
-    // 1. Try to fetch token from /api/auth/status
-    try {
-      const sRes = await fetch("/api/auth/status");
-      if (sRes.ok) {
-        const sData = await sRes.json();
-        if (sData.token) {
-          setStoredJwtToken(sData.token);
-          return sData.token;
-        }
-      }
-    } catch {}
-
-    // 2. Request a fresh token from /api/auth/token using master admin credentials
-    try {
-      const tRes = await fetch("/api/auth/token", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ password: "AdminQuantex2026!SecureKey" })
-      });
-      if (tRes.ok) {
-        const tData = await tRes.json();
-        if (tData.token) {
-          setStoredJwtToken(tData.token, tData.user);
-          return tData.token;
-        }
-      }
-    } catch {}
-
-    // 3. Fallback to /api/users/login with master credentials
-    try {
-      const vRes = await fetch("/api/users/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username: "admin", password: "AdminQuantex2026!SecureKey" })
-      });
-      const vData = await vRes.json();
-      if (vRes.ok && vData.token) {
-        setStoredJwtToken(vData.token, vData.user);
-        return vData.token;
-      }
-    } catch {}
-
     return null;
   };
 
@@ -420,7 +377,7 @@ export const UnifiedStationSettings: React.FC<UnifiedStationSettingsProps> = ({
     await ensureAdminToken();
     try {
       let currentUsers = settings.users;
-      if (editingPasswordUserId && editingPasswordVal.trim().length >= 4) {
+      if (editingPasswordUserId && editingPasswordVal.trim().length >= 10) {
         currentUsers = currentUsers.map(u =>
           u.id === editingPasswordUserId ? { ...u, password: editingPasswordVal.trim() } : u
         );
@@ -641,8 +598,8 @@ export const UnifiedStationSettings: React.FC<UnifiedStationSettingsProps> = ({
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
     setPwdStatus(null);
-    if (!pwdNew || pwdNew.length < 4) {
-      setPwdStatus({ ok: false, msg: "Новый пароль должен содержать от 4 символов" });
+    if (!pwdNew || pwdNew.length < 10) {
+      setPwdStatus({ ok: false, msg: "Новый пароль должен содержать от 10 символов" });
       return;
     }
     if (pwdNew !== pwdConfirm) {
@@ -672,8 +629,8 @@ export const UnifiedStationSettings: React.FC<UnifiedStationSettingsProps> = ({
 
   // 4. User management
   const handleSaveUserPassword = async (username: string) => {
-    if (!editingPasswordVal.trim() || editingPasswordVal.trim().length < 4) {
-      setUserActionMsg("❌ Новый пароль должен содержать от 4 символов");
+    if (!editingPasswordVal.trim() || editingPasswordVal.trim().length < 10) {
+      setUserActionMsg("❌ Новый пароль должен содержать минимум 10 символов");
       setTimeout(() => setUserActionMsg(""), 3000);
       return;
     }
@@ -729,8 +686,8 @@ export const UnifiedStationSettings: React.FC<UnifiedStationSettingsProps> = ({
       setTimeout(() => setUserActionMsg(""), 3000);
       return;
     }
-    if (newUserPassword.trim() && newUserPassword.trim().length < 4) {
-      setUserActionMsg("❌ Пароль должен содержать от 4 символов");
+    if (!newUserPassword.trim() || newUserPassword.trim().length < 10) {
+      setUserActionMsg("❌ Пароль обязателен и должен содержать минимум 10 символов");
       setTimeout(() => setUserActionMsg(""), 3000);
       return;
     }
@@ -748,7 +705,7 @@ export const UnifiedStationSettings: React.FC<UnifiedStationSettingsProps> = ({
         headers: getAuthHeaders(),
         body: JSON.stringify({
           username: newUsername.trim(),
-          password: newUserPassword.trim() || "12345",
+          password: newUserPassword.trim(),
           role: newUserRole,
           allowedTabs: newUserTabs.length > 0 ? newUserTabs : ["chart", "calendar"]
         })
@@ -1785,7 +1742,7 @@ export const UnifiedStationSettings: React.FC<UnifiedStationSettingsProps> = ({
                       type="password"
                       value={pwdNew}
                       onChange={e => setPwdNew(e.target.value)}
-                      placeholder="Новый пароль (от 4 знаков)..."
+                      placeholder="Новый пароль (от 10 знаков)..."
                       className="w-full bg-[#121625] border border-gray-700 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-amber-500"
                     />
                   </div>
@@ -1804,7 +1761,7 @@ export const UnifiedStationSettings: React.FC<UnifiedStationSettingsProps> = ({
 
                 <div className="flex items-center justify-between gap-3 pt-2">
                   <div className="text-xs text-gray-500 font-mono">
-                    По умолчанию на VPS: <code className="text-amber-400">admin123</code>
+                    Задаётся через переменную <code className="text-amber-400">ADMIN_PASSWORD</code> в .env
                   </div>
 
                   <button
@@ -2041,7 +1998,7 @@ export const UnifiedStationSettings: React.FC<UnifiedStationSettingsProps> = ({
                                 onKeyDown={e => {
                                   if (e.key === "Enter") handleSaveUserPassword(u.username);
                                 }}
-                                placeholder="Новый пароль (мин. 4 симв.)..."
+                                placeholder="Новый пароль (мин. 10 симв.)..."
                                 autoFocus
                                 className="w-full bg-black/60 border border-amber-500/70 focus:border-amber-400 rounded-lg px-2.5 py-1 text-xs text-white font-mono focus:outline-none pr-7"
                               />
@@ -2148,7 +2105,7 @@ export const UnifiedStationSettings: React.FC<UnifiedStationSettingsProps> = ({
                       type="password"
                       value={newUserPassword}
                       onChange={e => setNewUserPassword(e.target.value)}
-                      placeholder="Пароль (мин. 4 симв.)..."
+                      placeholder="Пароль (мин. 10 симв.)..."
                       className="w-full bg-[#121625] border border-gray-700 rounded-xl px-3 py-1.5 text-xs text-white font-mono"
                     />
                   </div>

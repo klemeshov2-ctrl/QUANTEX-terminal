@@ -84,6 +84,7 @@ import { AutonomousAiAnalystPanel, MacroNewsItem } from "./AutonomousAiAnalystPa
 import { GexAdvancedModules } from "./GexAdvancedModules";
 import { GexProbabilityHero } from "./GexProbabilityHero";
 import { UnifiedStationSettings, ThemeId, STATION_THEMES, UserAccountItem } from "./UnifiedStationSettings";
+import { getAuthHeaders, getStoredJwtToken } from "../lib/apiClient";
 
 export const THEME_PALETTES: Record<ThemeId, {
   bg: string;
@@ -500,6 +501,17 @@ import {
   stripDuplicateRFromTag,
   formatAdrLabel
 } from "../lib/unifiedForecastEngine";
+import {
+  ZIGZAG_TIMING_CONFIG,
+  computeSigmaPerBar,
+  computeExpectedTouchBars,
+  computeVolatilityCone,
+  computeReflectionTouchProbability,
+  formatScoreBadge,
+  matchCalibrationBucketFrequency,
+  formatLevelProbabilityTag,
+  ScenarioCalibrationBucketLike
+} from "../lib/forecastChartMath";
 
 interface ChartOverlaysProps {
   chart: IChartApi | null;
@@ -708,6 +720,22 @@ const ChartOverlays: React.FC<ChartOverlaysProps> = React.memo(({
                       {isBeMoved && activeLad && (
                         <span className="px-1 py-0.2 rounded text-[8.5px] font-mono bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
                           SL [BE]: {activeLad.managedSl.toFixed(dec)}
+                        </span>
+                      )}
+                      {ufeSetup?.gexQuality && (
+                        <span
+                          className={`px-1 py-0.2 rounded text-[8.5px] font-mono border ${
+                            ufeSetup.gexQuality === "live"
+                              ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
+                              : ufeSetup.gexQuality === "stale"
+                              ? "bg-amber-500/20 text-amber-300 border-amber-500/40"
+                              : ufeSetup.gexQuality === "synthetic"
+                              ? "bg-orange-500/20 text-orange-300 border-orange-500/40"
+                              : "bg-slate-800 text-gray-400 border-slate-700"
+                          }`}
+                          title={`Качество опционного потока GEX: ${ufeSetup.gexQuality}`}
+                        >
+                          GEX: {ufeSetup.gexQuality === "live" ? "живой" : ufeSetup.gexQuality === "stale" ? "устар." : ufeSetup.gexQuality === "synthetic" ? "синтет." : "н/д"}
                         </span>
                       )}
                       {!useCll && (
@@ -1115,17 +1143,37 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
   const [isForecastLoading, setIsForecastLoading] = useState<boolean>(true);
   const [serverBuildId, setServerBuildId] = useState<string | null>(null);
   const serverBuildIdRef = useRef<string | null>(null);
+  const [scenarioCalibration, setScenarioCalibration] = useState<ScenarioCalibrationBucketLike[] | null>(null);
+
+  const fetchScenarioCalibration = useCallback(async () => {
+    try {
+      const res = await fetch(`/api/indicator/stats?t=${Date.now()}`, {
+        cache: "no-store",
+        headers: {
+          ...getAuthHeaders(),
+          "Cache-Control": "no-cache"
+        }
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const buckets = data?.scenarioCalibration?.buckets || data?.stats?.scenarioCalibration?.buckets;
+        if (Array.isArray(buckets)) {
+          setScenarioCalibration(buckets);
+        }
+      }
+    } catch {}
+  }, []);
 
   const fetchUnifiedForecast = useCallback(async (asset: AssetSymbol, tf: Timeframe) => {
     try {
-      const token = typeof window !== "undefined" ? localStorage.getItem("quantex_auth_token") : null;
+      const headers = getAuthHeaders();
       const res = await fetch(
         `/api/forecast/unified?symbol=${encodeURIComponent(asset)}&interval=${encodeURIComponent(tf)}&t=${Date.now()}`,
         {
           cache: "no-store",
           headers: {
-            "Cache-Control": "no-cache",
-            ...(token ? { Authorization: `Bearer ${token}` } : {})
+            ...headers,
+            "Cache-Control": "no-cache"
           }
         }
       );
@@ -1750,6 +1798,9 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
   const [showForecast, setShowForecast] = useState<boolean>(() =>
     getInitialPref("showForecast", "quantex_show_forecast", true)
   );
+  const [showScheme, setShowScheme] = useState<boolean>(() =>
+    getInitialPref("showScheme", "quantex_show_scheme", false)
+  );
   const [useCll, setUseCll] = useState<boolean>(() =>
     getInitialPref("useCll", "quantex_use_cll", true)
   );
@@ -2022,6 +2073,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
     if (p.dirMode !== undefined) setDirMode(String(p.dirMode));
     if (p.showReversal !== undefined) setShowReversal(Boolean(p.showReversal));
     if (p.showForecast !== undefined) setShowForecast(Boolean(p.showForecast));
+    if (p.showScheme !== undefined) setShowScheme(Boolean(p.showScheme));
     if (p.showAltWave !== undefined) setShowAltWave(Boolean(p.showAltWave));
     if (p.showTp3 !== undefined) setShowTp3(Boolean(p.showTp3));
     if (p.fcLookback !== undefined) setFcLookback(Number(p.fcLookback));
@@ -2069,22 +2121,26 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
     } catch {}
 
     // Hydrate latest persistent profile from server
-    fetch(`/api/settings/user-preferences?username=${encodeURIComponent(u)}&t=${Date.now()}`, { cache: "no-store" })
-      .then(res => res.json())
-      .then(data => {
-        if (isCancelled) return;
-        if (data?.success && data.preferences && Object.keys(data.preferences).length > 0) {
-          applyPreferencesToState(data.preferences);
-          try {
-            localStorage.setItem(`${STATION_PREFS_KEY}_${u}`, JSON.stringify(data.preferences));
-            localStorage.setItem(STATION_PREFS_KEY, JSON.stringify(data.preferences));
-          } catch {}
-        }
-      })
-      .catch(() => {})
-      .finally(() => {
-        isHydratedFromServerRef.current = true;
-      });
+    if (getStoredJwtToken()) {
+      fetch(`/api/settings/user-preferences?username=${encodeURIComponent(u)}&t=${Date.now()}`, { cache: "no-store", headers: getAuthHeaders() })
+        .then(res => res.ok ? res.json() : null)
+        .then(data => {
+          if (isCancelled) return;
+          if (data?.success && data.preferences && Object.keys(data.preferences).length > 0) {
+            applyPreferencesToState(data.preferences);
+            try {
+              localStorage.setItem(`${STATION_PREFS_KEY}_${u}`, JSON.stringify(data.preferences));
+              localStorage.setItem(STATION_PREFS_KEY, JSON.stringify(data.preferences));
+            } catch {}
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          isHydratedFromServerRef.current = true;
+        });
+    } else {
+      isHydratedFromServerRef.current = true;
+    }
 
     return () => {
       isCancelled = true;
@@ -2139,6 +2195,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
       dirMode,
       showReversal,
       showForecast,
+      showScheme,
       showAltWave,
       showTp3,
       fcLookback,
@@ -2186,12 +2243,12 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
     } catch {}
 
     // Sync to server for this specific user
-    if (isHydratedFromServerRef.current) {
+    if (isHydratedFromServerRef.current && getStoredJwtToken()) {
       if (saveDebounceTimerRef.current) clearTimeout(saveDebounceTimerRef.current);
       saveDebounceTimerRef.current = setTimeout(() => {
         fetch(`/api/settings/user-preferences?t=${Date.now()}`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: getAuthHeaders(),
           cache: "no-store",
           body: JSON.stringify({
             username: u,
@@ -2211,7 +2268,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
     tblViewMode, hudTextDensity, tablePos, tableTextSz, textSzOpt,
     cleanOb, mergeObFvg, showSweeps, useAntiRound, showBos, showOb,
     showFvg, showSrZones, fibPeriod, showProbs, dirMode, showReversal,
-    showForecast, showAltWave, showTp3, fcLookback, fcTargetMult, showSignals,
+    showForecast, showScheme, showAltWave, showTp3, fcLookback, fcTargetMult, showSignals,
     signalMode, showTrendL, trendType, trendLen, useTrailing, trailMode,
     showTrailLine, showMacdPane, macdFast, macdSlow, macdSigLen,
     rsi6Len, rsi14Len, useGex, showGexWalls, showGexFlip, showGexPain,
@@ -2632,14 +2689,9 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
     setIsResettingGexCache(true);
     setResetGuardWarning(null);
     try {
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (typeof window !== "undefined") {
-        const token = localStorage.getItem("quantex_auth_token");
-        if (token) headers["Authorization"] = `Bearer ${token}`;
-      }
       const res = await fetch(`/api/gex/reset-cache?t=${Date.now()}`, {
         method: "POST",
-        headers,
+        headers: getAuthHeaders(),
         cache: "no-store",
         body: JSON.stringify({ asset: activeAsset, force })
       });
@@ -2732,7 +2784,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
     setIsNewsLoading(true);
     try {
       const [res, calRes] = await Promise.all([
-        fetch(`/api/market/news/refresh?t=${Date.now()}`, { method: "POST", cache: "no-store" }),
+        fetch(`/api/market/news/refresh?t=${Date.now()}`, { method: "POST", headers: getAuthHeaders(), cache: "no-store" }),
         fetch(`/api/market/economic-calendar?t=${Date.now()}`, { cache: "no-store" })
       ]);
       if (res.ok) {
@@ -2770,8 +2822,9 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
 
   // 4. Fetch Trade Journal
   const fetchJournal = async () => {
+    if (!getStoredJwtToken()) return;
     try {
-      const res = await fetch(`/api/journal/trades?t=${Date.now()}`, { cache: "no-store" });
+      const res = await fetch(`/api/journal/trades?t=${Date.now()}`, { headers: getAuthHeaders(), cache: "no-store" });
       if (res.ok) {
         const data = await res.json();
         if (data.trades) {
@@ -2787,7 +2840,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
   const fetchIndicatorCode = async () => {
     try {
       setIsLoadingCode(true);
-      const res = await fetch(`/api/indicator/st-premium-code?t=${Date.now()}`, { cache: "no-store" });
+      const res = await fetch(`/api/indicator/st-premium-code?t=${Date.now()}`, { headers: getAuthHeaders(), cache: "no-store" });
       if (res.ok) {
         const data = await res.json();
         if (data.code && data.code.trim().length > 0) {
@@ -2808,7 +2861,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
       setIsScriptSaved(true);
       const res = await fetch(`/api/indicator/st-premium-code?t=${Date.now()}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(),
         cache: "no-store",
         body: JSON.stringify({ code: indicatorCode })
       });
@@ -2837,6 +2890,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
     fetchDayGexReport(activeAsset);
     fetchGexReport(activeAsset, gexHorizonRef.current);
     fetchUnifiedForecast(activeAsset, activeTf);
+    fetchScenarioCalibration();
     checkServerVersion();
     fetchCalendar();
     fetchMarketNews();
@@ -2861,16 +2915,17 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
         fetchDayGexReport(activeAsset);
         fetchGexReport(activeAsset, gexHorizonRef.current);
       }
-      // Version and Macro polling: every 30s (tickCount % 20 === 0)
+      // Version, Calibration and Macro polling: every 30s (tickCount % 20 === 0)
       if (tickCount % 20 === 0) {
         checkServerVersion();
+        fetchScenarioCalibration();
         fetchMarketNews();
         fetchCalendar();
       }
     }, 1500);
 
     return () => clearInterval(interval);
-  }, [activeAsset, activeTf, fetchUnifiedForecast, checkServerVersion]);
+  }, [activeAsset, activeTf, fetchUnifiedForecast, fetchScenarioCalibration, checkServerVersion]);
 
   // Handle Preset Resolution exactly matching `f_resolve_preset` in Pine Script
   const applyPreset = (presetName: string, changeAsset = false) => {
@@ -4898,14 +4953,62 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
 
     const dec = (activeAsset === "XRPUSDT" || activeAsset === "MOEX_NG") ? 4 : (activeAsset === "MOEX_SI" || activeAsset === "MOEX_RI") ? 0 : (activeAsset === "MOEX_GOLD" || activeAsset === "MOEX_MINI") ? 1 : 2;
 
+    // Предварительный выбор актуального GEX-отчёта для конуса волатильности (ATR или живой IV) и уровней на графике
+    const isGexValidForAsset = (rep: any) => {
+      if (!rep || !rep.callWall || !lastCandle || !lastCandle.close) return false;
+      const ratio = rep.callWall / lastCandle.close;
+      return ratio > 0.75 && ratio < 1.30;
+    };
+    const effectiveGex = isGexValidForAsset(gexReport)
+      ? gexReport
+      : isGexValidForAsset(dayGexReport)
+      ? dayGexReport
+      : isGexValidForAsset(indicatorOutput?.gex)
+      ? indicatorOutput?.gex
+      : null;
+
+    const atrSeriesChart = calculateATR(cleanCandles.length > 1 ? cleanCandles.slice(0, -1) : cleanCandles, 14);
+    const chartAtrVal =
+      atrSeriesChart.length > 0 && Number.isFinite(atrSeriesChart[atrSeriesChart.length - 1])
+        ? atrSeriesChart[atrSeriesChart.length - 1]
+        : serverUnifiedForecast?.atr && serverUnifiedForecast.atr > 0
+        ? serverUnifiedForecast.atr
+        : Math.max(0.5, (lastCandle.high - lastCandle.low) || lastCandle.close * 0.002);
+    const chartGexQuality = serverUnifiedForecast?.gexQuality || (effectiveGex ? "live" : "unavailable");
+    const { sigmaBar: chartSigmaBar, source: chartSigmaSource } = computeSigmaPerBar({
+      atr: chartAtrVal,
+      spot: lastCandle.close,
+      tfSec,
+      impliedVolPct: (effectiveGex as any)?.impliedVolAvg ?? null,
+      gexQuality: chartGexQuality
+    });
+
+    // Конус ожидаемого движения ±1σ / ±2σ от последней закрытой свечи
+    const closedIdx = cleanCandles.length >= 2 ? cleanCandles.length - 2 : lastIdx;
+    const closedCandle = cleanCandles[closedIdx];
+    const volatilityConeData =
+      showForecast && closedCandle
+        ? computeVolatilityCone({
+            startLogical: closedIdx,
+            startTime: closedCandle.time,
+            startPrice: closedCandle.close,
+            sigmaBar: chartSigmaBar,
+            tfSec,
+            source: chartSigmaSource,
+            horizonBars: ZIGZAG_TIMING_CONFIG.coneHorizonBars
+          })
+        : null;
+
     if (showForecast && useCll && serverUnifiedForecast?.dualPlan) {
       const ufe = serverUnifiedForecast;
       const dualPlan = ufe.dualPlan;
+      const activeLayersTotal = ufe.permission?.activeLayers?.length ?? 0;
       const renderableLadders: DualPlanLadder[] = (dualPlan.ladders || [])
         .filter(
           l =>
             l &&
             l.permissionState !== "EXPIRED" &&
+            !(l.permissionState === "CONDITIONAL" && (l.score ?? 0) < 0.70) &&
             l.status !== ("WAIT" as any) &&
             (l as any).stage !== "STOP"
         )
@@ -4920,8 +5023,29 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
       const lineStartTime = cleanCandles[lineStartLog]?.time ?? gx1Time;
       const lineEndTime = lastCandle.time + tfSec * 3;
 
-      // 6.2 При WAIT на графике рисуется компактная зона-уровень ожидания (GEX-стены не пропадают)
-      if (renderableLadders.length === 0 && dualPlan.trend.status === "WAIT") {
+      // Этап 3.10: CONDITIONAL при S < 0.70 показывается только как зона наблюдения с пониженной непрозрачностью
+      if (renderableLadders.length === 0 && dualPlan.observation) {
+        const obs = dualPlan.observation;
+        const obsHalf = Math.max(0.25 * Math.max(0.5, obs.atr || 1), Math.abs(obs.entryZone[1] - obs.entryZone[0]) * 0.5);
+        const obsTop = Number(Math.max(obs.entryZone[1], obs.entryMid + obsHalf).toFixed(dec));
+        const obsBot = Number(Math.min(obs.entryZone[0], obs.entryMid - obsHalf).toFixed(dec));
+        zoneBoxes.push({
+          id: "ufe_observation_zone",
+          type: "sr",
+          topPrice: obsTop,
+          bottomPrice: obsBot,
+          startTime: lineStartTime,
+          endTime: lineEndTime,
+          startLogical: lineStartLog,
+          endLogical: lineEndLog,
+          fillColor: "rgba(148, 163, 184, 0.08)",
+          borderColor: "rgba(148, 163, 184, 0.5)",
+          borderStyle: "dotted",
+          opacity: 0.32,
+          label: `👁 НАБЛЮДЕНИЕ ${obs.timeframe.toUpperCase()} • ${obs.direction} ${formatScoreBadge(obs.score, activeLayersTotal, ufe.gexQuality)}`
+        });
+      } else if (renderableLadders.length === 0 && dualPlan.trend.status === "WAIT") {
+        // 6.2 При WAIT на графике рисуется компактная зона-уровень ожидания (GEX-стены не пропадают)
         const waitAtr =
           (dualPlan.trend as any).atr && (dualPlan.trend as any).atr > 0
             ? Number((dualPlan.trend as any).atr)
@@ -4954,21 +5078,36 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
         const isInPos = lad.status === "IN_POSITION" || lad.permissionState === "IN_POSITION";
         const isScalpLad = Boolean(lad.isScalpMode || lad.status === "SCALP");
 
+        const { sigmaBar: ladSigmaBar } = computeSigmaPerBar({
+          atr: lad.atr > 0 ? lad.atr : chartAtrVal,
+          spot: lastCandle.close,
+          tfSec,
+          impliedVolPct: (effectiveGex as any)?.impliedVolAvg ?? null,
+          gexQuality: ufe.gexQuality
+        });
+
+        const pullbackBars = computeExpectedTouchBars(Math.abs(lad.entryMid - lastCandle.close), ladSigmaBar) + idxOffset;
+        const tp1Bars = computeExpectedTouchBars(Math.abs(lad.tp1.price - lastCandle.close), ladSigmaBar) + idxOffset;
+        const tp2Bars = !isScalpLad && lad.tp2
+          ? computeExpectedTouchBars(Math.abs(lad.tp2.price - lastCandle.close), ladSigmaBar) + idxOffset
+          : undefined;
+
         return {
           startTime: ufeStartTime,
           startPrice: isInPos ? lad.entryMid : lastCandle.close,
           startLogical: ufeStartLog,
-          pullbackTime: lastCandle.time + tfSec * (2 + idxOffset),
+          pullbackTime: lastCandle.time + tfSec * pullbackBars,
           pullbackPrice: lad.entryMid,
-          pullbackLogical: lastIdx + 2 + idxOffset,
-          tp1Time: lastCandle.time + tfSec * (8 + idxOffset),
+          pullbackLogical: lastIdx + pullbackBars,
+          tp1Time: lastCandle.time + tfSec * tp1Bars,
           tp1Price: lad.tp1.price,
-          tp1Logical: lastIdx + 8 + idxOffset,
-          tp2Time: !isScalpLad && lad.tp2 ? lastCandle.time + tfSec * (14 + idxOffset) : undefined,
+          tp1Logical: lastIdx + tp1Bars,
+          tp2Time: tp2Bars !== undefined ? lastCandle.time + tfSec * tp2Bars : undefined,
           tp2Price: !isScalpLad && lad.tp2 ? lad.tp2.price : undefined,
-          tp2Logical: !isScalpLad && lad.tp2 ? lastIdx + 14 + idxOffset : undefined,
+          tp2Logical: tp2Bars !== undefined ? lastIdx + tp2Bars : undefined,
           isBull: isBullLad,
           labelStart: lad.badge,
+          schemeLabel: idxOffset === 0 ? "схема сценария (не прогноз)" : "схема контр-сценария (не прогноз)",
           leg1Hit: isInPos,
           leg2Hit: false,
           leg3Hit: false,
@@ -4980,30 +5119,45 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
         };
       };
 
-      if (renderableLadders[0]) {
-        forecastData = buildZigzagFromLadder(renderableLadders[0], 0);
-      }
-      if (renderableLadders[1]) {
-        secondaryForecastData = buildZigzagFromLadder(renderableLadders[1], 1);
-      }
+      // По умолчанию показываем только горизонтальные уровни и зону входа; зигзаг — при включённом showScheme
+      if (showScheme) {
+        if (renderableLadders[0]) {
+          forecastData = buildZigzagFromLadder(renderableLadders[0], 0);
+        }
+        if (renderableLadders[1]) {
+          secondaryForecastData = buildZigzagFromLadder(renderableLadders[1], 1);
+        }
 
-      const trendLad = renderableLadders.find(l => l.role === "TREND");
-      if (showAltWave && trendLad?.planB && Number.isFinite(trendLad.planB.tp1) && trendLad.planB.tp1 > 0) {
-        const ufeStartLog = Math.max(0, lastIdx - 4);
-        altForecastData = {
-          startTime: cleanCandles[ufeStartLog]?.time ?? lastCandle.time,
-          startPrice: trendLad.sl,
-          startLogical: ufeStartLog,
-          tp1Time: lastCandle.time + tfSec * 7,
-          tp1Price: trendLad.planB.tp1,
-          tp1Logical: lastIdx + 7,
-          tp2Time: lastCandle.time + tfSec * 12,
-          tp2Price: trendLad.planB.tp2 || trendLad.planB.tp1,
-          tp2Logical: lastIdx + 12,
-          isBull: trendLad.direction !== "LONG",
-          labelTp1: `План Б: ${trendLad.planB.tp1.toFixed(dec)}`,
-          labelTp2: trendLad.planB.tp2 ? `Цель 2: ${trendLad.planB.tp2.toFixed(dec)}` : ""
-        };
+        const trendLad = renderableLadders.find(l => l.role === "TREND");
+        if (showAltWave && trendLad?.planB && Number.isFinite(trendLad.planB.tp1) && trendLad.planB.tp1 > 0) {
+          const ufeStartLog = Math.max(0, lastIdx - 4);
+          const { sigmaBar: altSigmaBar } = computeSigmaPerBar({
+            atr: trendLad.atr > 0 ? trendLad.atr : chartAtrVal,
+            spot: lastCandle.close,
+            tfSec,
+            impliedVolPct: (effectiveGex as any)?.impliedVolAvg ?? null,
+            gexQuality: ufe.gexQuality
+          });
+          const altTp1Bars = computeExpectedTouchBars(Math.abs(trendLad.planB.tp1 - lastCandle.close), altSigmaBar);
+          const altTp2Bars = trendLad.planB.tp2
+            ? computeExpectedTouchBars(Math.abs(trendLad.planB.tp2 - lastCandle.close), altSigmaBar)
+            : altTp1Bars + 2;
+
+          altForecastData = {
+            startTime: cleanCandles[ufeStartLog]?.time ?? lastCandle.time,
+            startPrice: trendLad.sl,
+            startLogical: ufeStartLog,
+            tp1Time: lastCandle.time + tfSec * altTp1Bars,
+            tp1Price: trendLad.planB.tp1,
+            tp1Logical: lastIdx + altTp1Bars,
+            tp2Time: lastCandle.time + tfSec * altTp2Bars,
+            tp2Price: trendLad.planB.tp2 || trendLad.planB.tp1,
+            tp2Logical: lastIdx + altTp2Bars,
+            isBull: trendLad.direction !== "LONG",
+            labelTp1: `План Б: ${trendLad.planB.tp1.toFixed(dec)}`,
+            labelTp2: trendLad.planB.tp2 ? `Цель 2: ${trendLad.planB.tp2.toFixed(dec)}` : ""
+          };
+        }
       }
 
       for (const lad of renderableLadders) {
@@ -5015,6 +5169,15 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
         const slVal = isInPos ? lad.managedSl : lad.sl;
         const isBeMoved = isInPos && Math.abs(lad.managedSl - lad.sl) > 0.01;
 
+        const { sigmaBar: ladProbSigma } = computeSigmaPerBar({
+          atr: lad.atr > 0 ? lad.atr : chartAtrVal,
+          spot: lastCandle.close,
+          tfSec,
+          impliedVolPct: (effectiveGex as any)?.impliedVolAvg ?? null,
+          gexQuality: ufe.gexQuality
+        });
+        const calibratedTp1 = matchCalibrationBucketFrequency(lad.score, scenarioCalibration);
+
         // 6.1 Единая семантическая палитра для ТРЕНДА и КОНТРТРЕНДА
         const COL_ENTRY = "#f59e0b";
         const COL_SL = isBeMoved ? "#34d399" : "#ef4444";
@@ -5024,6 +5187,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
         const dash: "solid" | "dashed" = isCounter ? "dashed" : "solid";
         const lw = lad.visibility === "bright" ? 1.6 : 1.0;
         const badgePrefix = isCounter ? "КОНТРТРЕНД ½" : `ТРЕНД ${lad.timeframe.toUpperCase()}`;
+        const ladLayersCount = lad.activeLayers?.length ?? activeLayersTotal;
 
         zoneBoxes.push({
           id: `${prefixId}_entry_zone`,
@@ -5038,10 +5202,11 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
           borderColor: isCounter ? "#22d3ee" : "#fbbf24",
           borderStyle: isCounter ? "dashed" : "solid",
           opacity: alpha,
-          label: `${badgePrefix} ${lad.direction} [S=${lad.score.toFixed(2)}]`
+          label: `${badgePrefix} ${lad.direction} ${formatScoreBadge(lad.score, ladLayersCount, ufe.gexQuality)}`
         });
 
         // SL Line (shows managedSl when IN_POSITION and marks [BE] only if moved away from initial sl)
+        const slProb = computeReflectionTouchProbability(Math.abs(slVal - lastCandle.close), ladProbSigma, ZIGZAG_TIMING_CONFIG.coneHorizonBars);
         boundedLines.push({
           id: `${prefixId}_sl_line`,
           price: Number(slVal.toFixed(dec)),
@@ -5053,13 +5218,14 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
           lineWidth: lw,
           lineStyle: "dashed",
           opacity: alpha,
-          label: `${badgePrefix} ${isBeMoved ? "SL [BE]" : "SL"}: ${slVal.toFixed(dec)}`,
+          label: `${badgePrefix} ${isBeMoved ? "SL [BE]" : "SL"}: ${slVal.toFixed(dec)} (${formatLevelProbabilityTag(slProb, null)})`,
           labelBg: isBeMoved ? "rgba(6, 28, 20, 0.96)" : "rgba(30, 9, 13, 0.96)",
           labelBorderColor: COL_SL,
           labelTextColor: isBeMoved ? "#d1fae5" : "#fecdd3"
         });
 
         // Entry Line
+        const entryProb = computeReflectionTouchProbability(Math.abs(lad.entryMid - lastCandle.close), ladProbSigma, ZIGZAG_TIMING_CONFIG.coneHorizonBars);
         boundedLines.push({
           id: `${prefixId}_entry_line`,
           price: Number(lad.entryMid.toFixed(dec)),
@@ -5071,14 +5237,15 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
           lineWidth: lw,
           lineStyle: dash,
           opacity: alpha,
-          label: `${badgePrefix} ВХОД${isInPos ? " ✓" : ""}: ${lad.entryMid.toFixed(dec)}`,
+          label: `${badgePrefix} ВХОД${isInPos ? " ✓" : ""}: ${lad.entryMid.toFixed(dec)} (${formatLevelProbabilityTag(entryProb, null)})`,
           labelBg: "rgba(28, 19, 6, 0.96)",
           labelBorderColor: "#fbbf24",
           labelTextColor: "#fef3c7"
         });
 
-        // TP1 Line (strictly single R-label)
+        // TP1 Line (strictly single R-label + reflection touch probability + calibrated empirical frequency if n>=30)
         const cleanTp1Tag = stripDuplicateRFromTag(lad.tp1.tag);
+        const tp1Prob = computeReflectionTouchProbability(Math.abs(lad.tp1.price - lastCandle.close), ladProbSigma, ZIGZAG_TIMING_CONFIG.coneHorizonBars);
         boundedLines.push({
           id: `${prefixId}_tp1_line`,
           price: Number(lad.tp1.price.toFixed(dec)),
@@ -5090,7 +5257,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
           lineWidth: lw,
           lineStyle: dash,
           opacity: alpha,
-          label: `${badgePrefix} TP1: ${lad.tp1.price.toFixed(dec)}${cleanTp1Tag ? ` ${cleanTp1Tag}` : ""} +${lad.tp1.r}R`,
+          label: `${badgePrefix} TP1: ${lad.tp1.price.toFixed(dec)}${cleanTp1Tag ? ` ${cleanTp1Tag}` : ""} +${lad.tp1.r}R • ${formatLevelProbabilityTag(tp1Prob, calibratedTp1)}`,
           labelBg: "rgba(6, 26, 20, 0.96)",
           labelBorderColor: COL_TP1,
           labelTextColor: "#d1fae5"
@@ -5099,6 +5266,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
         // TP2 Line (strictly hidden in SCALP mode)
         if (!isScalpLad && lad.tp2 != null) {
           const cleanTp2Tag = stripDuplicateRFromTag(lad.tp2.tag);
+          const tp2Prob = computeReflectionTouchProbability(Math.abs(lad.tp2.price - lastCandle.close), ladProbSigma, ZIGZAG_TIMING_CONFIG.coneHorizonBars);
           boundedLines.push({
             id: `${prefixId}_tp2_line`,
             price: Number(lad.tp2.price.toFixed(dec)),
@@ -5110,7 +5278,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
             lineWidth: lw,
             lineStyle: dash,
             opacity: alpha,
-            label: `${badgePrefix} TP2: ${lad.tp2.price.toFixed(dec)}${cleanTp2Tag ? ` ${cleanTp2Tag}` : ""} +${lad.tp2.r}R`,
+            label: `${badgePrefix} TP2: ${lad.tp2.price.toFixed(dec)}${cleanTp2Tag ? ` ${cleanTp2Tag}` : ""} +${lad.tp2.r}R • ${formatLevelProbabilityTag(tp2Prob, null)}`,
             labelBg: "rgba(7, 22, 34, 0.96)",
             labelBorderColor: COL_TP2,
             labelTextColor: "#e0f2fe"
@@ -5120,6 +5288,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
         // TP3 Line (hidden by default unless showTp3=true; always hidden in SCALP or COUNTER)
         if (showTp3 && !isCounter && !isScalpLad && lad.tp3 != null) {
           const cleanTp3Tag = stripDuplicateRFromTag(lad.tp3.tag);
+          const tp3Prob = computeReflectionTouchProbability(Math.abs(lad.tp3.price - lastCandle.close), ladProbSigma, ZIGZAG_TIMING_CONFIG.coneHorizonBars);
           boundedLines.push({
             id: `${prefixId}_tp3_line`,
             price: Number(lad.tp3.price.toFixed(dec)),
@@ -5131,7 +5300,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
             lineWidth: 1.0,
             lineStyle: "dotted",
             opacity: alpha,
-            label: `${badgePrefix} TP3: ${lad.tp3.price.toFixed(dec)}${cleanTp3Tag ? ` ${cleanTp3Tag}` : ""} +${lad.tp3.r}R`,
+            label: `${badgePrefix} TP3: ${lad.tp3.price.toFixed(dec)}${cleanTp3Tag ? ` ${cleanTp3Tag}` : ""} +${lad.tp3.r}R • ${formatLevelProbabilityTag(tp3Prob, null)}`,
             labelBg: "rgba(20, 10, 36, 0.96)",
             labelBorderColor: COL_TP3,
             labelTextColor: "#ede9fe"
@@ -5164,19 +5333,6 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
     }
 
     // 8. Institutional GEX Levels (Synchronized with active GEX Analytics report)
-    const isGexValidForAsset = (rep: any) => {
-      if (!rep || !rep.callWall || !lastCandle || !lastCandle.close) return false;
-      const ratio = rep.callWall / lastCandle.close;
-      return ratio > 0.75 && ratio < 1.30;
-    };
-    const effectiveGex = isGexValidForAsset(gexReport)
-      ? gexReport
-      : isGexValidForAsset(dayGexReport)
-      ? dayGexReport
-      : isGexValidForAsset(indicatorOutput?.gex)
-      ? indicatorOutput?.gex
-      : null;
-
     if (useGex && effectiveGex) {
       const effHorizon = (effectiveGex as any).horizon || gexHorizon || "DAY";
       const effExpiry = getExpirySuffix(effHorizon);
@@ -5424,6 +5580,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
       eqLine: eqData,
       lines: boundedLines,
       gexProfile: null,
+      volatilityCone: volatilityConeData,
       floatingPriceAxisTags,
       chartFontSize: chartLabelFontSize,
       showBadgeBorders: showChartBadgeBorders,
@@ -5496,6 +5653,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
     showGexBars,
     showReversal,
     showForecast,
+    showScheme,
     useCll,
     showAltWave,
     showTp3,
@@ -5525,6 +5683,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
     lineLen,
     indicatorOutput,
     serverUnifiedForecast,
+    scenarioCalibration,
     chartLabelFontSize,
     showChartBadgeBorders
   ]);
@@ -5546,7 +5705,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
     try {
       const res = await fetch(`/api/gold/run-dual-analysis?t=${Date.now()}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(),
         cache: "no-store"
       });
       const data = await res.json();
@@ -5586,7 +5745,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
     try {
       const res = await fetch(`/api/journal/trades?t=${Date.now()}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(),
         cache: "no-store",
         body: JSON.stringify({
           asset: newTradeAsset,
@@ -6154,6 +6313,18 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
               >
                 <span className="font-bold text-[11px]">Прогноз TP/SL</span>
                 <span className="text-[9px] font-mono">{showForecast ? "ВКЛ" : "ВЫКЛ"}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowScheme(prev => !prev)}
+                className={`p-1.5 rounded-lg border flex items-center justify-between text-left cursor-pointer transition ${
+                  showScheme ? "bg-sky-500/20 border-sky-400 text-white" : "bg-gray-900/60 border-gray-800 text-gray-400"
+                }`}
+                title="Показывать вспомогательную схему сценария на графике (зигзаг; не является прогнозом по времени)"
+              >
+                <span className="font-bold text-[11px]">Показывать схему</span>
+                <span className="text-[9px] font-mono">{showScheme ? "ВКЛ" : "ВЫКЛ"}</span>
               </button>
 
               <button
@@ -8496,12 +8667,14 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
                     <div className="flex items-center justify-between">
                       <span className="text-gray-400 text-[10px] uppercase">IV vs RV Волатильность</span>
                       <span className="font-bold text-xs text-amber-300">
-                        IV {gexReport.impliedVolAvg.toFixed(1)}% / RV {gexReport.realizedVol30d.toFixed(1)}%
+                        IV {gexReport.impliedVolAvg.toFixed(1)}% / RV {gexReport.realizedVol30d != null ? `${gexReport.realizedVol30d.toFixed(1)}%` : "н/д"}
                       </span>
                     </div>
                     <span className="text-[10.5px] font-sans text-gray-300 mt-1">
                       <b className="text-amber-300">⚡ Сейчас:</b>{" "}
-                      {gexReport.impliedVolAvg > gexReport.realizedVol30d + 1.5
+                      {gexReport.realizedVol30d == null
+                        ? "Реализованная волатильность (RV) не рассчитана — оценка только по IV."
+                        : gexReport.impliedVolAvg > gexReport.realizedVol30d + 1.5
                         ? `IV > RV (+${(gexReport.impliedVolAvg - gexReport.realizedVol30d).toFixed(1)}%): опционы дорогие — рынок ждёт импульс или схлопывание IV к Max Pain.`
                         : gexReport.impliedVolAvg < gexReport.realizedVol30d - 1.0
                         ? `IV < RV: опционы недооценены — идет активный тренд с расширением диапазона.`

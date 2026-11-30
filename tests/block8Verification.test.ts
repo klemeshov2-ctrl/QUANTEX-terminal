@@ -20,6 +20,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { registerSuite } from "./helpers/vitestCompat";
 import {
   computeAdr,
   computeSessionLevels,
@@ -161,24 +162,39 @@ async function run() {
         close: 4002,
         volume: 1100
       }));
-    const gex = { callWall: 4050, putWall: 3950, gammaFlip: 3990, maxPain: 4000, regime: "POSITIVE_GAMMA" };
+    const gex = { spotPrice: 4002, callWall: 4050, putWall: 3950, gammaFlip: 3990, maxPain: 4000, regime: "POSITIVE_GAMMA" };
 
-    // Зима EST: 13:30 UTC = 16:30 МСК -> newsBlock=true; 00:00 UTC = 03:00 МСК -> newsBlock=false
+    const macroUtc = Date.UTC(2026, 0, 15, 13, 30, 0);
+    const highEvents = [{ title: "US CPI y/y", importance: "HIGH", timestampMs: macroUtc }];
     const blockedCll = computeConfluenceSetup({
-      candles: winterCandlesAt(Date.UTC(2026, 0, 15, 13, 30, 0)),
+      candles: winterCandlesAt(macroUtc),
       gexReport: gex,
       symbol: "XAUUSD",
-      timeframe: "15m"
+      timeframe: "15m",
+      economicEvents: highEvents,
+      now: macroUtc
+    });
+    const noCalCll = computeConfluenceSetup({
+      candles: winterCandlesAt(macroUtc),
+      gexReport: gex,
+      symbol: "XAUUSD",
+      timeframe: "15m",
+      economicEvents: null,
+      now: macroUtc
     });
     const openCll = computeConfluenceSetup({
       candles: winterCandlesAt(Date.UTC(2026, 0, 15, 0, 0, 0)),
       gexReport: gex,
       symbol: "XAUUSD",
-      timeframe: "15m"
+      timeframe: "15m",
+      economicEvents: highEvents,
+      now: Date.UTC(2026, 0, 15, 0, 0, 0)
     });
-    assert.strictEqual(blockedCll.gates.newsBlock, true, "8.2 16:30 МСК зимой -> newsBlock=true");
-    assert.strictEqual(openCll.gates.newsBlock, false, "8.2 03:00 МСК -> newsBlock=false");
-    console.log(`✅ [PASS] 8.2: toMs sec->ms OK (sessions=${Boolean(sess.london || sess.ny)}, PDH=${sess.pdh}, PDL=${sess.pdl}, 16:30MSK newsBlock=true, 03:00MSK=false)`);
+    assert.strictEqual(blockedCll.gates.newsBlock, true, "8.2 HIGH событие в окне -> newsBlock=true");
+    assert.strictEqual(noCalCll.gates.newsBlock, false, "8.2 Без календаря -> newsBlock=false");
+    assert.strictEqual(noCalCll.gates.newsUnknown, true, "8.2 Без календаря -> newsUnknown=true");
+    assert.strictEqual(openCll.gates.newsBlock, false, "8.2 Вне окна события -> newsBlock=false");
+    console.log(`✅ [PASS] 8.2: toMs sec->ms OK (sessions=${Boolean(sess.london || sess.ny)}, PDH=${sess.pdh}, PDL=${sess.pdl}, calendar gate OK)`);
   }
 
   // ---------------------------------------------------------------------------
@@ -447,10 +463,6 @@ async function run() {
   }
 
   console.log("=== [QUANTEX] ВСЕ ВЕРИФИКАЦИОННЫЕ ТЕСТЫ БЛОКА 8 (8.1 – 8.10) ПРОЙДЕНЫ: 10/10 PASS ===");
-  process.exit(0);
 }
 
-run().catch(err => {
-  console.error("❌ BLOCK 8 VERIFICATION FAILED:", err);
-  process.exit(1);
-});
+registerSuite("Верификация Блока 8: комплексные сценарии DualPlan и серверное API", run);

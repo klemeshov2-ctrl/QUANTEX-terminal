@@ -5,16 +5,18 @@ import {
   buildSeniorPropTraderColleagueInstruction,
   formatPropContextForPrompt
 } from "../server/seniorPropTraderPrompt";
+import { registerSuite } from "./helpers/vitestCompat";
 
 function assert(condition: boolean, msg: string) {
   if (!condition) {
     console.error(`❌ FAIL: ${msg}`);
-    process.exit(1);
+    throw new Error(msg);
   } else {
     console.log(`✅ PASS: ${msg}`);
   }
 }
 
+registerSuite("Системные промпты ИИ-аналитика (propDeskAiPrompt)", () => {
 console.log("=== RUNNING SENIOR PROP TRADER & PROMPT TESTS ===");
 
 const testDate = new Date("2026-11-10T12:00:00Z"); // Winter season
@@ -105,3 +107,4 @@ const schedule = getSessionSchedule(testDate);
 }
 
 console.log("🎉 ALL SENIOR PROP TRADER & PROMPT TESTS PASSED SUCCESSFULLY!");
+});

@@ -44,6 +44,7 @@ import { UserAccountItem } from "./UnifiedStationSettings";
 import { detectMarketRangeMode, auditSingleGexLevel } from "../lib/pineSuperIndicatorEngine";
 import { formatGexLevelLabel, getLevelRole } from "../lib/gexLabels";
 import { getSessionSchedule, SessionSchedule } from "../lib/marketSessions";
+import { getAuthHeaders, getStoredJwtToken } from "../lib/apiClient";
 
 export const AI_AUTONOMOUS_ENABLED = false;
 
@@ -638,8 +639,9 @@ export const AutonomousAiAnalystPanel: React.FC<AutonomousAiAnalystPanelProps> =
   // Automatically sync providerSettings with server unified station settings
   useEffect(() => {
     const syncUnifiedSettings = async () => {
+      if (!getStoredJwtToken()) return;
       try {
-        const res = await fetch(`/api/settings/unified?t=${Date.now()}`, { cache: "no-store" });
+        const res = await fetch(`/api/settings/unified?t=${Date.now()}`, { cache: "no-store", headers: getAuthHeaders() });
         if (res.ok) {
           const data = await res.json();
           const serverAi = data?.settings?.ai || data?.ai;
@@ -868,7 +870,7 @@ export const AutonomousAiAnalystPanel: React.FC<AutonomousAiAnalystPanelProps> =
 
       const res = await fetch(`/api/ai-provider/test?t=${Date.now()}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(),
         cache: "no-store",
         body: JSON.stringify({
           provider: prov,
@@ -912,7 +914,7 @@ export const AutonomousAiAnalystPanel: React.FC<AutonomousAiAnalystPanelProps> =
       if (onRefreshNews) {
         await onRefreshNews();
       } else {
-        const res = await fetch(`/api/market/news/refresh?t=${Date.now()}`, { method: "POST", cache: "no-store" });
+        const res = await fetch(`/api/market/news/refresh?t=${Date.now()}`, { method: "POST", headers: getAuthHeaders(), cache: "no-store" });
         if (res.ok) {
           const data = await res.json();
           if (data.news && Array.isArray(data.news)) {
@@ -988,25 +990,27 @@ export const AutonomousAiAnalystPanel: React.FC<AutonomousAiAnalystPanelProps> =
     } catch {}
 
     // Synchronize with server-side repository
-    fetch(`/api/ai-analyst/history?username=${encodeURIComponent(activeUsername)}&t=${Date.now()}`, { cache: "no-store" })
-      .then(res => res.ok ? res.json() : null)
-      .then(data => {
-        if (data && data.success && Array.isArray(data.messages) && data.messages.length > 0) {
-          setAllUserMessages(prev => {
-            const existingIds = new Set(prev.map(m => m.id));
-            const newOnes = data.messages.filter((m: any) => !existingIds.has(m.id));
-            if (newOnes.length > 0) {
-              const merged = [...prev, ...newOnes].sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
-              try {
-                localStorage.setItem(masterHistoryKey, JSON.stringify(merged));
-              } catch {}
-              return merged;
-            }
-            return prev;
-          });
-        }
-      })
-      .catch(() => {});
+    if (getStoredJwtToken()) {
+      fetch(`/api/ai-analyst/history?username=${encodeURIComponent(activeUsername)}&t=${Date.now()}`, { cache: "no-store", headers: getAuthHeaders() })
+        .then(res => res.ok ? res.json() : null)
+        .then(data => {
+          if (data && data.success && Array.isArray(data.messages) && data.messages.length > 0) {
+            setAllUserMessages(prev => {
+              const existingIds = new Set(prev.map(m => m.id));
+              const newOnes = data.messages.filter((m: any) => !existingIds.has(m.id));
+              if (newOnes.length > 0) {
+                const merged = [...prev, ...newOnes].sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+                try {
+                  localStorage.setItem(masterHistoryKey, JSON.stringify(merged));
+                } catch {}
+                return merged;
+              }
+              return prev;
+            });
+          }
+        })
+        .catch(() => {});
+    }
   }, [activeUsername]);
 
   // Save changes to localStorage per user and asset, and sync new messages to master history
@@ -1045,16 +1049,18 @@ export const AutonomousAiAnalystPanel: React.FC<AutonomousAiAnalystPanelProps> =
       });
 
       // Background persist to server
-      fetch(`/api/ai-analyst/history?t=${Date.now()}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        cache: "no-store",
-        body: JSON.stringify({
-          username: activeUsername,
-          message: enrichedMsg,
-          ticker: activeAsset
-        })
-      }).catch(() => {});
+      if (getStoredJwtToken()) {
+        fetch(`/api/ai-analyst/history?t=${Date.now()}`, {
+          method: "POST",
+          headers: getAuthHeaders(),
+          cache: "no-store",
+          body: JSON.stringify({
+            username: activeUsername,
+            message: enrichedMsg,
+            ticker: activeAsset
+          })
+        }).catch(() => {});
+      }
     }
   }, [activeUsername, activeAsset]);
 
@@ -1098,16 +1104,18 @@ export const AutonomousAiAnalystPanel: React.FC<AutonomousAiAnalystPanelProps> =
     });
 
     // Background persist to server
-    fetch(`/api/ai-analyst/history?t=${Date.now()}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      cache: "no-store",
-      body: JSON.stringify({
-        username: activeUsername,
-        message: enrichedMsg,
-        ticker: activeAsset
-      })
-    }).catch(() => {});
+    if (getStoredJwtToken()) {
+      fetch(`/api/ai-analyst/history?t=${Date.now()}`, {
+        method: "POST",
+        headers: getAuthHeaders(),
+        cache: "no-store",
+        body: JSON.stringify({
+          username: activeUsername,
+          message: enrichedMsg,
+          ticker: activeAsset
+        })
+      }).catch(() => {});
+    }
   }, [activeUsername, activeAsset]);
 
   // Handle Clear Chat (Scope: current asset or all history for this user)
@@ -1154,7 +1162,7 @@ export const AutonomousAiAnalystPanel: React.FC<AutonomousAiAnalystPanelProps> =
         // Notify server
         await fetch(`/api/ai-analyst/clear-history?t=${Date.now()}`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: getAuthHeaders(),
           cache: "no-store",
           body: JSON.stringify({
             username: activeUsername,
@@ -1192,7 +1200,7 @@ export const AutonomousAiAnalystPanel: React.FC<AutonomousAiAnalystPanelProps> =
         // Notify server
         await fetch(`/api/ai-analyst/clear-history?t=${Date.now()}`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: getAuthHeaders(),
           cache: "no-store",
           body: JSON.stringify({
             username: activeUsername,
@@ -1916,16 +1924,18 @@ export const AutonomousAiAnalystPanel: React.FC<AutonomousAiAnalystPanelProps> =
       return updated;
     });
 
-    fetch(`/api/settings/unified?t=${Date.now()}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      cache: "no-store",
-      body: JSON.stringify({
-        ai: {
-          activeProvider: newProv
-        }
-      })
-    }).catch(() => {});
+    if (getStoredJwtToken()) {
+      fetch(`/api/settings/unified?t=${Date.now()}`, {
+        method: "POST",
+        headers: getAuthHeaders(),
+        cache: "no-store",
+        body: JSON.stringify({
+          ai: {
+            activeProvider: newProv
+          }
+        })
+      }).catch(() => {});
+    }
 
     try {
       window.dispatchEvent(new CustomEvent("station_settings_updated"));
@@ -1944,13 +1954,9 @@ export const AutonomousAiAnalystPanel: React.FC<AutonomousAiAnalystPanelProps> =
     setIsSendingTg(true);
     setTgStatusMsg(null);
     try {
-      const authToken = typeof window !== "undefined" ? localStorage.getItem("quantex_auth_token") : null;
       const res = await fetch(`/api/ai-analyst/send-telegram?t=${Date.now()}`, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {})
-        },
+        headers: getAuthHeaders(),
         cache: "no-store",
         body: JSON.stringify({
           source: "manual_button",
@@ -2373,7 +2379,7 @@ export const AutonomousAiAnalystPanel: React.FC<AutonomousAiAnalystPanelProps> =
                       } catch {}
                       fetch(`/api/settings/unified?t=${Date.now()}`, {
                         method: "POST",
-                        headers: { "Content-Type": "application/json" },
+                        headers: getAuthHeaders(),
                         cache: "no-store",
                         body: JSON.stringify({ ai: { deepSeekApiKey: val, activeProvider: "deepseek" } })
                       }).catch(() => {});
@@ -2423,7 +2429,7 @@ export const AutonomousAiAnalystPanel: React.FC<AutonomousAiAnalystPanelProps> =
                       } catch {}
                       fetch(`/api/settings/unified?t=${Date.now()}`, {
                         method: "POST",
-                        headers: { "Content-Type": "application/json" },
+                        headers: getAuthHeaders(),
                         cache: "no-store",
                         body: JSON.stringify({ ai: { geminiApiKey: val, activeProvider: "gemini" } })
                       }).catch(() => {});
@@ -2483,7 +2489,7 @@ export const AutonomousAiAnalystPanel: React.FC<AutonomousAiAnalystPanelProps> =
                       } catch {}
                       fetch(`/api/settings/unified?t=${Date.now()}`, {
                         method: "POST",
-                        headers: { "Content-Type": "application/json" },
+                        headers: getAuthHeaders(),
                         cache: "no-store",
                         body: JSON.stringify({
                           ai: {

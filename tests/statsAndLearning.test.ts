@@ -22,6 +22,7 @@ import {
   deleteForecastRecord,
   deleteLearnedRule
 } from "../server/aiLearningEngine.js";
+import { registerSuite } from "./helpers/vitestCompat";
 
 const DATA_DIR = path.resolve(process.cwd(), "data");
 const INDICATOR_FILE = path.join(DATA_DIR, "indicator-setups-history.json");
@@ -127,17 +128,30 @@ async function runTests() {
     assert.equal(counterSetup.status, "PENDING", "Свеча ДО создания сетапа не должна вызывать ложный стоп/тейк");
     deleteIndicatorSetup(counterSetup.id);
 
-    // Активируем вход setup1 и setup2
+    // Активируем вход setup1 и setup2 закрытым баром после createdTimestamp (скаляр high/low без bars больше не закрывает сделки)
+    const baseTs = Math.max(setup1.createdTimestamp, setup2.createdTimestamp) + 60_000;
     evaluateIndicatorSetups({
-      TESTGOLD: { currentPrice: 3860.0, high: 3862.0, low: 3859.0 },
-      TESTBTC: { currentPrice: 3880.0, high: 3882.0, low: 3878.0 }
+      TESTGOLD: {
+        currentPrice: 3860.0,
+        bars: [{ timeMs: baseTs, high: 3862.0, low: 3859.0, isClosed: true }]
+      },
+      TESTBTC: {
+        currentPrice: 3880.0,
+        bars: [{ timeMs: baseTs, high: 3882.0, low: 3878.0, isClosed: true }]
+      }
     });
 
-    // Затем setup1 достигает TP1 -> WIN_TP1; setup2 срывает SL -> LOSS_SL
+    // Затем setup1 достигает TP1 -> WIN_TP1; setup2 срывает SL -> LOSS_SL на следующем закрытом баре
     resetUnifiedLayerWeights();
     const evalRes = evaluateIndicatorSetups({
-      TESTGOLD: { currentPrice: 3875.5, high: 3876.0, low: 3861.0 },
-      TESTBTC: { currentPrice: 3891.0, high: 3892.0, low: 3879.0 }
+      TESTGOLD: {
+        currentPrice: 3875.5,
+        bars: [{ timeMs: baseTs + 60_000, high: 3876.0, low: 3861.0, isClosed: true }]
+      },
+      TESTBTC: {
+        currentPrice: 3891.0,
+        bars: [{ timeMs: baseTs + 60_000, high: 3892.0, low: 3879.0, isClosed: true }]
+      }
     });
     assert.equal(evalRes.wins >= 1, true, "Setup 1 должен закрыться в WIN_TP1");
     assert.equal(evalRes.losses >= 1, true, "Setup 2 должен закрыться в LOSS_SL");
@@ -149,6 +163,8 @@ async function runTests() {
     assert.equal(weightsReport.totalTrades, 7, "L1,L2,L3,L5 (4 WIN) + L1,L4,L6 (3 LOSS) = 7 layer events");
     const weightSum = Object.values(getUnifiedLayerWeights()).reduce((s, v) => s + v, 0);
     assert.ok(Math.abs(weightSum - 1.0) <= 0.02, `Сумма весов UFE должна быть ~1.0 (got ${weightSum})`);
+    // При n < 30 на слой веса должны оставаться замороженными на базовых значениях
+    assert.equal(weightsReport.stats.L1.weightFrozen, true, "При n < 30 вес слоя L1 заморожен");
     // Проверим, что recentHistory записан на диск и перечитывается при loadUnifiedLayerWeights()
     const rawWeightsOnDisk = JSON.parse(fs.readFileSync(WEIGHTS_FILE, "utf-8"));
     assert.equal(Array.isArray(rawWeightsOnDisk.recentHistory) && rawWeightsOnDisk.recentHistory.length === 7, true, "recentHistory должен сохраняться на диск");
@@ -205,9 +221,22 @@ async function runTests() {
     });
     createdForecastIds.push(aiFcLoss.id);
 
+    const aiBarTs = Math.max(aiFcWin.createdTimestamp, aiFcLoss.createdTimestamp) + 60_000;
     const aiEval = evaluateForecastOutcomes({
-      TESTAIWIN: { currentPrice: 3876, high: 3877, low: 3859 },
-      TESTAILOSS: { currentPrice: 3875, high: 3876, low: 3858 }
+      TESTAIWIN: {
+        currentPrice: 3876,
+        bars: [
+          { timeMs: aiBarTs, high: 3862, low: 3859, isClosed: true },
+          { timeMs: aiBarTs + 60_000, high: 3877, low: 3861, isClosed: true }
+        ]
+      },
+      TESTAILOSS: {
+        currentPrice: 3875,
+        bars: [
+          { timeMs: aiBarTs, high: 3862, low: 3858, isClosed: true },
+          { timeMs: aiBarTs + 60_000, high: 3876, low: 3861, isClosed: true }
+        ]
+      }
     });
     assert.equal(aiEval.wins >= 1, true, "AI WIN должен зафиксироваться");
     assert.equal(aiEval.losses >= 1, true, "AI LOSS должен зафиксироваться");
@@ -240,7 +269,4 @@ async function runTests() {
   console.log("=== [QUANTEX] ВСЕ ТЕСТЫ СТАТИСТИКИ И САМООБУЧЕНИЯ ПРОЙДЕНЫ УСПЕШНО! ===");
 }
 
-runTests().catch((err) => {
-  console.error("❌ TEST FAILED:", err);
-  process.exit(1);
-});
+registerSuite("Статистика индикатора и самообучение ИИ (statsAndLearning)", runTests);
