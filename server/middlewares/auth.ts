@@ -4,12 +4,16 @@ import jwt from "jsonwebtoken";
 import bcrypt from "bcryptjs";
 import { getJwtSecret } from "../services/secretsService";
 
+export const SESSION_TTL_SECONDS = 12 * 60 * 60; // 43200s = 12h
+
 export interface AuthenticatedUserPayload {
   id: string;
   username: string;
   role: "admin" | "user";
   allowedTabs: string[];
   tokenType?: "session" | "stream";
+  jti?: string;
+  issuedAtMs?: number;
 }
 
 declare global {
@@ -18,6 +22,31 @@ declare global {
       user?: AuthenticatedUserPayload;
     }
   }
+}
+
+const revokedJtiMap = new Map<string, number>(); // jti -> expiresAtMs
+const revokedBeforeByUser = new Map<string, number>(); // lower(username) -> epochMs
+
+function pruneRevokedJtis(now = Date.now()) {
+  if (revokedJtiMap.size <= 500) return;
+  for (const [jti, expMs] of revokedJtiMap.entries()) {
+    if (expMs <= now) {
+      revokedJtiMap.delete(jti);
+    }
+  }
+}
+
+export function clearAuthRevocationsForTest(): void {
+  revokedJtiMap.clear();
+  revokedBeforeByUser.clear();
+}
+
+export function safeSecretEquals(provided?: string | null, expected?: string | null): boolean {
+  if (typeof provided !== "string" || typeof expected !== "string") return false;
+  if (!provided || !expected) return false;
+  const a = crypto.createHash("sha256").update(provided, "utf8").digest();
+  const b = crypto.createHash("sha256").update(expected, "utf8").digest();
+  return crypto.timingSafeEqual(a, b);
 }
 
 export function isBcryptHash(value?: string | null): boolean {
@@ -38,9 +67,7 @@ export function hashPasswordSync(plainText: string): string {
  */
 export function safeLegacyPasswordMatch(plainText: string, legacyStored: string): boolean {
   if (!plainText || !legacyStored || isBcryptHash(legacyStored)) return false;
-  const a = crypto.createHash("sha256").update(plainText, "utf8").digest();
-  const b = crypto.createHash("sha256").update(legacyStored, "utf8").digest();
-  return crypto.timingSafeEqual(a, b);
+  return safeSecretEquals(plainText, legacyStored);
 }
 
 /**
@@ -62,21 +89,85 @@ export async function comparePassword(plainText: string, bcryptHash: string): Pr
 }
 
 /**
- * Issues a signed session JWT token valid for 7 days
+ * Issues a signed session JWT token valid for 12 hours with unique jti
  */
 export function signJwtToken(user: AuthenticatedUserPayload): string {
   const secret = getJwtSecret();
+  const jti = crypto.randomUUID();
+  const issuedAtMs = Date.now();
   return jwt.sign(
     {
       id: user.id,
       username: user.username,
       role: user.role,
       allowedTabs: user.allowedTabs,
-      tokenType: "session"
+      tokenType: "session",
+      jti,
+      issuedAtMs
     },
     secret,
-    { expiresIn: "7d" }
+    { expiresIn: SESSION_TTL_SECONDS }
   );
+}
+
+/**
+ * Revokes an explicit JWT by its jti (used on logout)
+ */
+export function revokeJwtToken(token?: string | null): boolean {
+  if (!token || typeof token !== "string") return false;
+  try {
+    const secret = getJwtSecret();
+    const decoded = jwt.verify(token, secret) as AuthenticatedUserPayload & { exp?: number };
+    const jti = typeof decoded.jti === "string" && decoded.jti ? decoded.jti : null;
+    const expMs = typeof decoded.exp === "number" ? decoded.exp * 1000 : Date.now() + SESSION_TTL_SECONDS * 1000;
+    if (jti) {
+      pruneRevokedJtis();
+      revokedJtiMap.set(jti, expMs);
+      return true;
+    }
+    // Fallback for legacy token without jti: hash token string
+    const fallbackKey = `tok:${crypto.createHash("sha256").update(token, "utf8").digest("hex")}`;
+    pruneRevokedJtis();
+    revokedJtiMap.set(fallbackKey, expMs);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Revokes all session tokens issued before now for the specified user (e.g. password change)
+ */
+export function revokeUserTokens(username?: string | null): void {
+  if (!username || typeof username !== "string") return;
+  const clean = username.trim().toLowerCase();
+  if (!clean) return;
+  revokedBeforeByUser.set(clean, Date.now());
+}
+
+function isTokenRevoked(
+  token: string,
+  decoded: AuthenticatedUserPayload & { exp?: number; iat?: number }
+): boolean {
+  const now = Date.now();
+  if (decoded.jti) {
+    const expMs = revokedJtiMap.get(decoded.jti);
+    if (expMs !== undefined && expMs > now) return true;
+  }
+  const tokHashKey = `tok:${crypto.createHash("sha256").update(token, "utf8").digest("hex")}`;
+  const tokExp = revokedJtiMap.get(tokHashKey);
+  if (tokExp !== undefined && tokExp > now) return true;
+
+  const userKey = String(decoded.username || "").trim().toLowerCase();
+  const revokedBefore = revokedBeforeByUser.get(userKey);
+  if (revokedBefore !== undefined) {
+    const tokenIssuedMs =
+      typeof decoded.issuedAtMs === "number" && Number.isFinite(decoded.issuedAtMs)
+        ? decoded.issuedAtMs
+        : (decoded.iat || 0) * 1000;
+    if (tokenIssuedMs <= revokedBefore) return true;
+  }
+  return false;
 }
 
 /**
@@ -90,7 +181,9 @@ export function signStreamJwtToken(user: AuthenticatedUserPayload): string {
       username: user.username,
       role: user.role,
       allowedTabs: user.allowedTabs,
-      tokenType: "stream"
+      tokenType: "stream",
+      jti: crypto.randomUUID(),
+      issuedAtMs: Date.now()
     },
     secret,
     { expiresIn: "60s" }
@@ -140,7 +233,6 @@ function isPublicReadOnlyRoute(req: Request, fullPath: string): boolean {
     fullPath === "/api/gold/dual-market" ||
     fullPath === "/api/gold/locked-setup" ||
     fullPath === "/api/gold/standalone-chart-svg" ||
-    fullPath === "/api/journal/trades" ||
     fullPath === "/api/ai/forecast/journal" ||
     fullPath === "/api/ai/forecast/stats" ||
     fullPath === "/api/ai-learning/stats" ||
@@ -171,14 +263,14 @@ export function authenticateJwt(req: Request, res: Response, next: NextFunction)
     return next();
   }
 
-  // External TradingView webhook uses WEBHOOK_SECRET (if configured in env) or JWT
+  // External TradingView webhook uses WEBHOOK_SECRET (if configured in env, constant-time compare) or JWT
   if (fullPath === "/api/webhook/tradingview" && req.method === "POST") {
     const expectedSecret = (process.env.WEBHOOK_SECRET || "").trim();
     const providedWebhookToken =
       (req.headers["x-webhook-token"] as string) ||
       (req.query.token as string) ||
       (req.body && typeof req.body === "object" ? req.body.token : undefined);
-    if (expectedSecret && expectedSecret.length >= 8 && providedWebhookToken === expectedSecret) {
+    if (expectedSecret && expectedSecret.length >= 8 && safeSecretEquals(providedWebhookToken, expectedSecret)) {
       req.user = {
         id: "webhook-relay",
         username: "tradingview-webhook",
@@ -240,12 +332,25 @@ export function authenticateJwt(req: Request, res: Response, next: NextFunction)
         });
       }
 
+      if (isTokenRevoked(token, decoded)) {
+        if (isPublicGet || isLoginPost) {
+          return next();
+        }
+        return res.status(401).json({
+          success: false,
+          error: "Сессия завершена или отозвана. Войдите снова.",
+          code: "AUTH_TOKEN_REVOKED"
+        });
+      }
+
       req.user = {
         id: decoded.id,
         username: decoded.username,
         role: decoded.role,
         allowedTabs: Array.isArray(decoded.allowedTabs) ? decoded.allowedTabs : [],
-        tokenType: decoded.tokenType
+        tokenType: decoded.tokenType,
+        jti: decoded.jti,
+        issuedAtMs: decoded.issuedAtMs
       };
       return next();
     } catch {

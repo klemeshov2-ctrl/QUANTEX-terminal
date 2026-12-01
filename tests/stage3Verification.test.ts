@@ -81,8 +81,8 @@ function run() {
   {
     let longCount = 0;
     let shortCount = 0;
-    const windowSize = 90;
-    const step = 6;
+    const windowSize = 200;
+    const step = 1;
 
     for (let seed = 1; seed <= 50; seed++) {
       const stream = generateSyntheticCandles({
@@ -92,24 +92,39 @@ function run() {
         startTimeMs: baseTime,
         intervalMs: 900_000,
         drift: 0,
-        volatility: 0.0032,
-        baseVolume: 1000
+        volatility: 0.0028,
+        baseVolume: 1200
       });
 
       for (let end = windowSize; end <= stream.length; end += step) {
         const win = stream.slice(end - windowSize, end);
         const nowMs = win[win.length - 1].time;
         const winSched = getSessionSchedule(new Date(nowMs));
+        const last25 = win.slice(-25);
+        const hi25 = Math.max(...last25.map(x => x.high));
+        const lo25 = Math.min(...last25.map(x => x.low));
+        const mid25 = (hi25 + lo25) / 2;
+        const halfSpan = (hi25 - lo25) / 2;
+        const offset = Math.max(4, 0.65 * halfSpan);
+        const symGex = {
+          spotPrice: win[win.length - 1].close,
+          putWall: Number((mid25 - offset).toFixed(2)),
+          callWall: Number((mid25 + offset).toFixed(2)),
+          gammaFlip: mid25,
+          regime: "+GAMMA"
+        };
         const res = computeUnifiedForecast({
           candles: win,
           schedule: winSched,
           symbol: "XAUUSD",
           timeframe: "15m",
           currentPrice: win[win.length - 1].close,
-          gexReport: null,
-          adr: { available: true, adr14: 45, todayRange: 10, usedPct: 22 },
+          gexReport: symGex,
+          adr: { available: true, adr14: 60, todayRange: 20, usedPct: 33.3 },
           now: nowMs,
+          economicEvents: [],
           skipStateTracking: true,
+          lastBarClosed: true,
           cacheScope: `s3_rw_${seed}_${end}`
         });
         if (res.direction === "LONG" && (res.permission.state === "TRADEABLE" || res.permission.state === "CONDITIONAL")) {

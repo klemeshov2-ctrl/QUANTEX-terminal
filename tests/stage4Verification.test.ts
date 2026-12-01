@@ -362,8 +362,74 @@ async function runStage4Tests() {
     }
   }
 
+  // 7. 8.10: Индивидуальная экспирация страйков tYears в computeZeroGammaFlipWithMeta
+  {
+    const spot = 4000;
+    const sigma = 0.22;
+    // Ближний пут (2 DTE) vs дальний колл (45 DTE): при одном и том же OI гамма ближнего страйка гораздо выше ->
+    // Zero-Gamma Flip заметно смещается относительно расчёта с единым горизонтом 7/365.
+    const multiExpiryStrikes: GexStrikeData[] = [
+      {
+        strike: 3940,
+        callOi: 0,
+        putOi: 4000,
+        totalOi: 4000,
+        callVolume: 0,
+        putVolume: 0,
+        callGex: 0,
+        putGex: -8,
+        netGex: -8,
+        iv: sigma,
+        tYears: 2 / 365,
+        dte: 2
+      },
+      {
+        strike: 4060,
+        callOi: 4000,
+        putOi: 0,
+        totalOi: 4000,
+        callVolume: 0,
+        putVolume: 0,
+        callGex: 4,
+        putGex: 0,
+        netGex: 4,
+        iv: sigma,
+        tYears: 45 / 365,
+        dte: 45
+      }
+    ];
+
+    const perStrikeRes = computeZeroGammaFlipWithMeta(multiExpiryStrikes, spot, 5, 1, undefined, undefined, {
+      tYears: 7 / 365,
+      dealerSignModel: "standard",
+      isFutures: false,
+      rate: 0
+    });
+    assert.equal(perStrikeRes.flipMethod, "spot-sweep");
+    assert.equal(perStrikeRes.tYearsApproximation, "per-strike");
+
+    const uniformStrikes = multiExpiryStrikes.map(({ tYears: _t, dte: _d, ...rest }) => rest);
+    const uniformRes = computeZeroGammaFlipWithMeta(uniformStrikes, spot, 5, 1, undefined, undefined, {
+      tYears: 7 / 365,
+      dealerSignModel: "standard",
+      isFutures: false,
+      rate: 0
+    });
+    assert.equal(uniformRes.flipMethod, "spot-sweep");
+    assert.equal(uniformRes.tYearsApproximation, "uniform-horizon");
+    assert.ok(
+      Math.abs(perStrikeRes.gammaFlip - uniformRes.gammaFlip) >= 1,
+      `Ожидалось заметное различие gammaFlip при разных tYears (${perStrikeRes.gammaFlip}) против uniform (${uniformRes.gammaFlip})`
+    );
+
+    console.log(
+      `✅ [PASS] 7. 8.10 tYears: per-strike flip=${perStrikeRes.gammaFlip} vs uniform=${uniformRes.gammaFlip}`
+    );
+    passed++;
+  }
+
   console.log(`\n═══════════════════════════════════════════════════════════════════`);
-  console.log(`🎉 STAGE 4 VERIFICATION: ${passed}/6 TESTS PASSED`);
+  console.log(`🎉 STAGE 4 VERIFICATION: ${passed}/7 TESTS PASSED`);
   console.log(`═══════════════════════════════════════════════════════════════════`);
 }
 

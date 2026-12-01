@@ -1,11 +1,11 @@
-import { normCdf } from "./indicators";
+import { atrWilderSeries, normCdf } from "./indicators";
 import type { GexQuality } from "./unifiedForecastEngine";
 
 /**
  * Конфигурация модели времени касания уровней и конуса волатильности на графике.
  */
 export const ZIGZAG_TIMING_CONFIG = {
-  /** Делитель ATR -> приближённая σ одного бара (ATR / 1.25) */
+  /** Фолбэк-делитель ATR -> σ одного бара (используется только если история < 21 свечи) */
   atrToSigmaDivisor: 1.25,
   /** Минимальное число баров до узла схемы сценария */
   minBars: 2,
@@ -15,9 +15,34 @@ export const ZIGZAG_TIMING_CONFIG = {
   coneHorizonBars: 20,
   /** Множители σ для границ конуса */
   coneSigmas: [1, 2] as const,
-  /** Минимальный объём выборки для показа исторической калиброванной частоты */
+  /** Минимальный объём выборки для показа исторической частоты */
   minCalibrationSample: 30
 } as const;
+
+export const EMPIRICAL_TOUCH_DISTANCES_ATR = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0] as const;
+
+export interface TouchCandleLike {
+  close: number;
+  high: number;
+  low: number;
+}
+
+export interface EmpiricalTouchBucket {
+  distanceAtr: number;
+  upFrequency: number | null;
+  upHits: number;
+  downFrequency: number | null;
+  downHits: number;
+  sampleSize: number;
+}
+
+export interface EmpiricalTouchTable {
+  horizonBars: number;
+  lookbackBars: number;
+  atrToSigma: number;
+  buckets: EmpiricalTouchBucket[];
+  computedAt: number;
+}
 
 export interface VolatilityConePoint {
   step: number;
@@ -54,18 +79,222 @@ export interface SigmaBarParams {
   tfSec: number;
   impliedVolPct?: number | null;
   gexQuality?: GexQuality | string | null;
+  /** Эмпирическое отношение ATR / σ_close-to-close по данным (8.6 г) */
+  atrToSigma?: number | null;
+}
+
+/**
+ * 8.6 (г): Эмпирическая оценка отношения ATR / σ по стандартному отклонению приращений close-to-close.
+ * При недостатке баров (< 21) возвращает фолбэк ZIGZAG_TIMING_CONFIG.atrToSigmaDivisor (1.25).
+ */
+export function computeEmpiricalAtrToSigma(
+  candles: TouchCandleLike[],
+  options?: { atr?: number; atrPeriod?: number; lookbackBars?: number }
+): number {
+  const atrPeriod = options?.atrPeriod ?? 14;
+  const lookbackBars = options?.lookbackBars ?? 500;
+  if (!Array.isArray(candles) || candles.length < Math.max(21, atrPeriod + 2)) {
+    return ZIGZAG_TIMING_CONFIG.atrToSigmaDivisor;
+  }
+
+  const slice = candles.length > lookbackBars ? candles.slice(-lookbackBars) : candles;
+  const deltas: number[] = [];
+  for (let i = 1; i < slice.length; i++) {
+    const prev = slice[i - 1];
+    const cur = slice[i];
+    if (prev && cur && Number.isFinite(prev.close) && Number.isFinite(cur.close)) {
+      deltas.push(cur.close - prev.close);
+    }
+  }
+  if (deltas.length < 20) return ZIGZAG_TIMING_CONFIG.atrToSigmaDivisor;
+
+  const mean = deltas.reduce((s, d) => s + d, 0) / deltas.length;
+  const variance = deltas.reduce((s, d) => s + (d - mean) ** 2, 0) / (deltas.length - 1);
+  const sigmaClose = Math.sqrt(Math.max(0, variance));
+  if (!(sigmaClose > 0) || !Number.isFinite(sigmaClose)) {
+    return ZIGZAG_TIMING_CONFIG.atrToSigmaDivisor;
+  }
+
+  let atrVal = options?.atr;
+  if (!(typeof atrVal === "number" && Number.isFinite(atrVal) && atrVal > 0)) {
+    const atrSeries = atrWilderSeries(slice, atrPeriod);
+    atrVal = atrSeries[atrSeries.length - 1];
+  }
+  if (!Number.isFinite(atrVal) || !(atrVal! > 0)) {
+    return ZIGZAG_TIMING_CONFIG.atrToSigmaDivisor;
+  }
+
+  const ratio = atrVal! / sigmaClose;
+  if (!Number.isFinite(ratio) || ratio <= 0) return ZIGZAG_TIMING_CONFIG.atrToSigmaDivisor;
+  return Number(Math.max(0.5, Math.min(3.5, ratio)).toFixed(4));
+}
+
+/**
+ * 8.6 (а): Эмпирическая таблица частот касания уровней на расстоянии d ∈ {0.5..4.0} ATR
+ * за горизонт N баров отдельно вверх (high >= close + d·ATR) и вниз (low <= close - d·ATR).
+ */
+export function computeEmpiricalTouchTable(
+  candles: TouchCandleLike[],
+  options?: {
+    horizonBars?: number;
+    lookbackBars?: number;
+    distancesAtr?: readonly number[];
+    atrPeriod?: number;
+    atrToSigma?: number;
+  }
+): EmpiricalTouchTable | null {
+  const horizonBars = Math.max(1, Math.round(options?.horizonBars ?? ZIGZAG_TIMING_CONFIG.coneHorizonBars));
+  const lookbackBars = Math.max(50, Math.round(options?.lookbackBars ?? 600));
+  const atrPeriod = options?.atrPeriod ?? 14;
+  const distances = options?.distancesAtr ?? EMPIRICAL_TOUCH_DISTANCES_ATR;
+
+  if (!Array.isArray(candles) || candles.length < atrPeriod + horizonBars + 2) {
+    return null;
+  }
+
+  const relevant = candles.length > lookbackBars + atrPeriod + horizonBars
+    ? candles.slice(-(lookbackBars + atrPeriod + horizonBars))
+    : candles;
+
+  const atrSeries = atrWilderSeries(relevant, atrPeriod);
+  const endOrigin = relevant.length - 1 - horizonBars;
+  const startOrigin = Math.max(atrPeriod, endOrigin - lookbackBars + 1);
+  if (endOrigin < startOrigin) return null;
+
+  const upHits = new Array<number>(distances.length).fill(0);
+  const downHits = new Array<number>(distances.length).fill(0);
+  let sampleSize = 0;
+
+  for (let i = startOrigin; i <= endOrigin; i++) {
+    const atrVal = atrSeries[i];
+    const originClose = relevant[i]?.close;
+    if (!Number.isFinite(atrVal) || !(atrVal > 0) || !Number.isFinite(originClose)) continue;
+
+    let maxHigh = -Infinity;
+    let minLow = Infinity;
+    for (let j = i + 1; j <= i + horizonBars; j++) {
+      const b = relevant[j];
+      if (!b) continue;
+      if (Number.isFinite(b.high) && b.high > maxHigh) maxHigh = b.high;
+      if (Number.isFinite(b.low) && b.low < minLow) minLow = b.low;
+    }
+    if (!Number.isFinite(maxHigh) || !Number.isFinite(minLow)) continue;
+
+    sampleSize += 1;
+    const upDist = maxHigh - originClose;
+    const downDist = originClose - minLow;
+    for (let b = 0; b < distances.length; b++) {
+      const thresh = distances[b] * atrVal;
+      if (upDist >= thresh) upHits[b] += 1;
+      if (downDist >= thresh) downHits[b] += 1;
+    }
+  }
+
+  if (sampleSize === 0) return null;
+
+  const buckets: EmpiricalTouchBucket[] = distances.map((d, b) => ({
+    distanceAtr: d,
+    upFrequency: Number((upHits[b] / sampleSize).toFixed(4)),
+    upHits: upHits[b],
+    downFrequency: Number((downHits[b] / sampleSize).toFixed(4)),
+    downHits: downHits[b],
+    sampleSize
+  }));
+
+  const atrToSigma =
+    typeof options?.atrToSigma === "number" && Number.isFinite(options.atrToSigma) && options.atrToSigma > 0
+      ? options.atrToSigma
+      : computeEmpiricalAtrToSigma(relevant, { atrPeriod, lookbackBars });
+
+  return {
+    horizonBars,
+    lookbackBars: relevant.length,
+    atrToSigma,
+    buckets,
+    computedAt: Date.now()
+  };
+}
+
+/**
+ * Линейная интерполяция эмпирической вероятности касания из таблицы по расстоянию в ATR и направлению (UP / DOWN).
+ * Возвращает null, если выборка < minCalibrationSample (30) или расстояние > max bucket + 0.25 ATR.
+ */
+export function lookupEmpiricalTouchProbability(
+  table: EmpiricalTouchTable | null | undefined,
+  distanceAtr: number,
+  direction: "UP" | "DOWN"
+): { frequencyPct: number; probability: number; sampleSize: number } | null {
+  if (
+    !table ||
+    !Array.isArray(table.buckets) ||
+    table.buckets.length === 0 ||
+    !Number.isFinite(distanceAtr) ||
+    distanceAtr < 0
+  ) {
+    return null;
+  }
+
+  const valid = table.buckets
+    .filter(
+      b =>
+        b &&
+        b.sampleSize >= ZIGZAG_TIMING_CONFIG.minCalibrationSample &&
+        (direction === "UP" ? b.upFrequency !== null : b.downFrequency !== null)
+    )
+    .sort((a, b) => a.distanceAtr - b.distanceAtr);
+
+  if (valid.length === 0) return null;
+
+  const getFreq = (b: EmpiricalTouchBucket) =>
+    direction === "UP" ? (b.upFrequency as number) : (b.downFrequency as number);
+
+  if (distanceAtr > valid[valid.length - 1].distanceAtr + 0.25) {
+    return null;
+  }
+
+  let prob: number;
+  let sampleSize = valid[0].sampleSize;
+
+  if (distanceAtr <= valid[0].distanceAtr) {
+    const ratio = valid[0].distanceAtr > 0 ? distanceAtr / valid[0].distanceAtr : 0;
+    prob = 1.0 + ratio * (getFreq(valid[0]) - 1.0);
+    sampleSize = valid[0].sampleSize;
+  } else if (distanceAtr >= valid[valid.length - 1].distanceAtr) {
+    prob = getFreq(valid[valid.length - 1]);
+    sampleSize = valid[valid.length - 1].sampleSize;
+  } else {
+    prob = getFreq(valid[0]);
+    for (let i = 0; i < valid.length - 1; i++) {
+      const b0 = valid[i];
+      const b1 = valid[i + 1];
+      if (distanceAtr >= b0.distanceAtr && distanceAtr <= b1.distanceAtr) {
+        const span = b1.distanceAtr - b0.distanceAtr;
+        const t = span > 0 ? (distanceAtr - b0.distanceAtr) / span : 0;
+        prob = getFreq(b0) + t * (getFreq(b1) - getFreq(b0));
+        sampleSize = Math.min(b0.sampleSize, b1.sampleSize);
+        break;
+      }
+    }
+  }
+
+  const clamped = Math.max(0, Math.min(1, prob));
+  return {
+    probability: clamped,
+    frequencyPct: Number((clamped * 100).toFixed(1)),
+    sampleSize
+  };
 }
 
 /**
  * Оценка стандартного отклонения цены за 1 бар:
  * - если GEX живой ("live") и доступна годовая IV в % -> spot * (IV/100) * sqrt(tfSec / секунд_в_году);
- * - иначе грубая оценка через ATR / 1.25.
+ * - иначе оценка через ATR / empirical(ATR/σ) (фолбэк 1.25).
  */
 export function computeSigmaPerBar(params: SigmaBarParams): {
   sigmaBar: number;
   source: "IV" | "ATR";
 } {
-  const { atr, spot, tfSec, impliedVolPct, gexQuality } = params;
+  const { atr, spot, tfSec, impliedVolPct, gexQuality, atrToSigma } = params;
   const safeTfSec = Number.isFinite(tfSec) && tfSec > 0 ? tfSec : 900;
 
   if (
@@ -89,8 +318,12 @@ export function computeSigmaPerBar(params: SigmaBarParams): {
       : Number.isFinite(spot) && spot > 0
       ? spot * 0.002
       : 1;
+  const divisor =
+    typeof atrToSigma === "number" && Number.isFinite(atrToSigma) && atrToSigma > 0
+      ? atrToSigma
+      : ZIGZAG_TIMING_CONFIG.atrToSigmaDivisor;
   return {
-    sigmaBar: Math.max(1e-6, safeAtr / ZIGZAG_TIMING_CONFIG.atrToSigmaDivisor),
+    sigmaBar: Math.max(1e-6, safeAtr / divisor),
     source: "ATR"
   };
 }
@@ -173,9 +406,8 @@ export function computeVolatilityCone(params: {
 }
 
 /**
- * Оценка вероятности касания уровня на расстоянии d за горизонт N баров
- * по принципу отражения винеровского процесса:
- * P ≈ 2 · (1 − Φ(d / (σ_bar · √N))).
+ * Модельная верхняя оценка вероятности касания уровня на расстоянии d за горизонт N баров:
+ * P ≈ 2 · (1 − Φ(d / (σ_bar · √N))). Используется только при отсутствии эмпирической таблицы.
  */
 export function computeReflectionTouchProbability(
   distance: number,
@@ -244,16 +476,37 @@ export function matchCalibrationBucketFrequency(
 }
 
 /**
- * Подпись вероятности касания уровня:
- * всегда «модельная вероятность: X%» и, при наличии калибровки n>=30, «ист. частота: Y%».
+ * 8.6 (б, в): Подпись вероятности касания уровня на графике:
+ * - При наличии эмпирических данных (n >= 30): «историческая частота X% (n=…)»
+ * - Если эмпирики нет: теоретическое значение с пометкой «модельная верхняя оценка: X%».
  */
 export function formatLevelProbabilityTag(
   modelProb: number,
-  calibrated?: { frequencyPct: number; sampleSize: number } | null
+  empiricalTouch?: { frequencyPct: number; sampleSize: number } | null,
+  calibratedOutcome?: { frequencyPct: number; sampleSize: number } | null
 ): string {
-  const pct = Math.max(0, Math.min(100, Math.round(modelProb * 100)));
-  if (calibrated && Number.isFinite(calibrated.frequencyPct)) {
-    return `модельная вероятность: ${pct}%, ист. частота: ${calibrated.frequencyPct.toFixed(0)}% (n=${calibrated.sampleSize})`;
+  if (
+    empiricalTouch &&
+    Number.isFinite(empiricalTouch.frequencyPct) &&
+    empiricalTouch.sampleSize >= ZIGZAG_TIMING_CONFIG.minCalibrationSample
+  ) {
+    const empStr = `историческая частота ${Math.round(empiricalTouch.frequencyPct)}% (n=${empiricalTouch.sampleSize})`;
+    if (
+      calibratedOutcome &&
+      Number.isFinite(calibratedOutcome.frequencyPct) &&
+      calibratedOutcome.sampleSize >= ZIGZAG_TIMING_CONFIG.minCalibrationSample
+    ) {
+      return `${empStr}, ист. TP1: ${calibratedOutcome.frequencyPct.toFixed(0)}% (n=${calibratedOutcome.sampleSize})`;
+    }
+    return empStr;
   }
-  return `модельная вероятность: ${pct}%`;
+  const pct = Math.max(0, Math.min(100, Math.round(modelProb * 100)));
+  if (
+    calibratedOutcome &&
+    Number.isFinite(calibratedOutcome.frequencyPct) &&
+    calibratedOutcome.sampleSize >= ZIGZAG_TIMING_CONFIG.minCalibrationSample
+  ) {
+    return `модельная верхняя оценка: ${pct}%, ист. частота: ${calibratedOutcome.frequencyPct.toFixed(0)}% (n=${calibratedOutcome.sampleSize})`;
+  }
+  return `модельная верхняя оценка: ${pct}%`;
 }

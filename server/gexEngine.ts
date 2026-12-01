@@ -47,6 +47,9 @@ export interface GexStrikeData {
   callVolume: number;
   putVolume: number;
   iv: number;         // Implied Volatility (0.0 - 1.5)
+  tYears?: number;               // Индивидуальная экспирация (годы) по данному страйку
+  dte?: number;                  // Дни до экспирации по страйку
+  expirationTimestamp?: number;  // Unix timestamp экспирации
 }
 
 export type ExpiryHorizon = "DAY" | "WEEK" | "MONTH" | "ALL";
@@ -581,13 +584,17 @@ export function computeZeroGammaFlipWithMeta(
   minBound?: number,
   maxBound?: number,
   options?: ZeroGammaFlipOptions
-): { gammaFlip: number; flipMethod: "spot-sweep" | "strike-crossing" } {
+): {
+  gammaFlip: number;
+  flipMethod: "spot-sweep" | "strike-crossing";
+  tYearsApproximation?: "per-strike" | "uniform-horizon";
+} {
   const defaultFlip = roundToDecimals(Math.round(spotPrice / fallbackStep) * fallbackStep, roundDecimals);
   if (!strikes || strikes.length === 0 || !Number.isFinite(spotPrice) || spotPrice <= 0) {
-    return { gammaFlip: defaultFlip, flipMethod: "strike-crossing" };
+    return { gammaFlip: defaultFlip, flipMethod: "strike-crossing", tYearsApproximation: "uniform-horizon" };
   }
 
-  const tYears = Math.max(1 / 365, options?.tYears ?? 7 / 365);
+  const uniformTYears = Math.max(1 / 365, options?.tYears ?? 7 / 365);
   const contractMultiplier = options?.contractMultiplier ?? 100;
   const dealerSignModel: DealerSignModel = options?.dealerSignModel ?? "standard";
   const isFutures = Boolean(options?.isFutures);
@@ -598,6 +605,13 @@ export function computeZeroGammaFlipWithMeta(
   // Проверяем наличие OI для полноценного spot-sweep пересчёта гаммы
   const oiStrikes = strikes.filter(s => s && s.strike > 0 && ((s.callOi || 0) > 0 || (s.putOi || 0) > 0));
   if (oiStrikes.length >= 2) {
+    const hasAllPerStrikeT = oiStrikes.every(
+      s => typeof s.tYears === "number" && Number.isFinite(s.tYears) && s.tYears > 0
+    );
+    const tYearsApproximation: "per-strike" | "uniform-horizon" = hasAllPerStrikeT
+      ? "per-strike"
+      : "uniform-horizon";
+
     const sweepLow = spotPrice * 0.92;
     const sweepHigh = spotPrice * 1.08;
     const gridCount = 80;
@@ -607,12 +621,16 @@ export function computeZeroGammaFlipWithMeta(
       let sum = 0;
       for (const s of oiStrikes) {
         const iv = s.iv && s.iv > 0.01 ? s.iv : 0.20;
+        const strikeT =
+          typeof s.tYears === "number" && Number.isFinite(s.tYears) && s.tYears > 0
+            ? Math.max(1 / 365, s.tYears)
+            : uniformTYears;
         if ((s.callOi || 0) > 0) {
-          const { gamma } = calculateOptionGreeks(S, s.strike, tYears, iv, true, rate, { isFutures });
+          const { gamma } = calculateOptionGreeks(S, s.strike, strikeT, iv, true, rate, { isFutures });
           sum += signCall * gamma * s.callOi * contractMultiplier * S * 0.01;
         }
         if ((s.putOi || 0) > 0) {
-          const { gamma } = calculateOptionGreeks(S, s.strike, tYears, iv, false, rate, { isFutures });
+          const { gamma } = calculateOptionGreeks(S, s.strike, strikeT, iv, false, rate, { isFutures });
           sum += signPut * gamma * s.putOi * contractMultiplier * S * 0.01;
         }
       }
@@ -641,7 +659,7 @@ export function computeZeroGammaFlipWithMeta(
 
     if (sweepCrossings.length > 0) {
       sweepCrossings.sort((a, b) => Math.abs(a - spotPrice) - Math.abs(b - spotPrice));
-      return { gammaFlip: sweepCrossings[0], flipMethod: "spot-sweep" };
+      return { gammaFlip: sweepCrossings[0], flipMethod: "spot-sweep", tYearsApproximation };
     }
   }
 
@@ -1359,6 +1377,7 @@ export function calculateCryptoGex(
     }
 
     const strikeMap = new Map<number, GexStrikeData>();
+    const strikeTWeightMap = new Map<number, number>();
     let totalCallOi = 0;
     let totalPutOi = 0;
     let totalCallVol = 0;
@@ -1395,10 +1414,20 @@ export function calculateCryptoGex(
           totalOi: 0,
           callVolume: 0,
           putVolume: 0,
-          iv: markIv
+          iv: markIv,
+          tYears,
+          dte
         };
         strikeMap.set(strike, row);
+        strikeTWeightMap.set(strike, 0);
       }
+
+      const tWeight = Math.max(1, oi);
+      const prevTW = strikeTWeightMap.get(strike) || 0;
+      const nextTW = prevTW + tWeight;
+      row.tYears = ((row.tYears ?? tYears) * prevTW + tYears * tWeight) / nextTW;
+      row.dte = ((row.dte ?? dte) * prevTW + dte * tWeight) / nextTW;
+      strikeTWeightMap.set(strike, nextTW);
 
       if (isCall) {
         row.callGex = Math.round((row.callGex + dollarGamma) * 100) / 100;
@@ -2232,7 +2261,8 @@ async function fetchCboeGoldOptionChain(
         totalOi: d.callOi + d.putOi,
         callVolume: d.callVol,
         putVolume: d.putVol,
-        iv: Math.round(avgIv * 1000) / 1000
+        iv: Math.round(avgIv * 1000) / 1000,
+        tYears
       });
     }
 
@@ -2646,7 +2676,9 @@ async function fetchYahooGoldRealOptions(
       totalOi: d.callOi + d.putOi,
       callVolume: d.callVol,
       putVolume: d.putVol,
-      iv: Math.round(avgIv * 1000) / 1000
+      iv: Math.round(avgIv * 1000) / 1000,
+      tYears,
+      expirationTimestamp: chainData.expirationTimestamp
     });
   }
 
@@ -2713,6 +2745,7 @@ async function fetchDeribitGoldOptions(
 
     let maxCreationTs = 0;
     const strikeMap = new Map<number, GexStrikeData>();
+    const goldTWeightMap = new Map<number, number>();
     const undPrice = Number(goldItems[0]?.underlying_price) || spotPrice;
     const scale = undPrice > 0 ? spotPrice / undPrice : 1;
 
@@ -2750,8 +2783,17 @@ async function fetchDeribitGoldOptions(
         totalOi: 0,
         callVolume: 0,
         putVolume: 0,
-        iv: markIv
+        iv: markIv,
+        tYears,
+        dte: info.dte
       };
+      const w = Math.max(1, oi);
+      const prevW = goldTWeightMap.get(strike) || 0;
+      const nextW = prevW + w;
+      row.tYears = ((row.tYears ?? tYears) * prevW + tYears * w) / nextW;
+      row.dte = ((row.dte ?? info.dte) * prevW + info.dte * w) / nextW;
+      goldTWeightMap.set(strike, nextW);
+
       if (info.isCall) {
         row.callGex = Math.round((row.callGex + dollarGamma) * 100) / 100;
         row.callOi += Math.round(oi);

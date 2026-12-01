@@ -15,6 +15,8 @@ import {
   sixLayers,
   computeConfluenceSetup,
   clearCllSetupStore,
+  CONFLUENCE_THRESHOLDS,
+  MAX_ENTRY_DIST_ATR,
   CandleLike
 } from "../src/lib/confluenceEngine";
 import { getSessionSchedule } from "../src/lib/marketSessions";
@@ -371,6 +373,199 @@ function createBaseCandles(count = 60, basePrice = 4000): CandleLike[] {
   if (setup.status !== "NO_TRADE") {
     assert(setup.tp1 !== null, "TP1 is available for quick scalp");
   }
+}
+
+// -------------------------------------------------------------
+// Тест (ж): 8.2 Конфиг CONFLUENCE_THRESHOLDS (4 / 0.45 / 0.70) и MAX_ENTRY_DIST_ATR
+// -------------------------------------------------------------
+{
+  console.log("\n--- Тест (ж): 8.2 Конфиг порогов CONFLUENCE_THRESHOLDS ---");
+  assert(CONFLUENCE_THRESHOLDS.minLayers === 4, `CONFLUENCE_THRESHOLDS.minLayers === 4 (got ${CONFLUENCE_THRESHOLDS.minLayers})`);
+  assert(Math.abs(CONFLUENCE_THRESHOLDS.minNet - 0.45) < 1e-9, `CONFLUENCE_THRESHOLDS.minNet === 0.45 (got ${CONFLUENCE_THRESHOLDS.minNet})`);
+  assert(Math.abs(CONFLUENCE_THRESHOLDS.minScore - 0.70) < 1e-9, `CONFLUENCE_THRESHOLDS.minScore === 0.70 (got ${CONFLUENCE_THRESHOLDS.minScore})`);
+  assert(MAX_ENTRY_DIST_ATR === 1.0, `MAX_ENTRY_DIST_ATR === 1.0 (got ${MAX_ENTRY_DIST_ATR})`);
+}
+
+// -------------------------------------------------------------
+// Тест (з): 8.3 Слой L3 — неснятый пул не голосует (NEUTRAL/inactive), свежий свип голосует
+// -------------------------------------------------------------
+{
+  console.log("\n--- Тест (з): 8.3 L3 не голосует по неснятому пулу и голосует по свежему свипу ---");
+  const unsweptCandles = createBaseCandles(55, 4000);
+  // Создаём неснятый EQL ниже цены на 3992 (ни разу не пробит)
+  for (let i = 0; i < 55; i++) {
+    unsweptCandles[i].low = 3996;
+    unsweptCandles[i].high = 4005;
+    unsweptCandles[i].close = 4001;
+  }
+  unsweptCandles[15].low = 3992.0;
+  unsweptCandles[30].low = 3992.1;
+
+  const layersUnswept = sixLayers(unsweptCandles, null, schedule, 40, null, undefined, "XAUUSD");
+  const l3Unswept = layersUnswept.find(l => l.id === "L3")!;
+  assert(l3Unswept.active === false && l3Unswept.bias === "NEUTRAL", `L3 inactive/NEUTRAL on unswept pool (active=${l3Unswept.active}, bias=${l3Unswept.bias})`);
+
+  // Делаем свежий свип EQL (бар 50 пробивает 3992 -> 3990.5 и цена возвращается к 4001)
+  const sweptCandles = unsweptCandles.map(c => ({ ...c }));
+  sweptCandles[50].low = 3990.5;
+  sweptCandles[50].close = 3999.0;
+  const layersSwept = sixLayers(sweptCandles, null, schedule, 40, null, undefined, "XAUUSD");
+  const l3Swept = layersSwept.find(l => l.id === "L3")!;
+  assert(l3Swept.active === true && l3Swept.bias === "LONG", `L3 active LONG on fresh swept EQL with reclaim (active=${l3Swept.active}, bias=${l3Swept.bias})`);
+}
+
+// -------------------------------------------------------------
+// Тест (и): 8.1 Валидация сетапа при создании (4 причины NO_TRADE по close последнего бара)
+// -------------------------------------------------------------
+{
+  console.log("\n--- Тест (и): 8.1 Валидация ST0_PENDING при создании (4 причины NO_TRADE) ---");
+
+  function buildValidBullBase(): { candles: CandleLike[]; gexReport: any } {
+    const candles: CandleLike[] = [];
+    for (let i = 0; i < 70; i++) {
+      let c = 4000;
+      if (i < 10) c = 3996 - i * 0.7;
+      else if (i < 20) c = 3989 + (i - 10) * 1.9;
+      else if (i < 32) c = 4008 - (i - 20) * 1.1;
+      else if (i < 38) c = 3995 + (i - 32) * 3.0;
+      else if (i < 44) c = 4013 - (i - 38) * 3.1;
+      else if (i < 50) c = 3995 + (i - 44) * 3.0;
+      else if (i < 58) c = 4013 - (i - 50) * 1.6;
+      else c = 3998 + (i - 58) * 0.25;
+      candles.push({
+        time: 1700000000000 + i * 900000,
+        open: c - 0.5,
+        high: c + 2.5,
+        low: c - 2.5,
+        close: c + 0.5,
+        volume: i >= 59 ? 1200 : (i >= 36 && i <= 52 ? 1100 : 300)
+      });
+    }
+    candles[10].low = 3986.0;
+    candles[20].high = 4010.0;
+    candles[32].low = 3993.0;
+    candles[38].high = 4014.0;
+    candles[44].low = 3993.1;
+    candles[50].high = 4014.1;
+    candles[58] = { ...candles[58], open: 3999, high: 4001, low: 3990.5, close: 3999.5, volume: 900 };
+    candles[67] = { ...candles[67], open: 4000.5, high: 4001.5, low: 3998.5, close: 3999.0, volume: 800 };
+    candles[68] = { ...candles[68], open: 3999.0, high: 4003.0, low: 3996.5, close: 4001.5, volume: 4500 };
+    candles[69] = { ...candles[69], open: 4001.5, high: 4003.0, low: 3999.8, close: 4001.8, volume: 1200 };
+    const gexReport = {
+      spotPrice: 4001.8,
+      putWall: 3999,
+      callWall: 4080,
+      gammaFlip: 3990,
+      regime: "+GAMMA (Mean Reversion)"
+    };
+    return { candles, gexReport };
+  }
+
+  // Контрольный валидный baseline сетап (чтобы узнать точные entryMid, SL, TP1, ATR)
+  clearCllSetupStore("test_8_1_base");
+  const baseData = buildValidBullBase();
+  const baseSetup = computeConfluenceSetup({
+    candles: baseData.candles,
+    gexReport: baseData.gexReport,
+    schedule,
+    adrPct: 40,
+    currentPrice: 4001.8,
+    skipSetupPersistence: true
+  });
+  assert(baseSetup.status === "ST0_PENDING" && baseSetup.tp1 !== null, `8.1 baseline is ST0_PENDING (got ${baseSetup.status}, reason=${baseSetup.expireReason})`);
+
+  // 1) Цена уже достигла/прошла TP1 -> NO_TRADE
+  const pastTp1Candles = baseData.candles.map(c => ({ ...c }));
+  pastTp1Candles[69] = {
+    ...pastTp1Candles[69],
+    low: baseSetup.tp1!.price - 0.5,
+    high: baseSetup.tp1!.price + 2.0,
+    close: baseSetup.tp1!.price + 1.0
+  };
+  const pastTp1Setup = computeConfluenceSetup({
+    candles: pastTp1Candles,
+    gexReport: { ...baseData.gexReport, spotPrice: pastTp1Candles[69].close },
+    schedule,
+    adrPct: 40,
+    maxEntryDistAtr: 20, // изолируем именно проверку TP1
+    skipSetupPersistence: true
+  });
+  assert(pastTp1Setup.status === "NO_TRADE" && Boolean(pastTp1Setup.expireReason?.includes("TP1")), `8.1(1) close >= TP1 -> NO_TRADE (${pastTp1Setup.expireReason})`);
+
+  // 2) Цена уже за SL -> NO_TRADE
+  const slCandles: CandleLike[] = [];
+  for (let i = 0; i < 69; i++) {
+    const alt = i % 2 === 0 ? 4 : -4;
+    slCandles.push({
+      time: 1700000000000 + i * 900000,
+      open: 4000,
+      high: 4005 + (alt > 0 ? 2 : 0),
+      low: 3995 - (alt < 0 ? 2 : 0),
+      close: 4000 + alt * 0.2,
+      volume: 300
+    });
+  }
+  slCandles.push({
+    time: 1700000000000 + 69 * 900000,
+    open: 3999,
+    high: 4000,
+    low: 3994.4,
+    close: 3994.5,
+    volume: 300
+  });
+  const pastSlSetup = computeConfluenceSetup({
+    candles: slCandles,
+    gexReport: { spotPrice: 3999.5, putWall: 4000, callWall: 4080, gammaFlip: 3990, regime: "+GAMMA" },
+    schedule,
+    adrPct: 40,
+    thresholds: { minLayers: 1, minNet: 0.01, minScore: 0.01 },
+    minRiskAtr: 0.25,
+    maxEntryDistAtr: 20, // изолируем именно проверку SL
+    skipSetupPersistence: true
+  });
+  assert(pastSlSetup.status === "NO_TRADE" && Boolean(pastSlSetup.expireReason?.includes("SL")), `8.1(2) close <= SL -> NO_TRADE (${pastSlSetup.expireReason})`);
+
+  // 3) |close - entryMid| > maxEntryDistAtr * atr -> NO_TRADE
+  const farCandles = baseData.candles.map(c => ({ ...c }));
+  farCandles[69] = {
+    ...farCandles[69],
+    open: baseSetup.entryMid + 1.3 * baseSetup.atr,
+    low: baseSetup.entryMid + 1.2 * baseSetup.atr,
+    high: baseSetup.entryMid + 1.6 * baseSetup.atr,
+    close: baseSetup.entryMid + 1.4 * baseSetup.atr
+  };
+  const farSetup = computeConfluenceSetup({
+    candles: farCandles,
+    gexReport: baseData.gexReport,
+    schedule,
+    adrPct: 40,
+    thresholds: { minLayers: 1, minNet: 0.1, minScore: 0.1 },
+    maxEntryDistAtr: 1.0,
+    skipSetupPersistence: true
+  });
+  assert(farSetup.status === "NO_TRADE" && Boolean(farSetup.expireReason?.includes("далеко от зоны входа")), `8.1(3) |close - entryMid| > 1.0 ATR -> NO_TRADE (${farSetup.expireReason})`);
+
+  // 4) Цена прошла > 50% пути от entryMid к TP1 без касания зоны входа -> NO_TRADE
+  const span = baseSetup.tp1!.price - baseSetup.entryMid;
+  const target65 = baseSetup.entryMid + span * 0.65;
+  const runAwayCandles = baseData.candles.map(c => ({ ...c }));
+  runAwayCandles[69] = {
+    ...runAwayCandles[69],
+    open: Math.max(baseSetup.entryZone[1] + 0.3, target65 - 0.5),
+    low: baseSetup.entryZone[1] + 0.3, // не касается entryZone!
+    high: target65 + 0.4,
+    close: target65
+  };
+  const runAwaySetup = computeConfluenceSetup({
+    candles: runAwayCandles,
+    gexReport: baseData.gexReport,
+    schedule,
+    adrPct: 40,
+    thresholds: { minLayers: 1, minNet: 0.01, minScore: 0.01 },
+    maxEntryDistAtr: 5.0, // изолируем проверку 50% пути без касания зоны входа
+    skipSetupPersistence: true
+  });
+  assert(runAwaySetup.status === "NO_TRADE" && Boolean(runAwaySetup.expireReason?.includes("пути от входа к TP1")), `8.1(4) >50% пути к TP1 без касания -> NO_TRADE (${runAwaySetup.expireReason})`);
 }
 
 console.log("\n🎉 ALL CONFLUENCE LIQUIDITY LADDER (CLL) TESTS PASSED SUCCESSFULLY!");

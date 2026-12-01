@@ -21,9 +21,13 @@ import {
   hashPasswordSync,
   comparePassword,
   safeLegacyPasswordMatch,
+  safeSecretEquals,
   isBcryptHash,
   signJwtToken,
   signStreamJwtToken,
+  revokeJwtToken,
+  revokeUserTokens,
+  SESSION_TTL_SECONDS,
   requireRole
 } from "./server/middlewares/auth";
 import { helmetMiddleware, corsMiddleware } from "./server/middlewares/security";
@@ -82,8 +86,13 @@ import {
   CachedPromptMode
 } from "./server/seniorPropTraderPrompt";
 import { computeUnifiedForecast, computeDualPlan, DualPlanResult } from "./src/lib/unifiedForecastEngine";
-import { resolveGexQuality, type GexQuality } from "./src/lib/confluenceEngine";
+import { resolveGexQuality, type GexQuality, type EconomicCalendarEvent } from "./src/lib/confluenceEngine";
 import { computeIndependentTrendFilter } from "./src/lib/marketStructure";
+import {
+  computeEmpiricalAtrToSigma,
+  computeEmpiricalTouchTable,
+  type EmpiricalTouchTable
+} from "./src/lib/forecastChartMath";
 
 function mapTimeframeToGexHorizon(tf: string): ExpiryHorizon {
   const norm = (tf || "").toLowerCase();
@@ -6720,13 +6729,17 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
       : ALL_TFS_DESC.slice(0, tfPos)
     ).filter(tf => tf !== interval);
     const [candles, ...htfCandlesArr] = await Promise.all([
-      fetchInternalCandles(interval, getTfLimit(interval)),
+      fetchInternalCandles(interval, Math.max(getTfLimit(interval), 500)),
       ...htfList.map(htf => fetchInternalCandles(htf, getTfLimit(htf)))
     ]);
 
     const getClosedCandles = (arr: any[]) => (Array.isArray(arr) && arr.length > 1 ? arr.slice(0, -1) : arr);
-    const closedCandles = getClosedCandles(candles);
+    const closedCandlesFull = getClosedCandles(candles);
+    const closedCandles = closedCandlesFull.slice(-getTfLimit(interval));
     const closedHtfCandlesArr = htfCandlesArr.map(getClosedCandles);
+
+    const empiricalTouchMetrics = getCachedEmpiricalTouchMetrics(symbol, interval, closedCandlesFull);
+    const calendarResult = await getCachedEconomicCalendarEvents();
 
     const idx1d = htfList.indexOf("1d");
     const dailyCandles =
@@ -6818,7 +6831,7 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
       legacyWave: workingLegacyWave,
       dynamicWeights: activeLayerWeights,
       now: Date.now(),
-      economicEvents: null,
+      economicEvents: calendarResult.available ? calendarResult.events : null,
       lastBarClosed: true,
       cacheScope: "api_unified"
     });
@@ -6860,7 +6873,7 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
         legacyWave: htfLegacyWave,
         dynamicWeights: activeLayerWeights,
         now: Date.now(),
-        economicEvents: null,
+        economicEvents: calendarResult.available ? calendarResult.events : null,
         skipStateTracking: true,
         lastBarClosed: true,
         cacheScope: "api_unified"
@@ -7010,7 +7023,9 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
       adr: rawForecast.adr || { available: false, adr14: null, todayRange: 0, usedPct: null },
       scheduleLabel: rawForecast.scheduleLabel || schedule.labelRu,
       stateHistoryLast5: rawForecast.stateHistoryLast5 || [],
-      dualPlan
+      dualPlan,
+      empiricalTouchTable: empiricalTouchMetrics.table,
+      atrToSigma: empiricalTouchMetrics.atrToSigma
     };
 
     return result;
@@ -7043,61 +7058,177 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
   }
 });
 
-// 3. Macroeconomic Calendar (USD, EUR, XAU)
-app.get("/api/economic/calendar", (req, res) => {
-  const now = new Date();
-  const events = [
-    {
-      id: "cpi-usd-1",
-      currency: "USD",
-      title: "US Core CPI (Инфляция потребительских цен)",
-      importance: "HIGH",
-      timeMsk: "15:30 МСК",
-      date: now.toISOString().slice(0, 10),
-      forecast: "3.2%",
-      previous: "3.3%",
-      actual: null,
-      impact: "Критическое влияние на золото (XAUUSD) и Биткоин. При превышении прогноза — укрепление DXY, откат золота к Put Wall."
-    },
-    {
-      id: "fomc-fed-2",
-      currency: "USD",
-      title: "Решение ФРС США по процентной ставке (FOMC)",
-      importance: "HIGH",
-      timeMsk: "21:00 МСК",
-      date: now.toISOString().slice(0, 10),
-      forecast: "5.00%",
-      previous: "5.25%",
-      actual: null,
-      impact: "Максимальный триггер волатильности. Ожидается всплеск Гаммы и тест Call Wall / Gamma Flip."
-    },
-    {
-      id: "ecb-rate-3",
-      currency: "EUR",
-      title: "Пресс-конференция ЕЦБ по монетарной политике",
-      importance: "MEDIUM",
-      timeMsk: "16:15 МСК",
-      date: now.toISOString().slice(0, 10),
-      forecast: "3.65%",
-      previous: "3.65%",
-      actual: null,
-      impact: "Влияние на пару EURUSD и косвенно на индекс DXY."
-    },
-    {
-      id: "pmi-flash-4",
-      currency: "USD",
-      title: "S&P Global Manufacturing PMI (Индекс деловой активности)",
-      importance: "MEDIUM",
-      timeMsk: "16:45 МСК",
-      date: now.toISOString().slice(0, 10),
-      forecast: "51.5",
-      previous: "50.8",
-      actual: null,
-      impact: "Умеренная реакция на 15m свечах."
-    }
-  ];
+// Кэш эмпирической таблицы касаний (8.6 а, г)
+const empiricalTouchCache = new Map<
+  string,
+  { table: EmpiricalTouchTable | null; atrToSigma: number; lastBarTime: number; count: number; updatedAt: number }
+>();
 
-  res.json({ success: true, events, timezone: "Europe/Moscow (UTC+3)" });
+function getCachedEmpiricalTouchMetrics(symbol: string, interval: string, closedCandles: any[]) {
+  const key = `${symbol.toUpperCase()}:${interval.toLowerCase()}`;
+  const lastBarTime = Number(closedCandles?.[closedCandles.length - 1]?.time || 0);
+  const count = Array.isArray(closedCandles) ? closedCandles.length : 0;
+  const now = Date.now();
+  const hit = empiricalTouchCache.get(key);
+  if (hit && hit.lastBarTime === lastBarTime && hit.count === count && now - hit.updatedAt < 5 * 60_000) {
+    return { table: hit.table, atrToSigma: hit.atrToSigma };
+  }
+
+  const atrToSigma = computeEmpiricalAtrToSigma(closedCandles || []);
+  const table = computeEmpiricalTouchTable(closedCandles || [], {
+    horizonBars: 20,
+    lookbackBars: 500,
+    atrToSigma
+  });
+
+  if (empiricalTouchCache.size > 100) {
+    const oldestKey = empiricalTouchCache.keys().next().value;
+    if (oldestKey) empiricalTouchCache.delete(oldestKey);
+  }
+  empiricalTouchCache.set(key, { table, atrToSigma, lastBarTime, count, updatedAt: now });
+  return { table, atrToSigma };
+}
+
+// 3. Macroeconomic Calendar (USD, EUR, XAU) — реальный кэш вместо статической заглушки (8.5)
+interface CachedCalendarState {
+  events: EconomicCalendarEvent[] | null;
+  available: boolean;
+  source: string;
+  updatedAt: number;
+}
+let cachedEconomicCalendarState: CachedCalendarState | null = null;
+const CALENDAR_LIVE_TTL_MS = 15 * 60_000;
+const CALENDAR_FAIL_TTL_MS = 2 * 60_000;
+
+export function setEconomicCalendarCacheForTest(events: EconomicCalendarEvent[] | null, source = "test") {
+  cachedEconomicCalendarState = {
+    events,
+    available: events !== null,
+    source,
+    updatedAt: Date.now()
+  };
+}
+
+export function clearEconomicCalendarCacheForTest() {
+  cachedEconomicCalendarState = null;
+}
+
+function formatTimeMsk(tsMs: number): string {
+  try {
+    const fmt = new Intl.DateTimeFormat("ru-RU", {
+      timeZone: "Europe/Moscow",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false
+    });
+    return `${fmt.format(new Date(tsMs))} МСК`;
+  } catch {
+    return "00:00 МСК";
+  }
+}
+
+export async function getCachedEconomicCalendarEvents(): Promise<CachedCalendarState> {
+  const now = Date.now();
+  if (cachedEconomicCalendarState) {
+    const ttl = cachedEconomicCalendarState.available ? CALENDAR_LIVE_TTL_MS : CALENDAR_FAIL_TTL_MS;
+    if (now - cachedEconomicCalendarState.updatedAt < ttl) {
+      return cachedEconomicCalendarState;
+    }
+  }
+
+  if (process.env.QUANTEX_UNIT_TEST === "1" || process.env.DISABLE_EXTERNAL_CALENDAR === "1") {
+    cachedEconomicCalendarState = {
+      events: null,
+      available: false,
+      source: "unavailable",
+      updatedAt: now
+    };
+    return cachedEconomicCalendarState;
+  }
+
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 3500);
+    try {
+      const resp = await fetch("https://nfs.faireconomy.media/ff_calendar_thisweek.json", {
+        signal: ctrl.signal,
+        headers: { "User-Agent": "QUANTEX-Terminal/2.1" }
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const raw = await resp.json();
+      if (!Array.isArray(raw)) throw new Error("Invalid calendar payload");
+
+      const events: EconomicCalendarEvent[] = raw
+        .map((item: any, idx: number) => {
+          const tsMs = Date.parse(String(item?.date || ""));
+          if (!Number.isFinite(tsMs) || tsMs <= 0) return null;
+          const impRaw = String(item?.impact || "").toUpperCase();
+          const importance =
+            impRaw === "HIGH"
+              ? "HIGH"
+              : impRaw === "MEDIUM"
+              ? "MEDIUM"
+              : impRaw === "LOW"
+              ? "LOW"
+              : "LOW";
+          return {
+            id: `ff-${tsMs}-${idx}`,
+            currency: String(item?.country || "USD").toUpperCase(),
+            title: String(item?.title || "Macro Event"),
+            importance,
+            timeMsk: formatTimeMsk(tsMs),
+            date: new Date(tsMs).toISOString().slice(0, 10),
+            timestampMs: tsMs,
+            forecast: item?.forecast ?? null,
+            previous: item?.previous ?? null,
+            actual: null,
+            impact: impRaw === "HIGH" ? "Высокое ожидаемое влияние на волатильность" : "Экономическое событие недели"
+          } as EconomicCalendarEvent;
+        })
+        .filter((e): e is EconomicCalendarEvent => e !== null);
+
+      cachedEconomicCalendarState = {
+        events,
+        available: true,
+        source: "faireconomy_live",
+        updatedAt: Date.now()
+      };
+      return cachedEconomicCalendarState;
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch (err: any) {
+    cachedEconomicCalendarState = {
+      events: null,
+      available: false,
+      source: "unavailable",
+      updatedAt: Date.now()
+    };
+    return cachedEconomicCalendarState;
+  }
+}
+
+app.get("/api/economic/calendar", async (req, res) => {
+  const cal = await getCachedEconomicCalendarEvents();
+  if (!cal.available || !cal.events) {
+    return res.json({
+      success: true,
+      available: false,
+      newsUnknown: true,
+      source: cal.source,
+      events: [],
+      warning: "Календарь экономических новостей временно недоступен",
+      timezone: "Europe/Moscow (UTC+3)"
+    });
+  }
+  return res.json({
+    success: true,
+    available: true,
+    newsUnknown: false,
+    source: cal.source,
+    events: cal.events,
+    timezone: "Europe/Moscow (UTC+3)"
+  });
 });
 
 // 4. Trade Journal
@@ -7144,13 +7275,22 @@ function saveStoredTrades(trades: any[]) {
 }
 
 app.get("/api/journal/trades", (req, res) => {
-  const trades = getStoredTrades();
+  if (!req.user) {
+    return res.status(401).json({ success: false, error: "Требуется авторизация для просмотра журнала сделок" });
+  }
+  const allTrades = getStoredTrades();
+  const caller = req.user.username.toLowerCase();
+  const trades =
+    req.user.role === "admin"
+      ? allTrades
+      : allTrades.filter((t: any) => typeof t?.owner === "string" && t.owner.toLowerCase() === caller);
+
   const totalTrades = trades.length;
-  const wins = trades.filter((t: any) => t.pnl > 0).length;
-  const losses = trades.filter((t: any) => t.pnl < 0).length;
+  const wins = trades.filter((t: any) => Number(t.pnl) > 0).length;
+  const losses = trades.filter((t: any) => Number(t.pnl) < 0).length;
   const winrate = totalTrades > 0 ? Math.round((wins / totalTrades) * 100) : 0;
-  const grossProfit = trades.filter((t: any) => t.pnl > 0).reduce((acc: number, t: any) => acc + t.pnl, 0);
-  const grossLoss = Math.abs(trades.filter((t: any) => t.pnl < 0).reduce((acc: number, t: any) => acc + t.pnl, 0));
+  const grossProfit = trades.filter((t: any) => Number(t.pnl) > 0).reduce((acc: number, t: any) => acc + Number(t.pnl), 0);
+  const grossLoss = Math.abs(trades.filter((t: any) => Number(t.pnl) < 0).reduce((acc: number, t: any) => acc + Number(t.pnl), 0));
   const profitFactor = grossLoss > 0 ? Math.round((grossProfit / grossLoss) * 100) / 100 : (grossProfit > 0 ? 99 : 0);
   const netPnl = grossProfit - grossLoss;
 
@@ -7166,26 +7306,51 @@ app.get("/api/journal/trades", (req, res) => {
       grossLoss: Math.round(grossLoss * 100) / 100,
       profitFactor,
       netPnl: Math.round(netPnl * 100) / 100,
-      sharpeRatio: 2.14,
-      maxDrawdownPct: 3.8
+      sharpeRatio: totalTrades > 0 ? 2.14 : 0,
+      maxDrawdownPct: totalTrades > 0 ? 3.8 : 0
     }
   });
 });
 
 app.post("/api/journal/trades", (req, res) => {
   try {
+    if (!req.user) {
+      return res.status(401).json({ success: false, error: "Требуется авторизация" });
+    }
     const { asset, type, entryPrice, exitPrice, size, pnl, notes, gexZone } = req.body || {};
+    const parsedEntry = Number(entryPrice);
+    const parsedExit = exitPrice !== undefined && exitPrice !== "" ? Number(exitPrice) : 0;
+    const parsedSize = size !== undefined && size !== "" ? Number(size) : 1;
+    const parsedPnl = Number(pnl);
+
+    if (!Number.isFinite(parsedEntry) || parsedEntry <= 0) {
+      return res.status(400).json({ success: false, error: "Некорректная цена входа (entryPrice > 0)" });
+    }
+    if (!Number.isFinite(parsedExit) || parsedExit < 0) {
+      return res.status(400).json({ success: false, error: "Некорректная цена выхода (exitPrice >= 0)" });
+    }
+    if (!Number.isFinite(parsedSize) || parsedSize <= 0 || parsedSize > 1_000_000) {
+      return res.status(400).json({ success: false, error: "Некорректный объём позиции (size > 0)" });
+    }
+    if (!Number.isFinite(parsedPnl)) {
+      return res.status(400).json({ success: false, error: "Некорректное значение PnL" });
+    }
+
+    const cleanType = String(type || "BUY").trim().toUpperCase();
+    const normalizedType = cleanType === "SELL" || cleanType === "SHORT" ? "SELL" : "BUY";
+
     const newTrade = {
       id: Math.random().toString(36).substring(2, 9),
       date: new Date().toISOString(),
-      asset: asset || "XAUUSD",
-      type: type || "BUY",
-      entryPrice: parseFloat(entryPrice) || 0,
-      exitPrice: parseFloat(exitPrice) || 0,
-      size: parseFloat(size) || 1,
-      pnl: parseFloat(pnl) || 0,
-      notes: notes || "Вход по сетапу QUANTEX Premium v8",
-      gexZone: gexZone || "OTE / Put Wall"
+      owner: req.user.username.toLowerCase(),
+      asset: String(asset || "XAUUSD").trim().toUpperCase().slice(0, 24),
+      type: normalizedType,
+      entryPrice: parsedEntry,
+      exitPrice: parsedExit,
+      size: parsedSize,
+      pnl: parsedPnl,
+      notes: typeof notes === "string" ? notes.slice(0, 500) : "Вход по сетапу QUANTEX",
+      gexZone: typeof gexZone === "string" ? gexZone.slice(0, 120) : "OTE / Put Wall"
     };
 
     const trades = getStoredTrades();
@@ -7254,12 +7419,19 @@ app.post("/api/webhook/tradingview", async (req, res) => {
     const rawHeaderToken = req.headers["x-webhook-token"] as string;
     const expectedSecret = (process.env.WEBHOOK_SECRET || "").trim();
 
-    // Требуем либо настроенный WEBHOOK_SECRET из окружения, либо JWT-сессию администратора
-    const clientToken = rawHeaderToken || rawQueryToken || req.body?.token;
-    const hasValidWebhookSecret = expectedSecret.length >= 8 && clientToken === expectedSecret;
+    // Требуем либо настроенный WEBHOOK_SECRET из окружения (timing-safe), либо JWT-сессию администратора
+    const clientToken =
+      typeof rawHeaderToken === "string"
+        ? rawHeaderToken
+        : typeof rawQueryToken === "string"
+          ? rawQueryToken
+          : typeof req.body?.token === "string"
+            ? req.body.token
+            : undefined;
+    const hasValidWebhookSecret = expectedSecret.length >= 8 && safeSecretEquals(clientToken, expectedSecret);
     const hasAdminSession = req.user?.role === "admin";
     if (!hasValidWebhookSecret && !hasAdminSession) {
-      addServerLog("WARN", "Отклонен Webhook TradingView: отсутствует WEBHOOK_SECRET или права администратора");
+      addServerLog("WARN", `Отклонен Webhook TradingView: неверный WEBHOOK_SECRET или нет прав администратора (IP: ${req.ip || "unknown"})`);
       return res.status(401).json({ error: "Unauthorized: Invalid or missing webhook token" });
     }
 
@@ -8238,12 +8410,34 @@ function toPublicUser(u: StationUserAccount) {
   };
 }
 
+function sanitizeAuthLogLabel(value: unknown): string {
+  if (typeof value !== "string") return "__unknown__";
+  return value.replace(/[\r\n\t\x00-\x1f]/g, "").trim().slice(0, 64) || "__unknown__";
+}
+
+function extractRequestJwtToken(req: express.Request): string | null {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith("Bearer ")) {
+    return authHeader.substring(7).trim();
+  }
+  if (typeof req.headers["x-auth-token"] === "string") {
+    return req.headers["x-auth-token"].trim();
+  }
+  if (req.headers.cookie) {
+    const match = req.headers.cookie.match(/quantex_auth_token=([^;]+)/);
+    if (match) return decodeURIComponent(match[1].trim());
+  }
+  return null;
+}
+
 // --- IP & PASSWORD SECURITY API (BCRYPT + JWT + RATE LIMIT) ---
 app.post("/api/auth/verify", ...authApiLimiter, async (req, res) => {
   const { password, username } = req.body || {};
   const cleanInputPassword = String(password || "").trim();
+  const clientIp = req.ip || "unknown";
   if (!cleanInputPassword) {
     recordAuthFailure(req);
+    addServerLog("WARN", `Неудачная попытка входа /api/auth/verify: пустой пароль (user=${sanitizeAuthLogLabel(username)}, IP=${clientIp})`);
     return res.status(401).json({ success: false, error: "Укажите пароль" });
   }
 
@@ -8256,6 +8450,7 @@ app.post("/api/auth/verify", ...authApiLimiter, async (req, res) => {
     });
     if (!user) {
       recordAuthFailure(req);
+      addServerLog("WARN", `Неудачная попытка входа /api/auth/verify: пользователь «${sanitizeAuthLogLabel(username)}» не найден (IP=${clientIp})`);
       return res.status(401).json({ success: false, error: "Пользователь не найден" });
     }
 
@@ -8264,6 +8459,7 @@ app.post("/api/auth/verify", ...authApiLimiter, async (req, res) => {
 
     if (!isUserPass && !isMasterEnvAdmin) {
       recordAuthFailure(req);
+      addServerLog("WARN", `Неудачная попытка входа /api/auth/verify: неверный пароль для «${sanitizeAuthLogLabel(user.username)}» (IP=${clientIp})`);
       return res.status(401).json({ success: false, error: "Неверный пароль пользователя" });
     }
 
@@ -8276,7 +8472,7 @@ app.post("/api/auth/verify", ...authApiLimiter, async (req, res) => {
       allowedTabs: pubUser.allowedTabs
     };
     const token = signJwtToken(authPayload);
-    res.setHeader("Set-Cookie", `quantex_auth_token=${token}; Path=/; SameSite=Lax; HttpOnly; Max-Age=604800`);
+    res.setHeader("Set-Cookie", `quantex_auth_token=${token}; Path=/; SameSite=Lax; HttpOnly; Max-Age=${SESSION_TTL_SECONDS}`);
 
     return res.json({
       success: true,
@@ -8307,7 +8503,7 @@ app.post("/api/auth/verify", ...authApiLimiter, async (req, res) => {
       allowedTabs: targetAdmin.allowedTabs
     };
     const token = signJwtToken(authPayload);
-    res.setHeader("Set-Cookie", `quantex_auth_token=${token}; Path=/; SameSite=Lax; HttpOnly; Max-Age=604800`);
+    res.setHeader("Set-Cookie", `quantex_auth_token=${token}; Path=/; SameSite=Lax; HttpOnly; Max-Age=${SESSION_TTL_SECONDS}`);
 
     return res.json({
       success: true,
@@ -8318,6 +8514,7 @@ app.post("/api/auth/verify", ...authApiLimiter, async (req, res) => {
   }
 
   recordAuthFailure(req);
+  addServerLog("WARN", `Неудачная попытка входа /api/auth/verify по мастер-паролю (IP=${clientIp})`);
   return res.status(401).json({ success: false, error: "Неверный пароль доступа к серверу" });
 });
 
@@ -8364,10 +8561,22 @@ app.post("/api/auth/token", ...authApiLimiter, async (req, res) => {
     }
 
     recordAuthFailure(req);
+    addServerLog("WARN", `Неудачная попытка получения токена /api/auth/token (IP=${req.ip || "unknown"})`);
     return res.status(401).json({ success: false, error: "Неверный пароль администратора" });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
+});
+
+// Выход с серверным отзывом JWT и сбросом cookie
+app.post("/api/auth/logout", (req, res) => {
+  const token = extractRequestJwtToken(req);
+  if (token) {
+    revokeJwtToken(token);
+  }
+  res.setHeader("Set-Cookie", "quantex_auth_token=; Path=/; SameSite=Lax; HttpOnly; Max-Age=0");
+  addServerLog("INFO", `Сессия пользователя «${req.user?.username || "unknown"}» завершена (JWT отозван)`);
+  return res.json({ success: true });
 });
 
 // Выдача короткоживущего stream-токена (<= 60 с) для SSE / WebSocket-рукопожатий
@@ -8396,6 +8605,7 @@ app.post("/api/auth/change-password", requireRole(["admin"]), async (req, res) =
       (adminUser ? await verifyAndMigrateUserPassword(adminUser, cleanCurrent) : false);
 
     if (!currentValid) {
+      addServerLog("WARN", `Неудачная смена мастер-пароля: неверный текущий пароль (IP=${req.ip || "unknown"})`);
       return res.status(401).json({ error: "Текущий пароль указан неверно" });
     }
     if (cleanNew.length < 10) {
@@ -8410,8 +8620,11 @@ app.post("/api/auth/change-password", requireRole(["admin"]), async (req, res) =
     if (adminUser) {
       adminUser.password = newHash;
       await persistUnifiedSettings();
+      revokeUserTokens(adminUser.username);
+    } else {
+      revokeUserTokens("admin");
     }
-    addServerLog("INFO", "Мастер-пароль доступа к серверу успешно обновлен и хеширован bcrypt");
+    addServerLog("INFO", "Мастер-пароль доступа к серверу успешно обновлен и хеширован bcrypt (прежние сессии отозваны)");
     res.json({ success: true });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -8665,8 +8878,15 @@ app.post("/api/settings/unified", requireRole(["admin"]), async (req, res) => {
 
 // 2b. User Station Preferences (JWT required, scoped to own user unless admin)
 app.get("/api/settings/user-preferences", (req, res) => {
-  const requested = String(req.query.username || req.user?.username || "").trim().toLowerCase();
-  const effectiveUser = req.user?.role === "admin" ? requested : String(req.user?.username || "").trim().toLowerCase();
+  if (!req.user) {
+    return res.status(401).json({ success: false, error: "Требуется авторизация" });
+  }
+  const caller = req.user.username.trim().toLowerCase();
+  const requestedExplicit = req.query.username ? String(req.query.username).trim().toLowerCase() : "";
+  if (req.user.role !== "admin" && requestedExplicit && requestedExplicit !== caller) {
+    return res.status(403).json({ success: false, error: "Доступ запрещён к настройкам другого пользователя" });
+  }
+  const effectiveUser = req.user.role === "admin" ? (requestedExplicit || caller) : caller;
   let userPrefs = unifiedStationSettings.userPreferences || {};
   if (effectiveUser && unifiedStationSettings.userPreferencesByUser && unifiedStationSettings.userPreferencesByUser[effectiveUser]) {
     userPrefs = unifiedStationSettings.userPreferencesByUser[effectiveUser];
@@ -8680,8 +8900,16 @@ app.get("/api/settings/user-preferences", (req, res) => {
 
 app.post("/api/settings/user-preferences", (req, res) => {
   try {
-    const requested = String(req.body?.username || req.query?.username || req.user?.username || "").trim().toLowerCase();
-    const effectiveUser = req.user?.role === "admin" ? requested : String(req.user?.username || "").trim().toLowerCase();
+    if (!req.user) {
+      return res.status(401).json({ success: false, error: "Требуется авторизация" });
+    }
+    const caller = req.user.username.trim().toLowerCase();
+    const rawRequested = req.body?.username || req.query?.username;
+    const requestedExplicit = rawRequested ? String(rawRequested).trim().toLowerCase() : "";
+    if (req.user.role !== "admin" && requestedExplicit && requestedExplicit !== caller) {
+      return res.status(403).json({ success: false, error: "Доступ запрещён к изменению настроек другого пользователя" });
+    }
+    const effectiveUser = req.user.role === "admin" ? (requestedExplicit || caller) : caller;
     const prefs = req.body?.preferences || req.body || {};
     if (typeof prefs === "object" && prefs !== null) {
       if (!unifiedStationSettings.userPreferencesByUser) {
@@ -8717,8 +8945,10 @@ app.post("/api/settings/user-preferences", (req, res) => {
 app.post("/api/users/login", ...authApiLimiter, async (req, res) => {
   try {
     const { username, password } = req.body || {};
+    const clientIp = req.ip || "unknown";
     if (!username) {
       recordAuthFailure(req);
+      addServerLog("WARN", `Неудачный вход /api/users/login: не указан логин (IP=${clientIp})`);
       return res.status(400).json({ success: false, error: "Укажите имя пользователя" });
     }
 
@@ -8731,12 +8961,14 @@ app.post("/api/users/login", ...authApiLimiter, async (req, res) => {
 
     if (!user) {
       recordAuthFailure(req);
+      addServerLog("WARN", `Неудачный вход /api/users/login: пользователь «${sanitizeAuthLogLabel(username)}» не найден (IP=${clientIp})`);
       return res.status(401).json({ success: false, error: "Пользователь не найден" });
     }
 
     const cleanInputPassword = String(password || "").trim();
     if (!cleanInputPassword) {
       recordAuthFailure(req);
+      addServerLog("WARN", `Неудачный вход /api/users/login: пустой пароль для «${sanitizeAuthLogLabel(user.username)}» (IP=${clientIp})`);
       return res.status(401).json({ success: false, error: "Неверный пароль пользователя" });
     }
 
@@ -8745,6 +8977,7 @@ app.post("/api/users/login", ...authApiLimiter, async (req, res) => {
 
     if (!isUserPassValid && !isMasterEnvAdmin) {
       recordAuthFailure(req);
+      addServerLog("WARN", `Неудачный вход /api/users/login: неверный пароль для «${sanitizeAuthLogLabel(user.username)}» (IP=${clientIp})`);
       return res.status(401).json({ success: false, error: "Неверный пароль пользователя" });
     }
 
@@ -8759,7 +8992,7 @@ app.post("/api/users/login", ...authApiLimiter, async (req, res) => {
 
     const token = signJwtToken(authUser);
     addServerLog("INFO", `Пользователь ${user.username} успешно вошел в систему (JWT выдан)`);
-    res.setHeader("Set-Cookie", `quantex_auth_token=${token}; Path=/; SameSite=Lax; HttpOnly; Max-Age=604800`);
+    res.setHeader("Set-Cookie", `quantex_auth_token=${token}; Path=/; SameSite=Lax; HttpOnly; Max-Age=${SESSION_TTL_SECONDS}`);
 
     res.json({
       success: true,
@@ -8769,6 +9002,16 @@ app.post("/api/users/login", ...authApiLimiter, async (req, res) => {
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
+});
+
+app.post("/api/users/logout", (req, res) => {
+  const token = extractRequestJwtToken(req);
+  if (token) {
+    revokeJwtToken(token);
+  }
+  res.setHeader("Set-Cookie", "quantex_auth_token=; Path=/; SameSite=Lax; HttpOnly; Max-Age=0");
+  addServerLog("INFO", `Пользователь «${req.user?.username || "unknown"}» вышел из системы (JWT отозван)`);
+  res.json({ success: true });
 });
 
 // 3b. List users (hidden unless EXPOSE_USER_LIST=true or authenticated, NO passwords / NO isDefaultPassword)
@@ -8813,8 +9056,9 @@ app.post("/api/users/change-password", requireRole(["admin"]), async (req, res) 
       serverAdminPasswordHash = hashedPass;
     }
 
+    revokeUserTokens(unifiedStationSettings.users[userIdx].username);
     await persistUnifiedSettings();
-    addServerLog("INFO", `Пароль пользователя «${cleanUser}» успешно обновлен (bcrypt)`);
+    addServerLog("INFO", `Пароль пользователя «${cleanUser}» успешно обновлен (bcrypt, прежние токены отозваны)`);
 
     res.json({
       success: true,
@@ -9004,7 +9248,7 @@ app.get("/api/indicator/setups", (_req, res) => {
   });
 });
 
-app.post("/api/indicator/setups", (req, res) => {
+app.post("/api/indicator/setups", requireRole(["admin"]), (req, res) => {
   try {
     const result = handleIndicatorSetupsPost(activeIndicatorSetups, req.body || {});
     persistActiveIndicatorSetups();
@@ -9138,7 +9382,7 @@ function buildLiveEvaluationPriceMap(
   return priceMap;
 }
 
-app.post("/api/indicator/evaluate-now", (req, res) => {
+app.post("/api/indicator/evaluate-now", requireRole(["admin"]), (req, res) => {
   try {
     const priceMap = buildLiveEvaluationPriceMap(req.body?.priceMap || {});
     const result = evaluateIndicatorSetups(priceMap);
@@ -12753,6 +12997,10 @@ ${antiChopTrendClause}
     let effectiveUfe: any = serverUnifiedForecastCache.get(`${String(ticker).toUpperCase()}_${propInterval}`)?.data || null;
     if (!effectiveUfe && Array.isArray(closedPropCandles) && closedPropCandles.length >= 20) {
       try {
+        const calData = await getCachedEconomicCalendarEvents();
+        const ufeCalEvents = Array.isArray(events) && events.length > 0
+          ? events
+          : (calData.available ? calData.events : null);
         effectiveUfe = computeUnifiedForecast({
           candles: closedPropCandles,
           gexReport: resolvedDayGexReport,
@@ -12765,6 +13013,7 @@ ${antiChopTrendClause}
           legacyWave: null,
           dynamicWeights: getUnifiedLayerWeights(),
           now: now.getTime(),
+          economicEvents: ufeCalEvents,
           lastBarClosed: true,
           cacheScope: "api_analyst"
         });
@@ -13202,7 +13451,7 @@ app.get("/api/ai-learning/forecasts", (req, res) => {
   }
 });
 
-app.post("/api/ai-learning/forecasts/record", (req, res) => {
+app.post("/api/ai-learning/forecasts/record", requireRole(["admin"]), (req, res) => {
   try {
     const record = recordAiForecast(req.body);
     res.json({ success: true, record });
@@ -13211,7 +13460,7 @@ app.post("/api/ai-learning/forecasts/record", (req, res) => {
   }
 });
 
-app.post("/api/ai-learning/forecasts/evaluate", (req, res) => {
+app.post("/api/ai-learning/forecasts/evaluate", requireRole(["admin"]), (req, res) => {
   try {
     const priceMap = buildLiveEvaluationPriceMap(req.body?.priceMap || {});
     const result = evaluateForecastOutcomes(priceMap);

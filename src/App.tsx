@@ -19,7 +19,7 @@ import { IndicatorStatsDashboard } from "./components/IndicatorStatsDashboard";
 import { PasswordAuthModal } from "./components/PasswordAuthModal";
 import { UserAccountItem } from "./components/UnifiedStationSettings";
 import { ProtectedRoute } from "./components/ProtectedRoute";
-import { getStoredJwtToken, clearStoredAuth } from "./lib/apiClient";
+import { getStoredJwtToken, clearStoredAuth, getAuthHeaders } from "./lib/apiClient";
 
 export default function App() {
   const navigate = useNavigate();
@@ -70,6 +70,13 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    const token = getStoredJwtToken();
+    if (token) {
+      fetch("/api/auth/logout", {
+        method: "POST",
+        headers: getAuthHeaders()
+      }).catch(() => {});
+    }
     clearStoredAuth();
     setIsAuthenticated(false);
   };

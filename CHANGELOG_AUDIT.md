@@ -1,4 +1,4 @@
-# Журнал аудита и исправлений QUANTEX (Этапы 1–7)
+# Журнал аудита и исправлений QUANTEX (Этапы 1–8)
 
 Этот документ фиксирует статус каждого пункта аудита, затронутые файлы и функции, а также автотесты, подтверждающие исправления.
 
@@ -26,10 +26,10 @@
 
 | № | Пункт аудита | Статус | Файл и функция | Проверка |
 |---|---|---|---|---|
-| 2.1 | Исключение синтетического/устаревшего GEX из прогноза (`gexQuality`, горизонт DAY/WEEK/MONTH, TTL и очистка `incrementalStrikeCache`) | исправлено | `src/lib/confluenceEngine.ts` (`resolveGexQuality`), `server.ts` (`/api/forecast/unified`), `server/gexEngine.ts`, `server/gexStateManager.ts` (`getStabilizedGexReport`, `mapTimeframeToGexHorizon`) | `tests/stage2Verification.test.ts`, `tests/gexEngine.test.tsx` (40/40) |
+| 2.1 | Исключение синтетического/устаревшего GEX из прогноза (`gexQuality`, горизонт DAY/WEEK/MONTH, TTL и очистка `incrementalStrikeCache`) | исправлено | `src/lib/confluenceEngine.ts` (`resolveGexQuality`), `server.ts` (`/api/forecast/unified`, `mapTimeframeToGexHorizon`), `server/gexEngine.ts`, `server/gexStateManager.ts` (`getStabilizedGexReport`) | `tests/stage2Verification.test.ts`, `tests/gexEngine.test.tsx` (40/40) |
 | 2.2 | Единый ATR Уайлдера (`atrWilder`), отказ от зашитых значений `10`/`15`/`4000`, общий `RISK_LIMITS` (`0.6–1.6 ATR`, для HTF до `2.0 ATR`) | исправлено | `src/lib/indicators.ts` (`atrWilder`, `atrWilderSeries`, `RISK_LIMITS`), `src/lib/confluenceEngine.ts`, `src/lib/unifiedForecastEngine.ts`, `server/propContextEngine.ts` | `tests/stage2Verification.test.ts` (сверка до `1e-10`), `tests/block5DefectVerification.test.ts` |
 | 2.3 | Честный ADR (исключение неполного первого дня окна) + `getTradingDayKey` по `17:00 America/New_York` (XAUUSD/Forex), МСК (MOEX), UTC (крипта) | исправлено | `src/lib/marketSessions.ts` (`getTradingDayKey`), `server/propContextEngine.ts` (`computeAdr`, `computeSessionLevels`) | `tests/stage2Verification.test.ts`, `tests/block5DefectVerification.test.ts`, `tests/marketSessions.test.ts` |
-| 2.4 | Новостной гейт строго по реальному календарю (`newsUnknown=true` без календаря, 09:30 ET и выходные не блокируются) | исправлено | `src/lib/confluenceEngine.ts` (`evaluateNewsGate`) | `tests/stage2Verification.test.ts`, `tests/block8Verification.test.ts` |
+| 2.4 | Новостной гейт строго по реальному календарю (`newsUnknown=true` без календаря, 09:30 ET и выходные не блокируются) | исправлено | `src/lib/confluenceEngine.ts` (логика новостного гейта в `computeConfluenceSetup`; отдельной функции `evaluateNewsGate` нет), `server.ts` (`/api/economic/calendar`) | `tests/stage2Verification.test.ts`, `tests/block8Verification.test.ts`, `tests/stage6Verification.test.ts` |
 
 ---
 
@@ -100,3 +100,21 @@
 | 7.3 | Детерминированный генератор свечей и тест отсутствия уклона (40 зёрен, шаг 6 баров, ≥ 500 сетапов, 45–55% LONG) | исправлено | `tests/helpers/synthetic.ts` (`generateSyntheticCandles`), `tests/stage7Bias.test.ts` | `npm run verify` (551 сетап, 45.19% LONG) |
 | 7.4 | Автономный walk-forward бэктестер без сети с таблицей калибровки, издержками и сравнением с бейзлайнами | исправлено | `scripts/backtest.ts` (`runOfflineBacktest`), `data/sample.csv`, `reports/backtest_XAUUSD_15m.json` | `npx tsx scripts/backtest.ts data/sample.csv --symbol XAUUSD --tf 15m` |
 | 7.5 | Единый скрипт проверки `npm run verify` (`tsc --noEmit && vitest run`) | исправлено | `package.json` | `npm run verify` |
+
+---
+
+## Этап 8. Валидация сетапов, калибровка вероятностей, симулятор бэктеста и безопасность (8.1–8.10)
+
+| № | Пункт аудита | Статус | Файл и функция | Проверка |
+|---|---|---|---|---|
+| 8.1 | Предсозданная ценовая валидация `ST0_PENDING` vs `NO_TRADE` (за TP1, за SL, `\|close − entryMid\| > MAX_ENTRY_DIST_ATR`, >50% пути к TP1 без касания входа) | исправлено | `src/lib/confluenceEngine.ts` (`validateEntryPriceProximity`, `MAX_ENTRY_DIST_ATR=1.0`), `src/lib/unifiedForecastEngine.ts` | `tests/confluenceEngine.test.ts`, `tests/stage3Verification.test.ts`; на `data/sample.csv` 0% за TP1, медиана `0.328 ATR` |
+| 8.2 | Конфиг порогов `CONFLUENCE_THRESHOLDS {minLayers: 4, minNet: 0.45, minScore: 0.70}` + исправление шапки файла | исправлено | `src/lib/confluenceEngine.ts` (`CONFLUENCE_THRESHOLDS`), `src/lib/unifiedForecastEngine.ts` | `tests/stage3Verification.test.ts`, `tests/stage7Bias.test.ts` |
+| 8.3 | Слой L3 голосует только при свежем свипе с возвратом (`barsSinceSweep ≤ sweepFreshBars`); притяжение неснятых пулов оставлено только в TP и модификаторе | исправлено | `src/lib/confluenceEngine.ts` (`sixLayers` -> L3), `src/lib/marketStructure.ts` | `tests/stage3Verification.test.ts`; доля активного L3 = `39.48%` на `data/sample.csv` и `30.78%` на 15 RW-сериях (цель `15–40%`) |
+| 8.4 | Параметризация `minRiskAtr` (`minAtr`) и сетка `{0.6, 0.8, 1.0, 1.2}` с разделением на 70% train / 30% OOS | исправлено | `src/lib/confluenceEngine.ts`, `src/lib/unifiedForecastEngine.ts`, `scripts/backtest.ts` (`--min-atr`, `--grid-min-atr`) | Train/OOS сетка на `data/sample.csv`: на синтетике сохранён `minAtr=0.6` без подгонки под OOS (`n < 100`, 95% ДИ пересекает 0) |
+| 8.5 | Передача реальных кэшируемых событий экономического календаря в `computeUnifiedForecast` / `computeConfluenceSetup`; `newsUnknown=true` в UI при недоступности | исправлено | `server.ts` (`getCachedEconomicCalendarEvents`, `/api/economic/calendar`, 3 вызова UFE), `src/components/AutonomousTradingStation.tsx` | `tests/stage6Verification.test.ts`, `tests/block5DefectVerification.test.ts` (HIGH −15/+5 блокирует; выходной/пустой не блокирует) |
+| 8.6 | Эмпирическая таблица касания уровней (вверх/вниз, `0.5..4.0 ATR`) + оценка `ATR/σ` по данным вместо `1.25`; подпись «историческая частота X% (n=…)» / «модельная верхняя оценка» | исправлено | `src/lib/forecastChartMath.ts` (`computeEmpiricalTouchTable`, `computeEmpiricalAtrToSigma`, `formatLevelProbabilityTag`), `src/lib/unifiedForecastEngine.ts`, `server.ts`, `src/components/AutonomousTradingStation.tsx` | `tests/stage6Verification.test.ts` (расхождение `0.00 п.п. ≤ 3 п.п.` при прямом пересчёте на 500 барах) |
+| 8.7 / 8.7б | Парсер `time\|timestamp\|datetime`, `--step`, `--oos`, `--window`, инкрементальный Wilder ATR, `getSessionSchedule(new Date(bar.time))`, исправленный `simulateSetupForward` (`LOSS_SL` при одновременном касании entry+SL, вход по краю зоны, 95% ДИ + колонка «оптимистичный») | исправлено | `scripts/backtest.ts`, `data/sample.csv` (18 000 синтетических баров), `reports/backtest_XAUUSD_15m.json` | `tests/backtestSimulator.test.ts` (6 тестов), `npx tsx scripts/backtest.ts data/sample.csv --step 1 --oos 0.3 --grid-min-atr --sym-gex` |
+| 8.8 | Проверка `vitest` (`5.1.2`), актуализация `CHANGELOG_AUDIT.md` и `README.md`, синхронизация `package-lock.json` (`npm ci && npm run verify`), усиленный тест уклона (`≥ 600` сетапов, `47–53%` LONG) | исправлено | `CHANGELOG_AUDIT.md`, `README.md`, `package-lock.json`, `tests/stage7Bias.test.ts` | `npm ci && npm run verify`, `tests/stage7Bias.test.ts` (40 зёрен) |
+| 8.9 | Закрытие `POST/GET /api/journal/trades` (изоляция по `owner`), `requireRole(["admin"])` на `/api/indicator/*` и `/api/ai-learning/forecasts/*`, `403` на чужие `user-preferences`, 12ч JWT + `jti` + серверный отзыв при logout/смене пароля, `timingSafeEqual` для `WEBHOOK_SECRET`, аудит неудачных логинов с IP | исправлено | `server/middlewares/auth.ts`, `server/routes/authRoutes.ts`, `server.ts`, `src/lib/apiClient.ts`, `src/App.tsx`, `tests/securityHardening.test.ts` | `tests/securityHardening.test.ts` (7 сценариев: 401, 403, изоляция, logout/revocation, HMAC/timingSafeEqual) |
+| 8.10 | Учёт индивидуальной экспирации страйков `tYears` / `dte` в `computeZeroGammaFlipWithMeta` (`tYearsApproximation: "per-strike" \| "uniform-horizon"`) во всех живых провайдерах | исправлено | `server/gexEngine.ts` (`GexStrikeData`, `computeZeroGammaFlipWithMeta`, Deribit/CBOE/Yahoo), `tests/stage4Verification.test.ts` | `tests/stage4Verification.test.ts` (Тест 7) |
+

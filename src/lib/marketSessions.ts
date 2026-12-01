@@ -507,6 +507,9 @@ function addDaysYmd(year: number, month: number, day: number, deltaDays: number)
   return `${y}-${m}-${dd}`;
 }
 
+const tradingDayKeyCache = new Map<string, string>();
+const TRADING_DAY_KEY_CACHE_MAX = 60_000;
+
 /**
  * Ключ торгового дня "YYYY-MM-DD" с учётом часового пояса и времени ролловера инструмента.
  * Для XAUUSD / форекс-подобных активов: 17:00 America/New_York (с автоматическим учётом DST).
@@ -517,11 +520,22 @@ export function getTradingDayKey(timeMsOrSec: number, symbol?: string): string {
   const timeMs = toMs(timeMsOrSec);
   if (!timeMs) return "1970-01-01";
   const rule = getTradingDayConfigForSymbol(symbol);
+  const minuteBucket = Math.floor(timeMs / 60_000);
+  const cacheKey = `${rule.assetClass}:${minuteBucket}`;
+  const cached = tradingDayKeyCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+
   const parts = getTzParts(timeMs, rule.timeZone);
   const minsOfDay = parts.hour * 60 + parts.minute;
   const rolloverMins = rule.rolloverHour * 60 + rule.rolloverMinute;
   const shiftDay = rolloverMins > 0 && minsOfDay >= rolloverMins ? 1 : 0;
-  return addDaysYmd(parts.year, parts.month, parts.day, shiftDay);
+  const key = addDaysYmd(parts.year, parts.month, parts.day, shiftDay);
+
+  if (tradingDayKeyCache.size >= TRADING_DAY_KEY_CACHE_MAX) {
+    tradingDayKeyCache.clear();
+  }
+  tradingDayKeyCache.set(cacheKey, key);
+  return key;
 }
 
 /**

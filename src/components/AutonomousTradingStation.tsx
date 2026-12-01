@@ -507,6 +507,8 @@ import {
   computeExpectedTouchBars,
   computeVolatilityCone,
   computeReflectionTouchProbability,
+  computeEmpiricalAtrToSigma,
+  lookupEmpiricalTouchProbability,
   formatScoreBadge,
   matchCalibrationBucketFrequency,
   formatLevelProbabilityTag,
@@ -736,6 +738,14 @@ const ChartOverlays: React.FC<ChartOverlaysProps> = React.memo(({
                           title={`Качество опционного потока GEX: ${ufeSetup.gexQuality}`}
                         >
                           GEX: {ufeSetup.gexQuality === "live" ? "живой" : ufeSetup.gexQuality === "stale" ? "устар." : ufeSetup.gexQuality === "synthetic" ? "синтет." : "н/д"}
+                        </span>
+                      )}
+                      {ufeSetup?.gates?.newsUnknown && (
+                        <span
+                          className="px-1 py-0.2 rounded text-[8.5px] font-mono bg-amber-500/20 text-amber-300 border border-amber-500/40"
+                          title="Экономический календарь временно недоступен — макро-гейт не проверен (newsUnknown=true)"
+                        >
+                          ⚠️ Новости: н/д
                         </span>
                       )}
                       {!useCll && (
@@ -4967,20 +4977,26 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
       ? indicatorOutput?.gex
       : null;
 
-    const atrSeriesChart = calculateATR(cleanCandles.length > 1 ? cleanCandles.slice(0, -1) : cleanCandles, 14);
+    const closedChartCandles = cleanCandles.length > 1 ? cleanCandles.slice(0, -1) : cleanCandles;
+    const atrSeriesChart = calculateATR(closedChartCandles, 14);
     const chartAtrVal =
       atrSeriesChart.length > 0 && Number.isFinite(atrSeriesChart[atrSeriesChart.length - 1])
         ? atrSeriesChart[atrSeriesChart.length - 1]
         : serverUnifiedForecast?.atr && serverUnifiedForecast.atr > 0
         ? serverUnifiedForecast.atr
         : Math.max(0.5, (lastCandle.high - lastCandle.low) || lastCandle.close * 0.002);
+    const empiricalAtrToSigma =
+      typeof serverUnifiedForecast?.atrToSigma === "number" && serverUnifiedForecast.atrToSigma > 0
+        ? serverUnifiedForecast.atrToSigma
+        : computeEmpiricalAtrToSigma(closedChartCandles, { atr: chartAtrVal });
     const chartGexQuality = serverUnifiedForecast?.gexQuality || (effectiveGex ? "live" : "unavailable");
     const { sigmaBar: chartSigmaBar, source: chartSigmaSource } = computeSigmaPerBar({
       atr: chartAtrVal,
       spot: lastCandle.close,
       tfSec,
       impliedVolPct: (effectiveGex as any)?.impliedVolAvg ?? null,
-      gexQuality: chartGexQuality
+      gexQuality: chartGexQuality,
+      atrToSigma: empiricalAtrToSigma
     });
 
     // Конус ожидаемого движения ±1σ / ±2σ от последней закрытой свечи
@@ -5083,7 +5099,8 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
           spot: lastCandle.close,
           tfSec,
           impliedVolPct: (effectiveGex as any)?.impliedVolAvg ?? null,
-          gexQuality: ufe.gexQuality
+          gexQuality: ufe.gexQuality,
+          atrToSigma: ufe.atrToSigma ?? empiricalAtrToSigma
         });
 
         const pullbackBars = computeExpectedTouchBars(Math.abs(lad.entryMid - lastCandle.close), ladSigmaBar) + idxOffset;
@@ -5136,7 +5153,8 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
             spot: lastCandle.close,
             tfSec,
             impliedVolPct: (effectiveGex as any)?.impliedVolAvg ?? null,
-            gexQuality: ufe.gexQuality
+            gexQuality: ufe.gexQuality,
+            atrToSigma: ufe.atrToSigma ?? empiricalAtrToSigma
           });
           const altTp1Bars = computeExpectedTouchBars(Math.abs(trendLad.planB.tp1 - lastCandle.close), altSigmaBar);
           const altTp2Bars = trendLad.planB.tp2
@@ -5169,14 +5187,27 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
         const slVal = isInPos ? lad.managedSl : lad.sl;
         const isBeMoved = isInPos && Math.abs(lad.managedSl - lad.sl) > 0.01;
 
+        const ladAtrForProb = lad.atr > 0 ? lad.atr : chartAtrVal;
         const { sigmaBar: ladProbSigma } = computeSigmaPerBar({
-          atr: lad.atr > 0 ? lad.atr : chartAtrVal,
+          atr: ladAtrForProb,
           spot: lastCandle.close,
           tfSec,
           impliedVolPct: (effectiveGex as any)?.impliedVolAvg ?? null,
-          gexQuality: ufe.gexQuality
+          gexQuality: ufe.gexQuality,
+          atrToSigma: ufe.atrToSigma ?? empiricalAtrToSigma
         });
         const calibratedTp1 = matchCalibrationBucketFrequency(lad.score, scenarioCalibration);
+        const resolveLevelProbTag = (targetPrice: number, tp1OutcomeCal?: { frequencyPct: number; sampleSize: number } | null) => {
+          const modelProb = computeReflectionTouchProbability(
+            Math.abs(targetPrice - lastCandle.close),
+            ladProbSigma,
+            ZIGZAG_TIMING_CONFIG.coneHorizonBars
+          );
+          const distAtr = ladAtrForProb > 0 ? Math.abs(targetPrice - lastCandle.close) / ladAtrForProb : 0;
+          const touchDir: "UP" | "DOWN" = targetPrice >= lastCandle.close ? "UP" : "DOWN";
+          const empTouch = lookupEmpiricalTouchProbability(ufe.empiricalTouchTable, distAtr, touchDir);
+          return formatLevelProbabilityTag(modelProb, empTouch, tp1OutcomeCal ?? null);
+        };
 
         // 6.1 Единая семантическая палитра для ТРЕНДА и КОНТРТРЕНДА
         const COL_ENTRY = "#f59e0b";
@@ -5205,8 +5236,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
           label: `${badgePrefix} ${lad.direction} ${formatScoreBadge(lad.score, ladLayersCount, ufe.gexQuality)}`
         });
 
-        // SL Line (shows managedSl when IN_POSITION and marks [BE] only if moved away from initial sl)
-        const slProb = computeReflectionTouchProbability(Math.abs(slVal - lastCandle.close), ladProbSigma, ZIGZAG_TIMING_CONFIG.coneHorizonBars);
+        // SL Line
         boundedLines.push({
           id: `${prefixId}_sl_line`,
           price: Number(slVal.toFixed(dec)),
@@ -5218,14 +5248,13 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
           lineWidth: lw,
           lineStyle: "dashed",
           opacity: alpha,
-          label: `${badgePrefix} ${isBeMoved ? "SL [BE]" : "SL"}: ${slVal.toFixed(dec)} (${formatLevelProbabilityTag(slProb, null)})`,
+          label: `${badgePrefix} ${isBeMoved ? "SL [BE]" : "SL"}: ${slVal.toFixed(dec)} (${resolveLevelProbTag(slVal)})`,
           labelBg: isBeMoved ? "rgba(6, 28, 20, 0.96)" : "rgba(30, 9, 13, 0.96)",
           labelBorderColor: COL_SL,
           labelTextColor: isBeMoved ? "#d1fae5" : "#fecdd3"
         });
 
         // Entry Line
-        const entryProb = computeReflectionTouchProbability(Math.abs(lad.entryMid - lastCandle.close), ladProbSigma, ZIGZAG_TIMING_CONFIG.coneHorizonBars);
         boundedLines.push({
           id: `${prefixId}_entry_line`,
           price: Number(lad.entryMid.toFixed(dec)),
@@ -5237,15 +5266,14 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
           lineWidth: lw,
           lineStyle: dash,
           opacity: alpha,
-          label: `${badgePrefix} ВХОД${isInPos ? " ✓" : ""}: ${lad.entryMid.toFixed(dec)} (${formatLevelProbabilityTag(entryProb, null)})`,
+          label: `${badgePrefix} ВХОД${isInPos ? " ✓" : ""}: ${lad.entryMid.toFixed(dec)} (${resolveLevelProbTag(lad.entryMid)})`,
           labelBg: "rgba(28, 19, 6, 0.96)",
           labelBorderColor: "#fbbf24",
           labelTextColor: "#fef3c7"
         });
 
-        // TP1 Line (strictly single R-label + reflection touch probability + calibrated empirical frequency if n>=30)
+        // TP1 Line
         const cleanTp1Tag = stripDuplicateRFromTag(lad.tp1.tag);
-        const tp1Prob = computeReflectionTouchProbability(Math.abs(lad.tp1.price - lastCandle.close), ladProbSigma, ZIGZAG_TIMING_CONFIG.coneHorizonBars);
         boundedLines.push({
           id: `${prefixId}_tp1_line`,
           price: Number(lad.tp1.price.toFixed(dec)),
@@ -5257,7 +5285,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
           lineWidth: lw,
           lineStyle: dash,
           opacity: alpha,
-          label: `${badgePrefix} TP1: ${lad.tp1.price.toFixed(dec)}${cleanTp1Tag ? ` ${cleanTp1Tag}` : ""} +${lad.tp1.r}R • ${formatLevelProbabilityTag(tp1Prob, calibratedTp1)}`,
+          label: `${badgePrefix} TP1: ${lad.tp1.price.toFixed(dec)}${cleanTp1Tag ? ` ${cleanTp1Tag}` : ""} +${lad.tp1.r}R • ${resolveLevelProbTag(lad.tp1.price, calibratedTp1)}`,
           labelBg: "rgba(6, 26, 20, 0.96)",
           labelBorderColor: COL_TP1,
           labelTextColor: "#d1fae5"
@@ -5266,7 +5294,6 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
         // TP2 Line (strictly hidden in SCALP mode)
         if (!isScalpLad && lad.tp2 != null) {
           const cleanTp2Tag = stripDuplicateRFromTag(lad.tp2.tag);
-          const tp2Prob = computeReflectionTouchProbability(Math.abs(lad.tp2.price - lastCandle.close), ladProbSigma, ZIGZAG_TIMING_CONFIG.coneHorizonBars);
           boundedLines.push({
             id: `${prefixId}_tp2_line`,
             price: Number(lad.tp2.price.toFixed(dec)),
@@ -5278,7 +5305,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
             lineWidth: lw,
             lineStyle: dash,
             opacity: alpha,
-            label: `${badgePrefix} TP2: ${lad.tp2.price.toFixed(dec)}${cleanTp2Tag ? ` ${cleanTp2Tag}` : ""} +${lad.tp2.r}R • ${formatLevelProbabilityTag(tp2Prob, null)}`,
+            label: `${badgePrefix} TP2: ${lad.tp2.price.toFixed(dec)}${cleanTp2Tag ? ` ${cleanTp2Tag}` : ""} +${lad.tp2.r}R • ${resolveLevelProbTag(lad.tp2.price)}`,
             labelBg: "rgba(7, 22, 34, 0.96)",
             labelBorderColor: COL_TP2,
             labelTextColor: "#e0f2fe"
@@ -5288,7 +5315,6 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
         // TP3 Line (hidden by default unless showTp3=true; always hidden in SCALP or COUNTER)
         if (showTp3 && !isCounter && !isScalpLad && lad.tp3 != null) {
           const cleanTp3Tag = stripDuplicateRFromTag(lad.tp3.tag);
-          const tp3Prob = computeReflectionTouchProbability(Math.abs(lad.tp3.price - lastCandle.close), ladProbSigma, ZIGZAG_TIMING_CONFIG.coneHorizonBars);
           boundedLines.push({
             id: `${prefixId}_tp3_line`,
             price: Number(lad.tp3.price.toFixed(dec)),
@@ -5300,7 +5326,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
             lineWidth: 1.0,
             lineStyle: "dotted",
             opacity: alpha,
-            label: `${badgePrefix} TP3: ${lad.tp3.price.toFixed(dec)}${cleanTp3Tag ? ` ${cleanTp3Tag}` : ""} +${lad.tp3.r}R • ${formatLevelProbabilityTag(tp3Prob, null)}`,
+            label: `${badgePrefix} TP3: ${lad.tp3.price.toFixed(dec)}${cleanTp3Tag ? ` ${cleanTp3Tag}` : ""} +${lad.tp3.r}R • ${resolveLevelProbTag(lad.tp3.price)}`,
             labelBg: "rgba(20, 10, 36, 0.96)",
             labelBorderColor: COL_TP3,
             labelTextColor: "#ede9fe"
@@ -7876,6 +7902,14 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
                               <span className="text-amber-300 text-[9.5px] bg-amber-500/10 px-1 py-0.2 rounded border border-amber-500/30">
                                 {dp?.banner?.adrText || formatAdrLabel(serverUnifiedForecast?.adr)}
                               </span>
+                              {serverUnifiedForecast?.gates?.newsUnknown && (
+                                <span
+                                  className="text-amber-300 text-[9px] font-sans font-bold bg-amber-500/15 px-1 py-0.2 rounded border border-amber-500/40"
+                                  title="Календарь экономических новостей недоступен (newsUnknown=true)"
+                                >
+                                  ⚠️ Новости: н/д
+                                </span>
+                              )}
                               {isScalpActive && (
                                 <span className="text-amber-300 text-[9px] font-sans font-bold bg-amber-500/15 px-1 py-0.2 rounded border border-amber-500/40">
                                   🎯 СКАЛЬП: только TP1

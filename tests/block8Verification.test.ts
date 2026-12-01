@@ -69,57 +69,37 @@ function makeRichTrendCandles(
   basePrice = 4000
 ): CandleLike[] {
   const candles: CandleLike[] = [];
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < count; i++) {
+    let c = basePrice;
+    if (i < 12) c = basePrice - 2 - i * 0.28;
+    else if (i < 24) c = basePrice - 6 + (i - 12) * 1.4;
+    else if (i < 36) c = basePrice + 10 - (i - 24) * 1.1;
+    else if (i < 44) c = basePrice - 3 + (i - 36) * 2.2;
+    else if (i < 52) c = basePrice + 15 - (i - 44) * 2.3;
+    else if (i < 60) c = basePrice - 3 + (i - 52) * 2.6;
+    else if (i < 74) c = basePrice + 18 - (i - 60) * 1.25;
+    else c = basePrice - 0.5 + (i - 74) * 0.22;
+
     candles.push({
       time: Math.floor((endMs - (count - 1 - i) * stepMs) / 1000),
-      open: basePrice,
-      high: basePrice + 3,
-      low: basePrice - 4,
-      close: basePrice + 1,
-      volume: 200
+      open: c - 0.5,
+      high: c + 2.5,
+      low: c - 2.5,
+      close: c + 0.5,
+      volume: i >= 74 ? 1200 : (i >= 40 && i <= 65 ? 1100 : 300)
     });
   }
-  candles[8].low = basePrice - 10;
-  candles[18].low = basePrice - 9.9;
-  candles[10].high = basePrice + 50;
-  candles[10].open = basePrice + 40;
-  candles[10].close = basePrice + 45;
-  candles[25].high = basePrice + 50.2;
-  candles[25].open = basePrice + 40;
-  candles[25].close = basePrice + 45;
-  candles[30].low = basePrice - 15;
-  candles[30].close = basePrice - 2;
-
-  for (let i = 40; i < 70; i++) {
-    candles.push({
-      time: Math.floor((endMs - (count - 1 - i) * stepMs) / 1000),
-      open: basePrice - 2,
-      high: basePrice + 4,
-      low: basePrice - 4,
-      close: basePrice + 1,
-      volume: 1200
-    });
-  }
-  candles[68].open = basePrice - 2;
-  candles[68].high = basePrice + 3;
-  candles[68].low = basePrice - 10;
-  candles[68].close = basePrice + 0.5;
-  candles[68].volume = 4000;
-  candles[69].open = basePrice + 0.5;
-  candles[69].high = basePrice + 6;
-  candles[69].low = basePrice - 1;
-  candles[69].close = basePrice + 5;
-  candles[69].volume = 800;
-
-  for (let i = 70; i < count; i++) {
-    candles.push({
-      time: Math.floor((endMs - (count - 1 - i) * stepMs) / 1000),
-      open: basePrice + 20,
-      high: basePrice + 24,
-      low: basePrice + 18,
-      close: basePrice + 22,
-      volume: 300
-    });
+  if (count >= 86) {
+    candles[12].low = basePrice - 6.2;
+    candles[24].high = basePrice + 10.0;
+    candles[36].low = basePrice - 5.0;
+    candles[44].high = basePrice + 14.0;
+    candles[52].low = basePrice - 4.9;
+    candles[60].high = basePrice + 18.0;
+    candles[82] = { ...candles[82], open: basePrice - 1.0, high: basePrice + 1.5, low: basePrice - 5.8, close: basePrice + 0.5, volume: 1500 };
+    candles[83] = { ...candles[83], open: basePrice + 0.5, high: basePrice + 1.0, low: basePrice - 1.5, close: basePrice - 1.0, volume: 200 };
+    candles[84] = { ...candles[84], open: basePrice - 1.0, high: basePrice + 3.0, low: basePrice - 3.5, close: basePrice + 0.2, volume: 6500 };
+    candles[85] = { ...candles[85], open: basePrice + 0.2, high: basePrice + 3.0, low: basePrice - 0.2, close: basePrice + 1.8, volume: 1200 };
   }
   return candles;
 }
@@ -281,7 +261,7 @@ async function run() {
   {
     const baseMs = Date.UTC(2026, 0, 15, 12, 0, 0);
     const candles86 = makeRichTrendCandles(baseMs, 86, 900_000, 4000);
-    const gex = { callWall: 4080, putWall: 3920, gammaFlip: 3990, maxPain: 4020, regime: "POSITIVE_GAMMA", spotPrice: 4022 };
+    const gex = { callWall: 4080, putWall: 3999, gammaFlip: 3990, maxPain: 4020, regime: "POSITIVE_GAMMA", spotPrice: 4001.8 };
 
     clearUfeAntiFlickerCache();
     clearDualPlanCache();
@@ -289,7 +269,7 @@ async function run() {
       candles: candles86,
       symbol: "XAUUSD",
       timeframe: "1h",
-      currentPrice: 4022,
+      currentPrice: 4001.8,
       adr: { available: true, adr14: 40, todayRange: 36, usedPct: 90 },
       adrPct: 90,
       gexReport: gex,
@@ -303,7 +283,7 @@ async function run() {
       gex,
       { adr: { available: true, adr14: 40, todayRange: 36, usedPct: 90 } },
       getSessionSchedule(new Date(baseMs)),
-      { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 4022, skipAntiRepaint: true }
+      { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 4001.8, skipAntiRepaint: true }
     );
     assert.notStrictEqual(dpScalp.trend.status, "WAIT", `8.5 validateAndCapTrendSetup обязан пропустить SCALP, получено ${JSON.stringify(dpScalp.trend)}`);
     if (dpScalp.trend.status !== "WAIT") {
@@ -341,19 +321,19 @@ async function run() {
     const candles86 = makeRichTrendCandles(baseMs, 86, 900_000, 4000);
     // Узкий GEX коридор: CW=4032 (TP1 пойдёт к ~4032), а выше CW реальных структурных уровней нет -> tp2=null
     const tightGex = {
-      callWall: 4032,
-      putWall: 3980,
+      callWall: 4022,
+      putWall: 3998,
       gammaFlip: 3995,
       maxPain: 4010,
       regime: "POSITIVE_GAMMA",
-      spotPrice: 4018
+      spotPrice: 4001.5
     };
     clearUfeAntiFlickerCache();
     const res = computeUnifiedForecast({
       candles: candles86,
       symbol: "XAUUSD",
       timeframe: "15m",
-      currentPrice: 4018,
+      currentPrice: 4001.5,
       gexReport: tightGex,
       adr: { available: true, adr14: 40, todayRange: 16, usedPct: 40 },
       now: baseMs,
@@ -387,7 +367,7 @@ async function run() {
   {
     const baseMs = Date.UTC(2026, 0, 15, 12, 0, 0);
     const candles86 = makeRichTrendCandles(baseMs, 86, 3600_000, 4000);
-    const gex1 = { callWall: 4080, putWall: 3920, gammaFlip: 3990, maxPain: 4020, regime: "POSITIVE_GAMMA", spotPrice: 4022 };
+    const gex1 = { callWall: 4080, putWall: 3999, gammaFlip: 3990, maxPain: 4020, regime: "POSITIVE_GAMMA", spotPrice: 4001.8 };
     const sched = getSessionSchedule(new Date(baseMs));
 
     clearUfeAntiFlickerCache();
@@ -396,10 +376,10 @@ async function run() {
       candles: candles86,
       symbol: "XAUUSD",
       timeframe: "1h",
-      currentPrice: 4022,
+      currentPrice: 4001.8,
       adr: { available: true, adr14: 40, todayRange: 16, usedPct: 40 },
       gexReport: gex1,
-      legacyWave: { direction: "LONG", entry: 4018, sl: 4002, tp1: 4045, tp2: 4065, confidence: 85 },
+      legacyWave: { direction: "LONG", entry: 4001, sl: 3992, tp1: 4025, tp2: 4050, confidence: 85 },
       now: baseMs,
       skipStateTracking: true
     });
@@ -409,7 +389,7 @@ async function run() {
       gex1,
       { adr: { available: true, adr14: 40, todayRange: 16, usedPct: 40 } },
       sched,
-      { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 4022, anchorBarTime: baseMs }
+      { symbol: "XAUUSD", workingTimeframe: "15m", currentPrice: 4001.8, anchorBarTime: baseMs }
     );
     assert.notStrictEqual(dp1.trend.status, "WAIT", "8.9 Базовый тренд должен быть активным для теста замка");
     if (dp1.trend.status !== "WAIT") {

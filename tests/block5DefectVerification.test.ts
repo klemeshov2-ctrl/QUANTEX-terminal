@@ -267,7 +267,30 @@ async function run() {
     });
     assert.strictEqual(cllOpen.gates.newsBlock, false, "5.4 Вне окна события newsBlock должен быть false");
 
-    console.log(`✅ [PASS] 5.4: Календарный макро-гейт (HIGH событие -> BLOCKED, без календаря -> newsUnknown=true) OK`);
+    // 8.5 Выходной день (суббота) и пустой календарь не блокируют вход новостным гейтом
+    const saturdayUtc = Date.UTC(2026, 0, 17, 13, 30, 0); // Суббота
+    const cllWeekend = computeConfluenceSetup({
+      candles: makeWinterCandlesAtUtc(saturdayUtc),
+      gexReport: gex,
+      symbol: "XAUUSD",
+      timeframe: "15m",
+      economicEvents: [{ title: "US Core CPI m/m", importance: "HIGH", timestampMs: saturdayUtc }],
+      now: saturdayUtc
+    });
+    assert.strictEqual(cllWeekend.gates.newsBlock, false, "8.5 В выходной день новостной гейт не блокирует вход");
+
+    const cllEmpty = computeConfluenceSetup({
+      candles: makeWinterCandlesAtUtc(winter1630Msk),
+      gexReport: gex,
+      symbol: "XAUUSD",
+      timeframe: "15m",
+      economicEvents: [],
+      now: winter1630Msk
+    });
+    assert.strictEqual(cllEmpty.gates.newsBlock, false, "8.5 Без событий newsBlock=false");
+    assert.strictEqual(cllEmpty.gates.newsUnknown, false, "8.5 При пустом валидном календаре newsUnknown=false");
+
+    console.log(`✅ [PASS] 5.4 + 8.5: Календарный макро-гейт (HIGH событие -> BLOCKED, без календаря -> newsUnknown=true, выходной/без событий -> открыт) OK`);
   }
 
   // -------------------------------------------------------------------------
@@ -276,61 +299,38 @@ async function run() {
   {
     const baseTimeMs = Date.UTC(2026, 0, 15, 12, 0, 0); // 15:00 MSK (London active)
     const bullCandles: CandleLike[] = [];
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 86; i++) {
+      let c = 4000;
+      if (i < 12) c = 3998 - i * 0.28;
+      else if (i < 24) c = 3994 + (i - 12) * 1.4;
+      else if (i < 36) c = 4010 - (i - 24) * 1.1;
+      else if (i < 44) c = 3997 + (i - 36) * 2.2;
+      else if (i < 52) c = 4015 - (i - 44) * 2.3;
+      else if (i < 60) c = 3997 + (i - 52) * 2.6;
+      else if (i < 74) c = 4018 - (i - 60) * 1.3;
+      else c = 3999.0 + (i - 74) * 0.25;
       bullCandles.push({
         time: Math.floor((baseTimeMs - (85 - i) * 900_000) / 1000),
-        open: 4000,
-        high: 4003,
-        low: 3996,
-        close: 4001,
-        volume: 200
+        open: c - 0.5,
+        high: c + 2.5,
+        low: c - 2.5,
+        close: c + 0.5,
+        volume: i >= 74 ? 1200 : (i >= 40 && i <= 65 ? 1100 : 300)
       });
     }
-    bullCandles[8].low = 3990.0;
-    bullCandles[18].low = 3990.1;
-    bullCandles[10].high = 4050.0;
-    bullCandles[10].open = 4040.0;
-    bullCandles[10].close = 4045.0;
-    bullCandles[25].high = 4050.2;
-    bullCandles[25].open = 4040.0;
-    bullCandles[25].close = 4045.0;
-    bullCandles[30].low = 3985.0;
-    bullCandles[30].close = 3998.0;
+    bullCandles[12].low = 3993.8;
+    bullCandles[24].high = 4010.0;
+    bullCandles[36].low = 3995.0;
+    bullCandles[44].high = 4014.0;
+    bullCandles[52].low = 3995.1;
+    bullCandles[60].high = 4018.0;
+    // Свежий свип EQL (бар 82, 3 бара от конца <= 12) + бычье поглощение на 84 (body/range < 0.35, высокий z-объём)
+    bullCandles[82] = { ...bullCandles[82], open: 3999.0, high: 4004.0, low: 3994.2, close: 4000.5, volume: 1500 };
+    bullCandles[83] = { ...bullCandles[83], open: 4000.5, high: 4004.5, low: 3998.5, close: 3999.0, volume: 200 };
+    bullCandles[84] = { ...bullCandles[84], open: 3999.0, high: 4005.0, low: 3996.5, close: 4000.2, volume: 6500 };
+    bullCandles[85] = { ...bullCandles[85], open: 4000.2, high: 4005.5, low: 3999.8, close: 4001.8, volume: 1200 };
 
-    for (let i = 40; i < 70; i++) {
-      const dist = Math.abs(4000 - (3998 + (i % 5)));
-      bullCandles.push({
-        time: Math.floor((baseTimeMs - (85 - i) * 900_000) / 1000),
-        open: 3998,
-        high: 4004,
-        low: 3996,
-        close: 4001,
-        volume: Math.round(500 + 1500 * Math.exp(-((dist * dist) / 50)))
-      });
-    }
-    bullCandles[68].open = 3998.0;
-    bullCandles[68].high = 4003.0;
-    bullCandles[68].low = 3990.0;
-    bullCandles[68].close = 4000.5;
-    bullCandles[68].volume = 4000;
-    bullCandles[69].open = 4000.5;
-    bullCandles[69].high = 4006.0;
-    bullCandles[69].low = 3999.0;
-    bullCandles[69].close = 4005.0;
-    bullCandles[69].volume = 800;
-
-    for (let i = 70; i < 86; i++) {
-      bullCandles.push({
-        time: Math.floor((baseTimeMs - (85 - i) * 900_000) / 1000),
-        open: 4020,
-        high: 4024,
-        low: 4018,
-        close: 4022,
-        volume: 700
-      });
-    }
-
-    const gexBull = { spotPrice: 4022, callWall: 4080, putWall: 3998, gammaFlip: 3990, maxPain: 4020, regime: "+GAMMA (Mean Reversion)" };
+    const gexBull = { spotPrice: 4001.8, callWall: 4080, putWall: 3999, gammaFlip: 3990, maxPain: 4020, regime: "+GAMMA (Mean Reversion)" };
     const sched = getSessionSchedule(new Date(baseTimeMs));
 
     clearUfeAntiFlickerCache();
@@ -340,14 +340,14 @@ async function run() {
       schedule: sched,
       symbol: "XAUUSD",
       timeframe: "15m",
-      currentPrice: 4022,
+      currentPrice: 4001.8,
       adrPct: 40,
       adr: { available: true, adr14: 25, todayRange: 10, usedPct: 40 },
       legacyWave: {
         direction: "LONG",
-        entry: 4005,
-        sl: 3995,
-        tp1: 4030,
+        entry: 4001,
+        sl: 3992,
+        tp1: 4025,
         tp2: 4050,
         confidence: 85
       },
@@ -366,7 +366,7 @@ async function run() {
       schedule: sched,
       symbol: "XAUUSD",
       timeframe: "15m",
-      currentPrice: 4022,
+      currentPrice: 4001.8,
       adrPct: 40,
       adr: { available: true, adr14: 25, todayRange: 10, usedPct: 40 },
       legacyWave: null,

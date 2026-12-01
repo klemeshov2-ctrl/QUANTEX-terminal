@@ -28,7 +28,7 @@ export function setStoredJwtToken(token: string, user?: any) {
   localStorage.setItem("quantex_auth_token", token);
   sessionStorage.setItem("st_server_auth_token", token);
   try {
-    document.cookie = `quantex_auth_token=${token}; path=/; max-age=604800; SameSite=Lax`;
+    document.cookie = `quantex_auth_token=${token}; path=/; max-age=43200; SameSite=Lax`;
   } catch {}
   if (user) {
     localStorage.setItem("quantex_active_user", JSON.stringify(user));

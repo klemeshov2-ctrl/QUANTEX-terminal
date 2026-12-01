@@ -4,11 +4,11 @@
  * Математический движок институционального консенсуса и ступенчатых прогнозных линий:
  * 1. Volume Profile (POC, VAH, VAL на 200 барах, 70% Value Area)
  * 2. Детектор пулов ликвидности (EQH, EQL, Session High/Low, PDH, PDL)
- * 3. 6 слоёв консенсуса (GEX, Volume Profile, Liquidity Pools, Order Flow, SMC, Session Timing)
- * 4. Правила валидации: Score >= 0.70, слоёв >= 4, обязательное участие L1 или L2
- * 5. Расчет зоны входа (пересечение), SL за инвалидацией/пулом + буфер, R: 0.6–1.6 ATR, TP1 >= 1.5R, TP2 >= 2.6R и >= TP1 + 0.8 ATR, TP3 runner
- * 6. Гейты (новостное окно по сезонам, ADR > 85% скальп, режим гаммы)
- * 7. Реплей состояний и сценарии Плана Б: B-MISS, B-SWEEP, B-FLIP
+ * 3. 6 слоёв консенсуса (GEX, Volume Profile, Liquidity Pools [только свежие свипы], Order Flow, SMC, Session Timing)
+ * 4. Правила валидации: CONFLUENCE_THRESHOLDS {minLayers=4, minNet=0.45, minScore=0.70}, участие L1 или L2
+ * 5. Валидация цены при создании ST0_PENDING: close не за TP1/SL, |close-entryMid| <= MAX_ENTRY_DIST_ATR (1.0 ATR), ход <= 50% до TP1 без касания входа
+ * 6. Расчет зоны входа (пересечение), SL за инвалидацией/пулом + буфер, R: [RISK_LIMITS.minAtr .. maxAtr], TP1 >= 1.5R, TP2 >= 2.6R и >= TP1 + 0.8 ATR, TP3 runner
+ * 7. Гейты (реальный экономический календарь, ADR >= 85% скальп, режим гаммы) и сценарии Плана Б: B-MISS, B-SWEEP, B-FLIP
  */
 
 import { getSessionSchedule, SessionSchedule, toMs } from "./marketSessions";
@@ -24,6 +24,14 @@ import {
 } from "./marketStructure";
 
 export { toMs, resolveBarOutcome };
+
+export const CONFLUENCE_THRESHOLDS = {
+  minLayers: 4,
+  minNet: 0.45,
+  minScore: 0.70
+} as const;
+
+export const MAX_ENTRY_DIST_ATR = 1.0;
 
 export type GexQuality = "live" | "stale" | "synthetic" | "unavailable";
 
@@ -198,9 +206,13 @@ export function sixLayers(
   adrPct = 50,
   volumeProfile?: VolumeProfileResult | null,
   liquidityPools?: LiquidityPoolItem[],
-  symbol = "XAUUSD"
+  symbol = "XAUUSD",
+  precomputedAtr?: number
 ): ConfluenceLayer[] {
-  const rawAtr = computeAtr(candles, 14);
+  const rawAtr =
+    typeof precomputedAtr === "number" && Number.isFinite(precomputedAtr) && precomputedAtr > 0
+      ? precomputedAtr
+      : computeAtr(candles, 14);
   const hasValidAtr = Number.isFinite(rawAtr) && rawAtr > 0;
   const atr = hasValidAtr ? rawAtr : 0;
   const lastBar = candles && candles.length > 0 ? candles[candles.length - 1] : null;
@@ -241,28 +253,30 @@ export function sixLayers(
     const minC = slice.length > 0 ? Math.min(...slice.map(c => c.low)) : curPrice;
     const maxC = slice.length > 0 ? Math.max(...slice.map(c => c.high)) : curPrice;
 
-    const pwTested = pw && ((minC <= pw + 1.2 * atr && maxC >= pw - 1.2 * atr) || Math.abs(curPrice - pw) <= 1.8 * atr);
-    const cwTested = cw && ((minC <= cw + 1.2 * atr && maxC >= cw - 1.2 * atr) || Math.abs(curPrice - cw) <= 1.8 * atr);
+    const pwValid = pw !== null && Number.isFinite(pw) && pw > 0 && ((minC <= pw + 1.2 * atr && maxC >= pw - 1.2 * atr) || Math.abs(curPrice - pw) <= 1.8 * atr) && curPrice >= pw - 0.5 * atr;
+    const cwValid = cw !== null && Number.isFinite(cw) && cw > 0 && ((minC <= cw + 1.2 * atr && maxC >= cw - 1.2 * atr) || Math.abs(curPrice - cw) <= 1.8 * atr) && curPrice <= cw + 0.5 * atr;
+    const distPw = pwValid && pw !== null ? Math.abs(curPrice - pw) : Infinity;
+    const distCw = cwValid && cw !== null ? Math.abs(curPrice - cw) : Infinity;
 
-    if (pwTested && curPrice >= pw - 0.5 * atr) {
+    if (pwValid && pw !== null && distPw < distCw - 1e-6) {
       bias = "LONG";
       zone = [pw - 0.2 * atr, pw + 0.3 * atr];
       tag = `[CW/PW: PW ${pw.toFixed(0)}]`;
       active = true;
       rationale = `Тест Put Wall (${pw.toFixed(1)}) как институциональной поддержки`;
-    } else if (cwTested && curPrice <= cw + 0.5 * atr) {
+    } else if (cwValid && cw !== null && distCw < distPw - 1e-6) {
       bias = "SHORT";
       zone = [cw - 0.3 * atr, cw + 0.2 * atr];
       tag = `[CW/PW: CW ${cw.toFixed(0)}]`;
       active = true;
       rationale = `Тест Call Wall (${cw.toFixed(1)}) как институционального потолка`;
-    } else if (flip && isPosGamma && curPrice >= flip && curPrice <= flip + 1.0 * atr) {
+    } else if (flip && isPosGamma && curPrice > flip && curPrice <= flip + 1.0 * atr) {
       bias = "LONG";
       zone = [flip - 0.15 * atr, flip + 0.3 * atr];
       tag = `[Flip: ${flip.toFixed(0)}]`;
       active = true;
       rationale = `Отскок от Gamma Flip в режиме Positive Gamma`;
-    } else if (flip && !isPosGamma && curPrice <= flip && curPrice >= flip - 1.0 * atr) {
+    } else if (flip && !isPosGamma && curPrice < flip && curPrice >= flip - 1.0 * atr) {
       bias = "SHORT";
       zone = [flip - 0.3 * atr, flip + 0.15 * atr];
       tag = `[Flip: ${flip.toFixed(0)}]`;
@@ -342,7 +356,7 @@ export function sixLayers(
 
   // -----------------------------------------------------------
   // L3: Liquidity Pools & Sweeps (Weight 0.18)
-  // Свежесть свипа (sweepFresh <= 20 баров) и сортировка по близости к цене
+  // Свежесть свипа (barsSinceSweep <= sweepFreshBars) и возврат за уровень пула
   // -----------------------------------------------------------
   {
     let bias: LayerBias = "NEUTRAL";
@@ -371,8 +385,8 @@ export function sixLayers(
       .filter(p => (p.type === "EQL" || p.type === "PDL") && !p.swept && curPrice > p.price && Math.abs(p.price - curPrice) <= 5.0 * Math.max(atr, 0.1))
       .sort((a, b) => Math.abs(a.price - curPrice) - Math.abs(b.price - curPrice))[0];
 
-    const sweptLowOk = Boolean(sweptLow && curPrice >= sweptLow.price - 0.5 * atr);
-    const sweptHighOk = Boolean(sweptHigh && curPrice <= sweptHigh.price + 0.5 * atr);
+    const sweptLowOk = Boolean(sweptLow && curPrice >= sweptLow.price);
+    const sweptHighOk = Boolean(sweptHigh && curPrice <= sweptHigh.price);
     const distSweptLow = sweptLowOk && sweptLow ? Math.abs(sweptLow.price - curPrice) : Infinity;
     const distSweptHigh = sweptHighOk && sweptHigh ? Math.abs(sweptHigh.price - curPrice) : Infinity;
 
@@ -384,25 +398,21 @@ export function sixLayers(
       zone = [sweptLow.price - 0.1 * atr, Math.min(curPrice + 0.3 * atr, sweptLow.price + 0.8 * atr)];
       tag = `[LIQ: ${sweptLow.type} Свип]`;
       active = true;
-      rationale = `Свип стопов под ${sweptLow.type} (${sweptLow.price.toFixed(1)}) и возврат`;
+      rationale = `Свип стопов под ${sweptLow.type} (${sweptLow.price.toFixed(1)}) и возврат (bars=${sweptLow.barsSinceSweep ?? 0})`;
     } else if (sweptHighOk && sweptHigh && distSweptHigh < distSweptLow - 1e-6) {
       bias = "SHORT";
       zone = [Math.max(curPrice - 0.3 * atr, sweptHigh.price - 0.8 * atr), sweptHigh.price + 0.1 * atr];
       tag = `[LIQ: ${sweptHigh.type} Свип]`;
       active = true;
-      rationale = `Свип стопов над ${sweptHigh.type} (${sweptHigh.price.toFixed(1)}) и возврат`;
+      rationale = `Свип стопов над ${sweptHigh.type} (${sweptHigh.price.toFixed(1)}) и возврат (bars=${sweptHigh.barsSinceSweep ?? 0})`;
     } else if (unsweptHigh && distUnsweptHigh < distUnsweptLow - 1e-6) {
-      bias = "LONG";
-      zone = [curPrice - 0.2 * atr, curPrice + 0.2 * atr];
+      // Неснятые пулы не голосуют за направление (используются только как цели TP и модификатор уверенности)
       tag = `[LIQ: Цель ${unsweptHigh.type}]`;
-      active = true;
-      rationale = `Притяжение к неснятому пулу ликвидности ${unsweptHigh.type} (${unsweptHigh.price.toFixed(1)})`;
+      rationale = `Ближайшая цель TP: неснятый пул ${unsweptHigh.type} (${unsweptHigh.price.toFixed(1)}), ожидание свежего свипа`;
     } else if (unsweptLow && distUnsweptLow < distUnsweptHigh - 1e-6) {
-      bias = "SHORT";
-      zone = [curPrice - 0.2 * atr, curPrice + 0.2 * atr];
+      // Неснятые пулы не голосуют за направление (используются только как цели TP и модификатор уверенности)
       tag = `[LIQ: Цель ${unsweptLow.type}]`;
-      active = true;
-      rationale = `Притяжение к неснятому пулу ликвидности ${unsweptLow.type} (${unsweptLow.price.toFixed(1)})`;
+      rationale = `Ближайшая цель TP: неснятый пул ${unsweptLow.type} (${unsweptLow.price.toFixed(1)}), ожидание свежего свипа`;
     }
 
     layers.push({
@@ -688,6 +698,20 @@ export interface ComputeConfluenceSetupParams {
   skipSetupPersistence?: boolean;
   /** Изоляция ключей хранилища между сессиями/тестами */
   cacheScope?: string;
+  /** Переопределение порогов консенсуса (для walk-forward исследований) */
+  thresholds?: {
+    minLayers?: number;
+    minNet?: number;
+    minScore?: number;
+  };
+  /** Максимальное допустимое расстояние от close до entryMid в долях ATR (по умолчанию MAX_ENTRY_DIST_ATR) */
+  maxEntryDistAtr?: number;
+  /** Минимальный риск в долях ATR (по умолчанию RISK_LIMITS.minAtr) */
+  minRiskAtr?: number;
+  /** Предвычисленные ATR, VP и пулы ликвидности (ускорение UFE/бэктеста без изменения результата) */
+  precomputedAtr?: number;
+  precomputedVp?: VolumeProfileResult | null;
+  precomputedPools?: LiquidityPoolItem[];
 }
 
 function parseCalendarEventTimeMs(ev: EconomicCalendarEvent): number | null {
@@ -746,12 +770,27 @@ export function computeConfluenceSetup(
     economicEvents,
     now,
     skipSetupPersistence = false,
-    cacheScope = "default"
+    cacheScope = "default",
+    thresholds: thresholdOverrides,
+    maxEntryDistAtr = MAX_ENTRY_DIST_ATR,
+    minRiskAtr = RISK_LIMITS.minAtr,
+    precomputedAtr,
+    precomputedVp,
+    precomputedPools
   } = params;
+
+  const resolvedThresholds = {
+    minLayers: thresholdOverrides?.minLayers ?? CONFLUENCE_THRESHOLDS.minLayers,
+    minNet: thresholdOverrides?.minNet ?? CONFLUENCE_THRESHOLDS.minNet,
+    minScore: thresholdOverrides?.minScore ?? CONFLUENCE_THRESHOLDS.minScore
+  };
 
   // Детерминированная метка времени: если now не передан, привязываемся к времени последнего закрытого бара
   const timestamp = typeof now === "number" ? now : (lastBarTimeMs > 0 ? lastBarTimeMs : Date.now());
-  const atr = computeAtr(candles, 14);
+  const atr =
+    typeof precomputedAtr === "number" && Number.isFinite(precomputedAtr) && precomputedAtr > 0
+      ? precomputedAtr
+      : computeAtr(candles, 14);
   const hasValidAtr = Number.isFinite(atr) && atr > 0;
   const curPrice = params.currentPrice ?? (lastRawBar ? lastRawBar.close : (lastBar ? lastBar.close : 0));
   const gexQuality = resolveGexQuality(gexReport);
@@ -1018,11 +1057,11 @@ export function computeConfluenceSetup(
   // Compute Volume Profile & Liquidity Pools по закрытым барам
   const vpLookback =
     timeframe === "1d" ? 40 : timeframe === "4h" ? 60 : timeframe === "1h" ? 100 : 200;
-  const vp = computeVolumeProfile(candles, vpLookback);
-  const pools = detectLiquidityPools(candles, 0.0008, symbol);
+  const vp = precomputedVp !== undefined ? precomputedVp : computeVolumeProfile(candles, vpLookback);
+  const pools = precomputedPools !== undefined ? precomputedPools : detectLiquidityPools(candles, 0.0008, symbol);
 
   // Compute all 6 layers (с проверкой качества GEX)
-  const allLayers = sixLayers(candles, usableGex, schedule, adrPct, vp, pools, symbol);
+  const allLayers = sixLayers(candles, usableGex, schedule, adrPct, vp, pools, symbol, atr);
 
   // Голосование строго направленных слоёв L1..L5; L6 — нейтральный модулятор уверенности
   let longWeight = 0;
@@ -1064,22 +1103,22 @@ export function computeConfluenceSetup(
   const activeLayers = isLong ? longLayers : shortLayers;
   const direction = isLong ? "LONG" : "SHORT";
 
-  const score = Math.min(1.0, Math.round((scoreNet + (scoreNet > 0 ? l6Bonus : 0)) * 100) / 100);
+  let score = Math.min(1.0, Math.round((scoreNet + (scoreNet > 0 ? l6Bonus : 0)) * 100) / 100);
   const hasL1orL2 = activeLayers.some(l => l.id === "L1" || l.id === "L2");
 
-  // Пороги чистого перевеса: >= 3 направленных согласных слоёв, net >= 0.45, итоговый score >= 0.65, наличие L1/L2
-  if (activeLayers.length < 3) {
+  // Пороги чистого перевеса из CONFLUENCE_THRESHOLDS (по умолчанию >= 4 слоёв, net >= 0.45, score >= 0.70, наличие L1/L2)
+  if (activeLayers.length < resolvedThresholds.minLayers) {
     return makeNoTrade(
-      `Недостаточно согласных направленных слоев (${activeLayers.length}, требуется >= 3)`,
+      `Недостаточно согласных направленных слоев (${activeLayers.length}, требуется >= ${resolvedThresholds.minLayers})`,
       { newsBlock, newsUnknown, adrCap, regimeAllow },
       allLayers,
       { scoreLong, scoreShort, scoreNet }
     );
   }
 
-  if (scoreNet < 0.45 || score < 0.65) {
+  if (scoreNet < resolvedThresholds.minNet || score < resolvedThresholds.minScore) {
     return makeNoTrade(
-      `Скор перевеса net=${scoreNet.toFixed(2)} / S=${score.toFixed(2)} ниже порога`,
+      `Скор перевеса net=${scoreNet.toFixed(2)} (порог ${resolvedThresholds.minNet.toFixed(2)}) / S=${score.toFixed(2)} (порог ${resolvedThresholds.minScore.toFixed(2)}) ниже порога`,
       { newsBlock, newsUnknown, adrCap, regimeAllow },
       allLayers,
       { scoreLong, scoreShort, scoreNet }
@@ -1148,9 +1187,9 @@ export function computeConfluenceSetup(
   }
 
   let riskR = Math.abs(entryMid - sl);
-  const minRiskAtr = RISK_LIMITS.minAtr;
-  if (riskR < minRiskAtr * atr) {
-    riskR = minRiskAtr * atr;
+  const effectiveMinRiskAtr = Number.isFinite(minRiskAtr) && minRiskAtr > 0 ? minRiskAtr : RISK_LIMITS.minAtr;
+  if (riskR < effectiveMinRiskAtr * atr) {
+    riskR = effectiveMinRiskAtr * atr;
     sl = isLong ? entryMid - riskR : entryMid + riskR;
   } else if (riskR > maxRiskAtr * atr) {
     riskR = maxRiskAtr * atr;
@@ -1280,12 +1319,80 @@ export function computeConfluenceSetup(
         r: Number(actualR3.toFixed(2))
       };
 
+  // Модификатор уверенности (без голосования за направление) при наличии неснятого целевого пула в сторону сделки
+  const hasUnsweptTargetPool = pools.some(p =>
+    !p.swept &&
+    (p.barsSinceFormed ?? 0) <= MARKET_STRUCTURE_CONFIG.maxAgeBars &&
+    (isLong
+      ? (p.type === "EQH" || p.type === "PDH") && p.price >= entryMid + 1.45 * riskR && p.price <= entryMid + maxTp2Dist
+      : (p.type === "EQL" || p.type === "PDL") && p.price <= entryMid - 1.45 * riskR && p.price >= entryMid - maxTp2Dist)
+  );
+  if (hasUnsweptTargetPool) {
+    score = Math.min(1.0, Math.round((score + 0.03) * 100) / 100);
+  }
+
   const roundedEntryZone: [number, number] = [Number(lo.toFixed(2)), Number(hi.toFixed(2))];
   const roundedEntryMid = Number(entryMid.toFixed(2));
   const roundedSl = Number(sl.toFixed(2));
   const roundedRiskR = Number(riskR.toFixed(2));
   const roundedRiskRatio = Number(riskAtrRatio.toFixed(2));
   const roundedAtr = Number(atr.toFixed(2));
+
+  // 8.1 Валидация сетапа при создании ST0_PENDING по close последнего закрытого бара
+  if (lastBar && Number.isFinite(lastBar.close)) {
+    const closePrice = lastBar.close;
+    const [zoneLo, zoneHi] = roundedEntryZone;
+    const barTouchedEntry = lastBar.low <= zoneHi && lastBar.high >= zoneLo;
+    const gateSnapshot: ConfluenceGates = {
+      newsBlock,
+      newsUnknown,
+      newsDetails,
+      adrCap,
+      regimeAllow
+    };
+    const scoreSnapshot = { scoreLong, scoreShort, scoreNet };
+
+    if (isLong ? closePrice >= tp1Target.price - 1e-9 : closePrice <= tp1Target.price + 1e-9) {
+      return makeNoTrade(
+        `Цена закрытия (${closePrice.toFixed(2)}) уже достигла/прошла TP1 (${tp1Target.price.toFixed(2)})`,
+        gateSnapshot,
+        allLayers,
+        scoreSnapshot
+      );
+    }
+
+    if (isLong ? closePrice <= roundedSl + 1e-9 : closePrice >= roundedSl - 1e-9) {
+      return makeNoTrade(
+        `Цена закрытия (${closePrice.toFixed(2)}) уже за уровнем SL (${roundedSl.toFixed(2)})`,
+        gateSnapshot,
+        allLayers,
+        scoreSnapshot
+      );
+    }
+
+    const distAtr = Math.abs(closePrice - roundedEntryMid) / atr;
+    if (distAtr > maxEntryDistAtr + 1e-9) {
+      return makeNoTrade(
+        `Цена закрытия слишком далеко от зоны входа (${distAtr.toFixed(2)} ATR > ${maxEntryDistAtr.toFixed(2)} ATR)`,
+        gateSnapshot,
+        allLayers,
+        scoreSnapshot
+      );
+    }
+
+    const tp1Span = isLong ? tp1Target.price - roundedEntryMid : roundedEntryMid - tp1Target.price;
+    const progressToTp1 = tp1Span > 0
+      ? (isLong ? closePrice - roundedEntryMid : roundedEntryMid - closePrice) / tp1Span
+      : 0;
+    if (!barTouchedEntry && progressToTp1 > 0.5) {
+      return makeNoTrade(
+        `Цена прошла ${(progressToTp1 * 100).toFixed(0)}% пути от входа к TP1 без касания зоны входа`,
+        gateSnapshot,
+        allLayers,
+        scoreSnapshot
+      );
+    }
+  }
 
   if (!skipSetupPersistence && barTimeMs > 0) {
     cllSetupStore.set(storeKey, {

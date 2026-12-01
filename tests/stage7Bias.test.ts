@@ -1,17 +1,18 @@
 import assert from "node:assert/strict";
 import { computeUnifiedForecast, clearUfeAntiFlickerCache } from "../src/lib/unifiedForecastEngine";
+import { computeAtr } from "../src/lib/confluenceEngine";
 import { getSessionSchedule } from "../src/lib/marketSessions";
 import { generateSyntheticCandles } from "./helpers/synthetic";
 import { registerSuite } from "./helpers/vitestCompat";
 
 /**
- * Этап 7.3: Тест на отсутствие направленного уклона (zero directional bias).
- * На 40 случайных зёрнах без дрейфа (drift = 0), окнами через каждые 6 баров:
- * - число построенных сетапов (LONG/SHORT) >= 500;
- * - доля LONG среди построенных сетапов лежит в симметричном коридоре 45–55%.
+ * Этап 7.3 + 8.8: Усиленный тест на отсутствие направленного уклона (zero directional bias).
+ * На 40 случайных зёрнах без дрейфа (drift = 0), при продакшен-порогах CONFLUENCE_THRESHOLDS:
+ * - число построенных сетапов (LONG/SHORT) >= 600;
+ * - доля LONG среди построенных сетапов лежит в симметричном коридоре 47–53%.
  */
 async function runBiasTest() {
-  console.log("=== [STAGE 7] ТЕСТ ОТСУТСТВИЯ НАПРАВЛЕННОГО УКЛОНА (40 ЗЁРЕН, ДРЕЙФ=0) ===");
+  console.log("=== [STAGE 7 / 8.8] ТЕСТ ОТСУТСТВИЯ НАПРАВЛЕННОГО УКЛОНА (40 ЗЁРЕН, ДРЕЙФ=0) ===");
 
   let totalSetups = 0;
   let longCount = 0;
@@ -21,7 +22,7 @@ async function runBiasTest() {
   const BARS_PER_SEED = 2200;
   const LOOKBACK_BARS = 220;
   const START_BAR = 220;
-  const STEP = 6;
+  const STEP = 1;
   // Стартуем в понедельник 10:00 UTC (активная европейско-американская сессия для валидного окна)
   const BASE_TIME_MS = Date.UTC(2026, 0, 5, 10, 0, 0);
   // Нейтральный торговый график и умеренный ADR (без направленного уклона)
@@ -45,6 +46,20 @@ async function runBiasTest() {
       const last = slice[slice.length - 1];
       const spot = last.close;
       const nowMs = last.time;
+      const atr = computeAtr(slice, 14);
+      const last25 = slice.slice(-25);
+      const hi25 = Math.max(...last25.map(x => x.high));
+      const lo25 = Math.min(...last25.map(x => x.low));
+      const mid25 = (hi25 + lo25) / 2;
+      const halfSpan = (hi25 - lo25) / 2;
+      const offset = Math.max(0.8 * atr, 0.65 * halfSpan);
+      const symGex = {
+        spotPrice: spot,
+        putWall: Number((mid25 - offset).toFixed(2)),
+        callWall: Number((mid25 + offset).toFixed(2)),
+        gammaFlip: mid25,
+        regime: "+GAMMA"
+      };
 
       const scope = `bias_seed_${s}_bar_${endIdx}`;
       clearUfeAntiFlickerCache();
@@ -54,14 +69,15 @@ async function runBiasTest() {
         symbol: "XAUUSD",
         timeframe: "15m",
         currentPrice: spot,
-        gexReport: null,
+        gexReport: symGex,
         schedule: neutralSchedule,
         adr: neutralAdr,
         now: nowMs,
         economicEvents: [],
         skipStateTracking: true,
         lastBarClosed: true,
-        cacheScope: scope
+        cacheScope: scope,
+        precomputedAtr: atr
       });
 
       if (res.direction === "LONG") {
@@ -80,17 +96,17 @@ async function runBiasTest() {
   );
 
   assert.ok(
-    totalSetups >= 500,
-    `Ожидалось минимум 500 построенных сетапов на 40 зёрнах, получено ${totalSetups}`
+    totalSetups >= 600,
+    `Ожидалось минимум 600 построенных сетапов на 40 зёрнах, получено ${totalSetups}`
   );
   assert.ok(
-    longSharePct >= 45 && longSharePct <= 55,
-    `Доля LONG=${longSharePct.toFixed(2)}% вышла за пределы 45–55% (обнаружен направленный уклон!)`
+    longSharePct >= 47 && longSharePct <= 53,
+    `Доля LONG=${longSharePct.toFixed(2)}% вышла за пределы 47–53% (обнаружен направленный уклон!)`
   );
 
   console.log(
-    `✅ [PASS] Stage 7.3: Отсутствие уклона подтверждено (${longSharePct.toFixed(2)}% LONG из ${totalSetups} сетапов)`
+    `✅ [PASS] Stage 7.3 / 8.8: Отсутствие уклона подтверждено (${longSharePct.toFixed(2)}% LONG из ${totalSetups} сетапов)`
   );
 }
 
-registerSuite("Регрессия Этап 7: отсутствие уклона LONG/SHORT на 40 зёрнах (drift=0)", runBiasTest);
+registerSuite("Регрессия Этап 7 / 8.8: отсутствие уклона LONG/SHORT (>= 600 сетапов, 47-53%)", runBiasTest);

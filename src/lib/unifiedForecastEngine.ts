@@ -37,6 +37,8 @@
 
 import {
   computeConfluenceSetup,
+  CONFLUENCE_THRESHOLDS,
+  MAX_ENTRY_DIST_ATR,
   ConfluenceSetupResult,
   ConfluenceTarget,
   ConfluencePlanB,
@@ -52,6 +54,7 @@ import {
 import { getSessionSchedule, SessionSchedule, toMs } from "./marketSessions";
 import { atrWilder, RISK_LIMITS } from "./indicators";
 import { computeIndependentTrendFilter, MARKET_STRUCTURE_CONFIG } from "./marketStructure";
+import type { EmpiricalTouchTable } from "./forecastChartMath";
 
 export type { EconomicCalendarEvent, GexQuality };
 
@@ -159,6 +162,8 @@ export interface UnifiedForecastResult {
     newsUnknown?: boolean;
     newsBlock?: boolean;
   };
+  empiricalTouchTable?: EmpiricalTouchTable | null;
+  atrToSigma?: number;
 }
 
 export interface UnifiedForecastParams {
@@ -197,6 +202,18 @@ export interface UnifiedForecastParams {
   lastBarClosed?: boolean;
   /** Изоляция ключей анти-фликера и истории между сессиями/тестами */
   cacheScope?: string;
+  /** Переопределение порогов консенсуса (для walk-forward исследований) */
+  thresholds?: {
+    minLayers?: number;
+    minNet?: number;
+    minScore?: number;
+  };
+  /** Максимальное допустимое расстояние от close до entryMid в долях ATR */
+  maxEntryDistAtr?: number;
+  /** Минимальный риск в долях ATR (для walk-forward сетки по minAtr) */
+  minRiskAtr?: number;
+  /** Предвычисленный ATR (для ускорения walk-forward без изменения результата) */
+  precomputedAtr?: number;
 }
 
 // Дефолтные веса 7 слоёв UFE v1 (сумма = 1.00)
@@ -481,9 +498,19 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
     economicEvents,
     stateProgressionOverride,
     skipStateTracking = false,
-    cacheScope = "default"
+    cacheScope = "default",
+    thresholds: thresholdOverrides,
+    maxEntryDistAtr = MAX_ENTRY_DIST_ATR,
+    minRiskAtr = RISK_LIMITS.minAtr,
+    precomputedAtr
   } = params;
   const now = resolvedNow;
+
+  const resolvedThresholds = {
+    minLayers: thresholdOverrides?.minLayers ?? CONFLUENCE_THRESHOLDS.minLayers,
+    minNet: thresholdOverrides?.minNet ?? CONFLUENCE_THRESHOLDS.minNet,
+    minScore: thresholdOverrides?.minScore ?? CONFLUENCE_THRESHOLDS.minScore
+  };
 
   const weights = normalizeUfeWeights(dynamicWeights);
   const spot = currentPrice ?? (lastRawCandle ? lastRawCandle.close : (lastCandle ? lastCandle.close : 0));
@@ -493,7 +520,12 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
   const usableGex = gexQuality === "live" ? gexReport : null;
 
   // Расчет ATR по Уайлдеру без выдуманных констант (при < 15 свечей -> NaN -> DEGRADED)
-  const rawAtr = candles && candles.length >= 15 ? atrWilder(candles, 14) : NaN;
+  const rawAtr =
+    typeof precomputedAtr === "number" && Number.isFinite(precomputedAtr) && precomputedAtr > 0
+      ? precomputedAtr
+      : candles && candles.length >= 15
+      ? atrWilder(candles, 14)
+      : NaN;
   const hasValidAtr = Number.isFinite(rawAtr) && rawAtr > 0;
   const atr = hasValidAtr ? rawAtr : NaN;
 
@@ -662,7 +694,13 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
     now,
     lastBarClosed: true,
     skipSetupPersistence: skipStateTracking,
-    cacheScope
+    cacheScope,
+    thresholds: resolvedThresholds,
+    maxEntryDistAtr,
+    minRiskAtr,
+    precomputedAtr: atr,
+    precomputedVp: vp,
+    precomputedPools: rawPoolsAll
   });
 
   // Преобразуем слои CLL в UnifiedLayers с весами UFE (L6 — нейтральный модулятор)
@@ -881,7 +919,11 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
   let tp3: ConfluenceTarget | null = null;
   let noRealTarget = false;
 
-  const minRiskAllowed = Math.max(4 * tickSize, RISK_LIMITS.minAtr * atr);
+  const effectiveMinRiskAtr =
+    typeof minRiskAtr === "number" && Number.isFinite(minRiskAtr) && minRiskAtr > 0
+      ? minRiskAtr
+      : RISK_LIMITS.minAtr;
+  const minRiskAllowed = Math.max(4 * tickSize, effectiveMinRiskAtr * atr);
   const maxRiskAllowed = Math.max(minRiskAllowed * 1.05, RISK_LIMITS.getMaxAtr(timeframe) * atr);
   const buffer = Math.max(0.25 * atr, 5 * tickSize);
 
@@ -1083,13 +1125,14 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
   } else {
     // Синтез лестницы строго по направлению decidedDirection:
     // якоримся на vp.poc только если он в правильную сторону от цены (LONG не гонится выше рынка > 0.15 ATR, SHORT не ниже > 0.15 ATR)
+    const lastClosedClose = lastCandle ? lastCandle.close : spot;
     const canAnchorToPoc =
       vp &&
-      Math.abs(vp.poc - spot) <= 1.2 * atr &&
+      Math.abs(vp.poc - lastClosedClose) <= Math.min(0.85, maxEntryDistAtr) * atr &&
       (decidedDirection === "LONG"
-        ? vp.poc <= spot + 0.15 * atr
-        : vp.poc >= spot - 0.15 * atr);
-    const anchor = canAnchorToPoc ? vp!.poc : spot;
+        ? vp.poc <= lastClosedClose + 0.15 * atr
+        : vp.poc >= lastClosedClose - 0.15 * atr);
+    const anchor = canAnchorToPoc ? vp!.poc : lastClosedClose;
     const span = Math.max(0.2 * atr, 4 * tickSize);
     entryMid = anchor;
     entryZone = [entryMid - span, entryMid + span];
@@ -1318,10 +1361,14 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
       primaryReason = "ADR >= 85% исчерпан";
       unblockTrigger = "Откат от экстремума дня либо новая сессия";
     }
-  } else if (totalScore < 0.70 || winningSideLayers.length < 3 || scoreNet < 0.35) {
+  } else if (
+    totalScore < resolvedThresholds.minScore ||
+    winningSideLayers.length < resolvedThresholds.minLayers ||
+    scoreNet < resolvedThresholds.minNet
+  ) {
     rawState = "CONDITIONAL";
     reasons.push(
-      `Score S=${totalScore.toFixed(2)} (net=${scoreNet.toFixed(2)}) или направленных слоёв ${winningSideLayers.length} (нужно S>=0.70, >=3 направленных слоёв)`
+      `Score S=${totalScore.toFixed(2)} (net=${scoreNet.toFixed(2)}) или направленных слоёв ${winningSideLayers.length} (нужно S>=${resolvedThresholds.minScore.toFixed(2)}, net>=${resolvedThresholds.minNet.toFixed(2)}, >=${resolvedThresholds.minLayers} направленных слоёв)`
     );
     reasonsDetailed.push({
       code: "INSUFFICIENT_CONFLUENCE",
@@ -1340,6 +1387,101 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
     });
     primaryReason = "Нет привязки к GEX или POC";
     unblockTrigger = "Тест границы Value Area или опционной стены";
+  }
+
+  // 6.1 (8.1) Валидация нового сетапа UFE при создании (ST0) по close последнего закрытого бара
+  if (
+    stage === "ST0" &&
+    !isPositionActive &&
+    !isExpired &&
+    !cllSetup.gates.newsBlock &&
+    lastCandle &&
+    Number.isFinite(lastCandle.close)
+  ) {
+    const closePrice = lastCandle.close;
+    const isLongUfe = decidedDirection === "LONG";
+    const [zLo, zHi] = entryZone;
+    const barTouchedEntry = lastCandle.low <= zHi && lastCandle.high >= zLo;
+    const distAtr = Math.abs(closePrice - entryMid) / atr;
+    const tp1Span = isLongUfe ? tp1.price - entryMid : entryMid - tp1.price;
+    const progressToTp1 = tp1Span > 0
+      ? (isLongUfe ? closePrice - entryMid : entryMid - closePrice) / tp1Span
+      : 0;
+
+    let creationInvalidReason: string | null = null;
+    if (isLongUfe ? closePrice >= tp1.price - 1e-9 : closePrice <= tp1.price + 1e-9) {
+      creationInvalidReason = `Цена закрытия (${closePrice.toFixed(2)}) уже достигла/прошла TP1 (${tp1.price.toFixed(2)})`;
+    } else if (isLongUfe ? closePrice <= sl + 1e-9 : closePrice >= sl - 1e-9) {
+      creationInvalidReason = `Цена закрытия (${closePrice.toFixed(2)}) уже за уровнем SL (${sl.toFixed(2)})`;
+    } else if (distAtr > maxEntryDistAtr + 1e-9) {
+      creationInvalidReason = `Цена закрытия слишком далеко от зоны входа (${distAtr.toFixed(2)} ATR > ${maxEntryDistAtr.toFixed(2)} ATR)`;
+    } else if (!barTouchedEntry && progressToTp1 > 0.5) {
+      creationInvalidReason = `Цена прошла ${(progressToTp1 * 100).toFixed(0)}% пути от входа к TP1 без касания зоны входа`;
+    }
+
+    if (creationInvalidReason) {
+      const invalidState: UnifiedPermissionState = "CONDITIONAL";
+      const finalInvState = skipStateTracking ? invalidState : applyAntiFlicker(flickerKey, invalidState, now);
+      const invHist = skipStateTracking
+        ? (stateHistoryMap.get(historyKey)?.items || [])
+        : recordStateHistory(historyKey, finalInvState, now);
+      return {
+        symbol,
+        timeframe,
+        timestamp: now,
+        direction: "NONE",
+        scoreLong,
+        scoreShort,
+        scoreNet,
+        entryZone: [closePrice, closePrice],
+        entryMid: Number(closePrice.toFixed(2)),
+        sl: Number(closePrice.toFixed(2)),
+        managedSl: Number(closePrice.toFixed(2)),
+        riskR: 0,
+        riskAtrRatio: 0,
+        atr: Number(atr.toFixed(2)),
+        tp1: { price: 0, tag: "[NO_SETUP]", r: 0 },
+        tp2: null,
+        tp3: null,
+        planB: null,
+        permission: {
+          state: finalInvState,
+          reasons: [creationInvalidReason],
+          reasonsDetailed: [
+            {
+              code: "NO_TRADE_STALE_ENTRY",
+              text: creationInvalidReason,
+              unblockTrigger: "Ожидание возврата цены в зону входа или нового сетапа"
+            }
+          ],
+          primaryReason: creationInvalidReason,
+          unblockTrigger: "Ожидание нового сетапа около зоны входа",
+          score: totalScore,
+          scoreLong,
+          scoreShort,
+          scoreNet,
+          activeLayers: [],
+          allLayers,
+          arbiterNote: `NO_TRADE: ${creationInvalidReason}`
+        },
+        stateProgression: stateProgressionOverride || { stage: "ST0", barsSinceEntry: 0 },
+        isScalpMode: false,
+        cllSetup,
+        legacyWave,
+        poolsChips,
+        vp,
+        adr: adr || { available: false, adr14: null, todayRange: 0, usedPct: null },
+        scheduleLabel: schedule?.labelRu || "Regular",
+        stateHistoryLast5: invHist,
+        nextSetup: null,
+        invariantValid: true,
+        gexQuality,
+        gates: {
+          newsUnknown: cllSetup.gates.newsUnknown,
+          newsBlock: cllSetup.gates.newsBlock
+        }
+      };
+    }
   }
 
   // 7. СКАЛЬП-РЕЖИМ СКРЫВАЕТ TP2 И TP3 (только при доступном ADR >= 85%)

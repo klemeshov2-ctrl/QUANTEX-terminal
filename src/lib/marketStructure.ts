@@ -105,7 +105,7 @@ export const MARKET_STRUCTURE_CONFIG: {
   fractalPropContextWidth: 5,
   poolDefaultTolerance: 0.0008,
   maxAgeBars: 150,
-  sweepFreshBars: 20,
+  sweepFreshBars: 12,
   maxPairSpanBars: 90,
   maxPoolsOutput: 12
 };
