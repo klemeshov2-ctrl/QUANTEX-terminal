@@ -15,6 +15,8 @@ export type IndicatorSetupStatus =
   | "MISSED_ENTRY"
   | "EXPIRED";
 
+export type IndicatorSetupTier = "A" | "B" | "CT" | "SCENARIO_1" | "SCENARIO_2" | "SCENARIO_3";
+
 export interface IndicatorSetupItem {
   id: string;
   key: string; // e.g. "XAUUSD_15m"
@@ -23,6 +25,7 @@ export interface IndicatorSetupItem {
   setupName: string; // e.g. "Лоренцевский ML + Zero-Flip", "OTE 0.618 + FVG", "Call Wall Отскок", "Put Wall Защита", "Импульсный Консенсус 5TF", "План Б (Реверс при сломе SL)"
   direction: "LONG" | "SHORT";
   status: IndicatorSetupStatus;
+  tier?: IndicatorSetupTier;
   entryPrice: number;
   tp1: number;
   tp2: number;
@@ -116,6 +119,25 @@ export function wilsonConfidenceInterval(
   };
 }
 
+export interface TierStatSummary {
+  tier: IndicatorSetupTier | string;
+  n: number;
+  wins: number;
+  losses: number;
+  be: number;
+  winRate: number;
+  wilsonInterval: { lower: number; upper: number };
+  expectancyR: number | null;
+  ci95LowR: number | null;
+  ci95HighR: number | null;
+  profitFactor: number | null;
+  rolling100N: number;
+  rolling100ExpectancyR: number | null;
+  rolling100Ci95HighR: number | null;
+  autoHidden: boolean;
+  summaryText: string;
+}
+
 export interface IndicatorOverallStats {
   totalSetups: number;
   activePending: number;
@@ -159,6 +181,7 @@ export interface IndicatorOverallStats {
     winRate: number;
     pnlPercent: number;
   }>;
+  byTier: Record<IndicatorSetupTier, TierStatSummary>;
   recentCompleted: IndicatorSetupItem[];
   scenarioCalibration?: {
     bucketLabel: string;
@@ -259,8 +282,9 @@ export function isValidIndicatorSetupPayload(setupPayload: any): boolean {
   const rew1 = Math.abs(p2Tp1 - p1Entry);
   const calcRr1 = risk > 0 ? rew1 / risk : 0;
   const explicitRr1 = fc?.rrTp1 !== undefined && fc?.rrTp1 !== null ? Number(fc.rrTp1) : calcRr1;
+  const minRequiredRr = fc?.tier === "CT" ? 0.8 : 1.0;
 
-  if (!Number.isFinite(explicitRr1) || explicitRr1 < 1.0 || calcRr1 < 1.0 - 1e-6) {
+  if (!Number.isFinite(explicitRr1) || explicitRr1 < minRequiredRr || calcRr1 < minRequiredRr - 1e-6) {
     return false;
   }
 
@@ -446,6 +470,11 @@ export function recordOrUpdateIndicatorSetup(key: string, setupPayload: any): In
       if (fc?.counterTrend !== undefined) {
         existing.counterTrend = Boolean(fc.counterTrend);
       }
+      if (fc?.tier || setupPayload?.tier) {
+        existing.tier = resolveSetupTier(fc?.tier ?? setupPayload?.tier, Boolean(existing.counterTrend));
+      } else if (!existing.tier) {
+        existing.tier = existing.counterTrend ? "CT" : "A";
+      }
       if (fc?.lockRole) {
         existing.lockRole = fc.lockRole;
       }
@@ -484,6 +513,7 @@ export function recordOrUpdateIndicatorSetup(key: string, setupPayload: any): In
         ))
     : undefined;
 
+  const resolvedTier = resolveSetupTier(fc?.tier ?? setupPayload?.tier, Boolean(fc?.counterTrend));
   const newSetup: IndicatorSetupItem = {
     id: `ind_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
     key,
@@ -492,6 +522,7 @@ export function recordOrUpdateIndicatorSetup(key: string, setupPayload: any): In
     setupName: fc?.setupName || setupName,
     direction,
     status: initialStatus,
+    tier: resolvedTier,
     entryPrice: entry,
     tp1,
     tp2,
@@ -1160,6 +1191,8 @@ export function computeIndicatorOverallStats(): IndicatorOverallStats {
     .filter(s => s.status !== "PENDING" && s.status !== "ACTIVE")
     .slice(0, 50);
 
+  const byTier = computeTierStatsFromItems(indicatorSetupsHistory);
+
   return {
     totalSetups,
     activePending,
@@ -1184,9 +1217,161 @@ export function computeIndicatorOverallStats(): IndicatorOverallStats {
     byTicker,
     byTimeframe,
     bySetupType,
+    byTier,
     recentCompleted,
     scenarioCalibration: computeScenarioScoreCalibration()
   };
+}
+
+export const ALL_STATS_TIERS: IndicatorSetupTier[] = [
+  "A",
+  "B",
+  "CT",
+  "SCENARIO_1",
+  "SCENARIO_2",
+  "SCENARIO_3"
+];
+
+export function resolveSetupTier(rawTier: any, isCounterTrend = false): IndicatorSetupTier {
+  const s = String(rawTier || "").toUpperCase();
+  if (
+    s === "A" ||
+    s === "B" ||
+    s === "CT" ||
+    s === "SCENARIO_1" ||
+    s === "SCENARIO_2" ||
+    s === "SCENARIO_3"
+  ) {
+    return s;
+  }
+  return isCounterTrend ? "CT" : "A";
+}
+
+function summarizeRDistribution(rVals: number[]): {
+  mean: number | null;
+  ci95Low: number | null;
+  ci95High: number | null;
+} {
+  const n = rVals.length;
+  if (n === 0) return { mean: null, ci95Low: null, ci95High: null };
+  const mean = rVals.reduce((s, v) => s + v, 0) / n;
+  if (n < 2) {
+    return {
+      mean: Math.round(mean * 1000) / 1000,
+      ci95Low: null,
+      ci95High: null
+    };
+  }
+  const variance = rVals.reduce((s, v) => s + (v - mean) * (v - mean), 0) / (n - 1);
+  const se = Math.sqrt(Math.max(0, variance) / n);
+  return {
+    mean: Math.round(mean * 1000) / 1000,
+    ci95Low: Math.round((mean - 1.96 * se) * 1000) / 1000,
+    ci95High: Math.round((mean + 1.96 * se) * 1000) / 1000
+  };
+}
+
+/**
+ * Статистика в разбивке по уровням (A, B, CT, SCENARIO_1..3):
+ * - Количество, Уилсоновский ДИ по винрейту, матожидание в R и 95% ДИ, Profit Factor
+ * - Автоскрытие при скользящих 100 последних закрытых сделках с верхним 95% ДИ < 0.
+ */
+export function computeTierStatsFromItems(
+  items: IndicatorSetupItem[]
+): Record<IndicatorSetupTier, TierStatSummary> {
+  const result = {} as Record<IndicatorSetupTier, TierStatSummary>;
+  const closedByTier: Record<IndicatorSetupTier, Array<{ ts: number; kind: "WIN" | "LOSS" | "BE"; r: number }>> = {
+    A: [],
+    B: [],
+    CT: [],
+    SCENARIO_1: [],
+    SCENARIO_2: [],
+    SCENARIO_3: []
+  };
+
+  for (const item of items) {
+    const tier = resolveSetupTier(item.tier, Boolean(item.counterTrend));
+    const isBe =
+      item.status === "BE" ||
+      (item.status === "WIN_TRAILING" && item.pnlR !== undefined && Math.abs(item.pnlR) < 0.1);
+    const ts = item.exitTimestamp || item.createdTimestamp || 0;
+    if (isBe) {
+      const r = Number.isFinite(item.pnlR) ? Number(item.pnlR) : 0;
+      closedByTier[tier].push({ ts, kind: "BE", r });
+    } else if (item.status.startsWith("WIN")) {
+      const r = Number.isFinite(item.pnlR) ? Number(item.pnlR) : 1.5;
+      closedByTier[tier].push({ ts, kind: "WIN", r });
+    } else if (item.status === "LOSS_SL") {
+      const r = -Math.abs(Number.isFinite(item.pnlR) ? Number(item.pnlR) : 1.0);
+      closedByTier[tier].push({ ts, kind: "LOSS", r });
+    }
+  }
+
+  for (const tier of ALL_STATS_TIERS) {
+    const list = closedByTier[tier].sort((a, b) => a.ts - b.ts);
+    const n = list.length;
+    const wins = list.filter(x => x.kind === "WIN").length;
+    const losses = list.filter(x => x.kind === "LOSS").length;
+    const be = list.filter(x => x.kind === "BE").length;
+    const winLossN = wins + losses;
+    const winRate = winLossN > 0 ? Math.round((wins / winLossN) * 1000) / 10 : 0;
+    const wilsonInterval = wilsonConfidenceInterval(wins, winLossN);
+
+    const rValues = list.map(x => x.r);
+    const rDist = summarizeRDistribution(rValues);
+    const grossProfitR = list.filter(x => x.r > 0).reduce((s, x) => s + x.r, 0);
+    const grossLossR = list.filter(x => x.r < 0).reduce((s, x) => s + Math.abs(x.r), 0);
+    const profitFactor =
+      n === 0
+        ? null
+        : grossLossR > 0
+        ? Math.round((grossProfitR / grossLossR) * 100) / 100
+        : grossProfitR > 0
+        ? 99.0
+        : 0;
+
+    const last100 = list.slice(-100);
+    const r100Dist = summarizeRDistribution(last100.map(x => x.r));
+    const autoHidden =
+      last100.length >= 100 &&
+      r100Dist.ci95High !== null &&
+      r100Dist.ci95High < 0;
+
+    let summaryText: string;
+    if (n < 30) {
+      summaryText = `мало данных (n=${n})`;
+    } else {
+      const expStr = rDist.mean !== null ? `${rDist.mean >= 0 ? "+" : ""}${rDist.mean.toFixed(2)}` : "н/д";
+      const ciStr =
+        rDist.ci95Low !== null && rDist.ci95High !== null
+          ? `[${rDist.ci95Low.toFixed(2)}; ${rDist.ci95High.toFixed(2)}]`
+          : "[н/д]";
+      summaryText = `история: n=${n}, ожидание ${expStr} R (ДИ ${ciStr})${
+        autoHidden ? " • статистика отрицательная" : ""
+      }`;
+    }
+
+    result[tier] = {
+      tier,
+      n,
+      wins,
+      losses,
+      be,
+      winRate,
+      wilsonInterval,
+      expectancyR: rDist.mean,
+      ci95LowR: rDist.ci95Low,
+      ci95HighR: rDist.ci95High,
+      profitFactor,
+      rolling100N: last100.length,
+      rolling100ExpectancyR: r100Dist.mean,
+      rolling100Ci95HighR: r100Dist.ci95High,
+      autoHidden,
+      summaryText
+    };
+  }
+
+  return result;
 }
 
 /**

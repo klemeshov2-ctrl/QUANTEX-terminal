@@ -498,6 +498,7 @@ import { getDeterministicPreNewsWarning } from "../lib/marketSessions";
 import {
   UnifiedForecastResult,
   DualPlanLadder,
+  TierProfile,
   stripDuplicateRFromTag,
   formatAdrLabel
 } from "../lib/unifiedForecastEngine";
@@ -539,6 +540,12 @@ interface ChartOverlaysProps {
   onToggleCll?: () => void;
   serverUnifiedForecast?: UnifiedForecastResult | null;
   isForecastLoading?: boolean;
+  onRebuildSetup?: () => void;
+  isRebuildingSetup?: boolean;
+  tierProfile?: TierProfile;
+  onChangeTierProfile?: (p: TierProfile) => void;
+  showNegativeTiers?: boolean;
+  onToggleShowNegativeTiers?: (v: boolean) => void;
   showEma9?: boolean;
   showEma21?: boolean;
   showEma50?: boolean;
@@ -560,6 +567,12 @@ const ChartOverlays: React.FC<ChartOverlaysProps> = React.memo(({
   onToggleHudMinimize,
   useCll = true,
   serverUnifiedForecast = null,
+  onRebuildSetup,
+  isRebuildingSetup = false,
+  tierProfile = "balanced",
+  onChangeTierProfile,
+  showNegativeTiers = false,
+  onToggleShowNegativeTiers,
   showEma9 = true,
   showEma21 = true,
   showEma50 = true,
@@ -763,6 +776,102 @@ const ChartOverlays: React.FC<ChartOverlaysProps> = React.memo(({
                         ⛔ {dp.banner.counterBlockedBadge || "контртренд запрещён"}
                       </span>
                     )}
+                    {(ufeSetup?.rebuildReason || ufeSetup?.livePriceStatus) && (
+                      <div className="flex items-center gap-1 flex-wrap text-[8px] font-mono">
+                        {ufeSetup?.livePriceStatus && (
+                          <span className="px-1 py-0.2 rounded bg-cyan-950/80 text-cyan-200 border border-cyan-500/30">
+                            📍 {ufeSetup.livePriceStatus}
+                          </span>
+                        )}
+                        {ufeSetup?.rebuildReason && (
+                          <span className="px-1 py-0.2 rounded bg-amber-950/80 text-amber-200 border border-amber-500/30">
+                            🔄 предыдущий отменён: {ufeSetup.rebuildReason}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    {(() => {
+                      const activeTierKey = ufeSetup.tier || (dp.activeRole === "COUNTER" ? "CT" : "A");
+                      const tierStat = ufeSetup.tierStats?.[activeTierKey];
+                      const hasAnyHiddenTier = Object.values(ufeSetup.tierStats || {}).some(s => s?.autoHidden);
+                      const checklist = ufeSetup.ctChecklist;
+                      if (!tierStat && !checklist && !hasAnyHiddenTier) return null;
+                      return (
+                        <div className="flex flex-col gap-0.5 w-full text-[8px] font-mono">
+                          <div className="flex items-center gap-1 flex-wrap">
+                            {tierStat && (
+                              <span
+                                className={`px-1 py-0.2 rounded border ${
+                                  tierStat.autoHidden
+                                    ? "bg-rose-950/80 text-rose-200 border-rose-500/40"
+                                    : "bg-slate-900/90 text-slate-300 border-slate-700"
+                                }`}
+                              >
+                                {activeTierKey}: {tierStat.summaryText}
+                                {tierStat.autoHidden ? " • статистика отрицательная" : ""}
+                              </span>
+                            )}
+                            {hasAnyHiddenTier && onToggleShowNegativeTiers && (
+                              <span
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onToggleShowNegativeTiers(!showNegativeTiers);
+                                }}
+                                className="px-1 py-0.2 rounded border bg-slate-800 hover:bg-slate-700 text-amber-200 border-amber-500/40 cursor-pointer"
+                              >
+                                {showNegativeTiers ? "Скрыть отрицат." : "Показать всё"}
+                              </span>
+                            )}
+                          </div>
+                          {checklist && (tierProfile === "wide" || ufeSetup.tier === "CT" || dp.activeRole === "COUNTER") && (
+                            <div className="flex items-center gap-1 flex-wrap text-[7.5px] text-cyan-200/90">
+                              <span className="text-amber-300 font-bold">
+                                CT ({checklist.metCount}/{checklist.requiredCount}):
+                              </span>
+                              {checklist.features.map(f => (
+                                <span
+                                  key={f.code}
+                                  className={`px-1 rounded border ${
+                                    f.met
+                                      ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/40"
+                                      : "bg-slate-900/80 text-gray-500 border-slate-800"
+                                  }`}
+                                  title={f.details || f.label}
+                                >
+                                  {f.met ? "☑" : "☐"} {f.label}
+                                </span>
+                              ))}
+                              <span className="text-amber-300/90">• Это не рекомендация</span>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+                    {ufeSetup?.dailyPlan && (
+                      <div className="flex items-center gap-1.5 flex-wrap w-full text-[8px] font-mono pt-0.5 border-t border-slate-800/70">
+                        <span className="px-1 rounded bg-indigo-950/80 text-indigo-200 border border-indigo-500/40 font-bold">
+                          📅 {ufeSetup.dailyPlan.freezePhase === "LONDON" ? "Лондон" : "Нью-Йорк"}
+                        </span>
+                        <span className="text-slate-200 truncate max-w-[380px]" title={ufeSetup.dailyPlan.summaryLine}>
+                          {ufeSetup.dailyPlan.headline}
+                        </span>
+                        {ufeSetup.dailyPlan.keyLevels.pdh !== null && ufeSetup.dailyPlan.keyLevels.pdl !== null && (
+                          <span className="text-gray-400">
+                            PDH/L {ufeSetup.dailyPlan.keyLevels.pdh.toFixed(1)}/{ufeSetup.dailyPlan.keyLevels.pdl.toFixed(1)}
+                          </span>
+                        )}
+                        {ufeSetup.dailyPlan.keyLevels.prevDayPoc !== null && (
+                          <span className="text-cyan-300/80">
+                            POC {ufeSetup.dailyPlan.keyLevels.prevDayPoc.toFixed(1)}
+                          </span>
+                        )}
+                        {!ufeSetup.dailyPlan.ciEdgeConfirmed && (
+                          <span className="px-1 rounded bg-amber-950/70 text-amber-300 border border-amber-500/40">
+                            преимущество не подтверждено
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               })() : (
@@ -770,6 +879,21 @@ const ChartOverlays: React.FC<ChartOverlaysProps> = React.memo(({
               )}
               <span className="text-cyan-400 text-[9px] font-bold">▾</span>
             </button>
+
+            {onRebuildSetup && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRebuildSetup();
+                }}
+                disabled={isRebuildingSetup}
+                className="pointer-events-auto px-2 py-0.5 rounded-md text-[9.5px] font-mono font-bold bg-slate-900/95 hover:bg-amber-500/20 text-amber-300 border border-amber-500/40 cursor-pointer transition shadow-md disabled:opacity-50"
+                title="Принудительно пересоздать замороженный прогнозный сетап"
+              >
+                {isRebuildingSetup ? "⏳ …" : "🔄 Пересоздать"}
+              </button>
+            )}
 
             {/* UFE 7 Layer Chips + Server Pools Chips (strictly from dualPlan.banner.poolsChips, max <=4) + Deterministic Pre-News Template */}
             {ufeSetup && (
@@ -1154,6 +1278,16 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
   const [serverBuildId, setServerBuildId] = useState<string | null>(null);
   const serverBuildIdRef = useRef<string | null>(null);
   const [scenarioCalibration, setScenarioCalibration] = useState<ScenarioCalibrationBucketLike[] | null>(null);
+  const [tierProfile, setTierProfile] = useState<TierProfile>(() =>
+    getInitialPref("tierProfile", "quantex_tier_profile", "balanced")
+  );
+  const [showNegativeTiers, setShowNegativeTiers] = useState<boolean>(() =>
+    getInitialPref("showNegativeTiers", "quantex_show_negative_tiers", false)
+  );
+  const tierProfileRef = useRef<TierProfile>(tierProfile);
+  useEffect(() => {
+    tierProfileRef.current = tierProfile;
+  }, [tierProfile]);
 
   const fetchScenarioCalibration = useCallback(async () => {
     try {
@@ -1178,7 +1312,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
     try {
       const headers = getAuthHeaders();
       const res = await fetch(
-        `/api/forecast/unified?symbol=${encodeURIComponent(asset)}&interval=${encodeURIComponent(tf)}&t=${Date.now()}`,
+        `/api/forecast/unified?symbol=${encodeURIComponent(asset)}&interval=${encodeURIComponent(tf)}&tierProfile=${encodeURIComponent(tierProfileRef.current)}&t=${Date.now()}`,
         {
           cache: "no-store",
           headers: {
@@ -1213,6 +1347,32 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
       console.warn("[Client Mirror] Notice fetching server forecast:", e.message);
     }
   }, []);
+
+  const [isRebuildingSetup, setIsRebuildingSetup] = useState<boolean>(false);
+  const frozenSchemeCacheRef = useRef<Map<string, { forecast: ForecastArrow | null; secondaryForecast: ForecastArrow | null; altForecast: ForecastArrow | null }>>(new Map());
+  const frozenConeCacheRef = useRef<Map<string, any>>(new Map());
+
+  const handleManualRebuildSetup = useCallback(async () => {
+    setIsRebuildingSetup(true);
+    try {
+      frozenSchemeCacheRef.current.clear();
+      const headers: Record<string, string> = {
+        ...getAuthHeaders(),
+        "Content-Type": "application/json",
+        "Cache-Control": "no-cache"
+      };
+      await fetch(`/api/forecast/reset-setup`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ symbol: activeAssetRef.current, interval: activeTfRef.current })
+      });
+      await fetchUnifiedForecast(activeAssetRef.current, activeTfRef.current);
+    } catch (e: any) {
+      console.warn("[Setup Reset] Notice:", e.message);
+    } finally {
+      setIsRebuildingSetup(false);
+    }
+  }, [fetchUnifiedForecast]);
 
   const checkServerVersion = useCallback(async () => {
     try {
@@ -1811,6 +1971,9 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
   const [showScheme, setShowScheme] = useState<boolean>(() =>
     getInitialPref("showScheme", "quantex_show_scheme", false)
   );
+  const [lockScheme, setLockScheme] = useState<boolean>(() =>
+    getInitialPref("lockScheme", "quantex_lock_scheme", true)
+  );
   const [useCll, setUseCll] = useState<boolean>(() =>
     getInitialPref("useCll", "quantex_use_cll", true)
   );
@@ -2084,6 +2247,11 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
     if (p.showReversal !== undefined) setShowReversal(Boolean(p.showReversal));
     if (p.showForecast !== undefined) setShowForecast(Boolean(p.showForecast));
     if (p.showScheme !== undefined) setShowScheme(Boolean(p.showScheme));
+    if (p.lockScheme !== undefined) setLockScheme(Boolean(p.lockScheme));
+    if (p.tierProfile === "strict" || p.tierProfile === "balanced" || p.tierProfile === "wide") {
+      setTierProfile(p.tierProfile);
+    }
+    if (p.showNegativeTiers !== undefined) setShowNegativeTiers(Boolean(p.showNegativeTiers));
     if (p.showAltWave !== undefined) setShowAltWave(Boolean(p.showAltWave));
     if (p.showTp3 !== undefined) setShowTp3(Boolean(p.showTp3));
     if (p.fcLookback !== undefined) setFcLookback(Number(p.fcLookback));
@@ -2206,6 +2374,9 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
       showReversal,
       showForecast,
       showScheme,
+      lockScheme,
+      tierProfile,
+      showNegativeTiers,
       showAltWave,
       showTp3,
       fcLookback,
@@ -2250,6 +2421,8 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
       localStorage.setItem("quantex_rsi_height", String(rsiPaneHeight));
       localStorage.setItem("quantex_stoch_height", String(stochPaneHeight));
       localStorage.setItem("quantex_ai_panel_width", String(aiPanelWidth));
+      localStorage.setItem("quantex_tier_profile", tierProfile);
+      localStorage.setItem("quantex_show_negative_tiers", String(showNegativeTiers));
     } catch {}
 
     // Sync to server for this specific user
@@ -2278,7 +2451,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
     tblViewMode, hudTextDensity, tablePos, tableTextSz, textSzOpt,
     cleanOb, mergeObFvg, showSweeps, useAntiRound, showBos, showOb,
     showFvg, showSrZones, fibPeriod, showProbs, dirMode, showReversal,
-    showForecast, showScheme, showAltWave, showTp3, fcLookback, fcTargetMult, showSignals,
+    showForecast, showScheme, lockScheme, tierProfile, showNegativeTiers, showAltWave, showTp3, fcLookback, fcTargetMult, showSignals,
     signalMode, showTrendL, trendType, trendLen, useTrailing, trailMode,
     showTrailLine, showMacdPane, macdFast, macdSlow, macdSigLen,
     rsi6Len, rsi14Len, useGex, showGexWalls, showGexFlip, showGexPain,
@@ -2627,8 +2800,8 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
           setMoexContracts(d);
         }
       }
-    } catch (e) {
-      console.warn("Notice loading MOEX contracts:", e);
+    } catch {
+      // Тихий фолбэк при отсутствии доступа к MOEX ISS без засорения консоли
     }
   };
 
@@ -2935,7 +3108,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
     }, 1500);
 
     return () => clearInterval(interval);
-  }, [activeAsset, activeTf, fetchUnifiedForecast, fetchScenarioCalibration, checkServerVersion]);
+  }, [activeAsset, activeTf, tierProfile, fetchUnifiedForecast, fetchScenarioCalibration, checkServerVersion]);
 
   // Handle Preset Resolution exactly matching `f_resolve_preset` in Pine Script
   const applyPreset = (presetName: string, changeAsset = false) => {
@@ -4999,21 +5172,31 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
       atrToSigma: empiricalAtrToSigma
     });
 
-    // Конус ожидаемого движения ±1σ / ±2σ от последней закрытой свечи
+    // Конус ожидаемого движения ±1σ / ±2σ от последней закрытой свечи (кэш по закрытой свече)
     const closedIdx = cleanCandles.length >= 2 ? cleanCandles.length - 2 : lastIdx;
     const closedCandle = cleanCandles[closedIdx];
-    const volatilityConeData =
-      showForecast && closedCandle
-        ? computeVolatilityCone({
-            startLogical: closedIdx,
-            startTime: closedCandle.time,
-            startPrice: closedCandle.close,
-            sigmaBar: chartSigmaBar,
-            tfSec,
-            source: chartSigmaSource,
-            horizonBars: ZIGZAG_TIMING_CONFIG.coneHorizonBars
-          })
-        : null;
+    const coneKey = closedCandle
+      ? `${activeAsset}|${activeTf}|${closedIdx}|${closedCandle.time}|${chartSigmaBar.toFixed(4)}|${chartSigmaSource}|${ZIGZAG_TIMING_CONFIG.coneHorizonBars}`
+      : "";
+    let volatilityConeData: any = null;
+    if (showForecast && closedCandle) {
+      const cachedCone = frozenConeCacheRef.current.get(coneKey);
+      if (cachedCone) {
+        volatilityConeData = cachedCone;
+      } else {
+        volatilityConeData = computeVolatilityCone({
+          startLogical: closedIdx,
+          startTime: closedCandle.time,
+          startPrice: closedCandle.close,
+          sigmaBar: chartSigmaBar,
+          tfSec,
+          source: chartSigmaSource,
+          horizonBars: ZIGZAG_TIMING_CONFIG.coneHorizonBars
+        });
+        if (frozenConeCacheRef.current.size > 24) frozenConeCacheRef.current.clear();
+        frozenConeCacheRef.current.set(coneKey, volatilityConeData);
+      }
+    }
 
     if (showForecast && useCll && serverUnifiedForecast?.dualPlan) {
       const ufe = serverUnifiedForecast;
@@ -5024,7 +5207,8 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
           l =>
             l &&
             l.permissionState !== "EXPIRED" &&
-            !(l.permissionState === "CONDITIONAL" && (l.score ?? 0) < 0.70) &&
+            !(l.tier !== "B" && l.tier !== "CT" && l.permissionState === "CONDITIONAL" && (l.score ?? 0) < 0.70) &&
+            (showNegativeTiers || !ufe.tierStats?.[l.tier || (l.role === "COUNTER" ? "CT" : "A")]?.autoHidden) &&
             l.status !== ("WAIT" as any) &&
             (l as any).stage !== "STOP"
         )
@@ -5034,10 +5218,12 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
         Math.max(12, lineLen),
         (ufe.stateProgression?.barsSinceEntry || 0) + 12
       );
-      const lineStartLog = Math.max(0, lastIdx - Math.min(lineLen, ufeBarsBackLine));
-      const lineEndLog = lastIdx + 3;
+      const anchorIdxForLine = closedIdx;
+      const anchorCandleForLine = closedCandle || lastCandle;
+      const lineStartLog = Math.max(0, anchorIdxForLine - Math.min(lineLen, ufeBarsBackLine));
+      const lineEndLog = anchorIdxForLine + 4;
       const lineStartTime = cleanCandles[lineStartLog]?.time ?? gx1Time;
-      const lineEndTime = lastCandle.time + tfSec * 3;
+      const lineEndTime = anchorCandleForLine.time + tfSec * 4;
 
       // Этап 3.10: CONDITIONAL при S < 0.70 показывается только как зона наблюдения с пониженной непрозрачностью
       if (renderableLadders.length === 0 && dualPlan.observation) {
@@ -5067,13 +5253,13 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
             ? Number((dualPlan.trend as any).atr)
             : ufe.atr && ufe.atr > 0
             ? ufe.atr
-            : Math.max(0.5, (lastCandle.high - lastCandle.low) || lastCandle.close * 0.002);
+            : Math.max(0.5, (anchorCandleForLine.high - anchorCandleForLine.low) || anchorCandleForLine.close * 0.002);
         const waitReason = (dualPlan.trend.reason || ufe.permission?.primaryReason || "ожидание сетапа").slice(0, 60);
         zoneBoxes.push({
           id: "ufe_wait_zone",
           type: "sr",
-          topPrice: Number((lastCandle.close + 0.35 * waitAtr).toFixed(dec)),
-          bottomPrice: Number((lastCandle.close - 0.35 * waitAtr).toFixed(dec)),
+          topPrice: Number((anchorCandleForLine.close + 0.35 * waitAtr).toFixed(dec)),
+          bottomPrice: Number((anchorCandleForLine.close - 0.35 * waitAtr).toFixed(dec)),
           startTime: lineStartTime,
           endTime: lineEndTime,
           startLogical: lineStartLog,
@@ -5089,39 +5275,39 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
         const isBullLad = lad.direction === "LONG";
         const isCounter = lad.role === "COUNTER";
         const opacity = lad.visibility === "bright" ? 1.0 : 0.38;
-        const ufeStartLog = Math.max(0, lastIdx - 4);
-        const ufeStartTime = cleanCandles[ufeStartLog]?.time ?? lastCandle.time;
+        const ufeStartLog = Math.max(0, anchorIdxForLine - 4);
+        const ufeStartTime = cleanCandles[ufeStartLog]?.time ?? anchorCandleForLine.time;
         const isInPos = lad.status === "IN_POSITION" || lad.permissionState === "IN_POSITION";
         const isScalpLad = Boolean(lad.isScalpMode || lad.status === "SCALP");
 
         const { sigmaBar: ladSigmaBar } = computeSigmaPerBar({
           atr: lad.atr > 0 ? lad.atr : chartAtrVal,
-          spot: lastCandle.close,
+          spot: anchorCandleForLine.close,
           tfSec,
           impliedVolPct: (effectiveGex as any)?.impliedVolAvg ?? null,
           gexQuality: ufe.gexQuality,
           atrToSigma: ufe.atrToSigma ?? empiricalAtrToSigma
         });
 
-        const pullbackBars = computeExpectedTouchBars(Math.abs(lad.entryMid - lastCandle.close), ladSigmaBar) + idxOffset;
-        const tp1Bars = computeExpectedTouchBars(Math.abs(lad.tp1.price - lastCandle.close), ladSigmaBar) + idxOffset;
+        const pullbackBars = computeExpectedTouchBars(Math.abs(lad.entryMid - anchorCandleForLine.close), ladSigmaBar) + idxOffset;
+        const tp1Bars = computeExpectedTouchBars(Math.abs(lad.tp1.price - anchorCandleForLine.close), ladSigmaBar) + idxOffset;
         const tp2Bars = !isScalpLad && lad.tp2
-          ? computeExpectedTouchBars(Math.abs(lad.tp2.price - lastCandle.close), ladSigmaBar) + idxOffset
+          ? computeExpectedTouchBars(Math.abs(lad.tp2.price - anchorCandleForLine.close), ladSigmaBar) + idxOffset
           : undefined;
 
         return {
           startTime: ufeStartTime,
-          startPrice: isInPos ? lad.entryMid : lastCandle.close,
+          startPrice: isInPos ? lad.entryMid : anchorCandleForLine.close,
           startLogical: ufeStartLog,
-          pullbackTime: lastCandle.time + tfSec * pullbackBars,
+          pullbackTime: anchorCandleForLine.time + tfSec * pullbackBars,
           pullbackPrice: lad.entryMid,
-          pullbackLogical: lastIdx + pullbackBars,
-          tp1Time: lastCandle.time + tfSec * tp1Bars,
+          pullbackLogical: anchorIdxForLine + pullbackBars,
+          tp1Time: anchorCandleForLine.time + tfSec * tp1Bars,
           tp1Price: lad.tp1.price,
-          tp1Logical: lastIdx + tp1Bars,
-          tp2Time: tp2Bars !== undefined ? lastCandle.time + tfSec * tp2Bars : undefined,
+          tp1Logical: anchorIdxForLine + tp1Bars,
+          tp2Time: tp2Bars !== undefined ? anchorCandleForLine.time + tfSec * tp2Bars : undefined,
           tp2Price: !isScalpLad && lad.tp2 ? lad.tp2.price : undefined,
-          tp2Logical: tp2Bars !== undefined ? lastIdx + tp2Bars : undefined,
+          tp2Logical: tp2Bars !== undefined ? anchorIdxForLine + tp2Bars : undefined,
           isBull: isBullLad,
           labelStart: lad.badge,
           schemeLabel: idxOffset === 0 ? "схема сценария (не прогноз)" : "схема контр-сценария (не прогноз)",
@@ -5136,51 +5322,69 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
         };
       };
 
-      // По умолчанию показываем только горизонтальные уровни и зону входа; зигзаг — при включённом showScheme
-      if (showScheme) {
-        if (renderableLadders[0]) {
-          forecastData = buildZigzagFromLadder(renderableLadders[0], 0);
-        }
-        if (renderableLadders[1]) {
-          secondaryForecastData = buildZigzagFromLadder(renderableLadders[1], 1);
-        }
+      // По умолчанию показываем только горизонтальные уровни и зону входа; зигзаг — при включённом showScheme (замораживается по SetupRecord.id при lockScheme=true)
+      if (showScheme && renderableLadders.length > 0) {
+        const schemeCacheKey = `${activeAsset}|${activeTf}|${lockScheme ? "LOCK" : anchorCandleForLine.time}|${showAltWave}|${renderableLadders
+          .map(l => `${l.setupId || l.planId}:${l.sl}:${l.tp1.price}`)
+          .join(",")}`;
+        const cachedScheme = frozenSchemeCacheRef.current.get(schemeCacheKey);
+        if (cachedScheme) {
+          forecastData = cachedScheme.forecast;
+          secondaryForecastData = cachedScheme.secondaryForecast;
+          altForecastData = cachedScheme.altForecast;
+        } else {
+          if (renderableLadders[0]) {
+            forecastData = buildZigzagFromLadder(renderableLadders[0], 0);
+          }
+          if (renderableLadders[1]) {
+            secondaryForecastData = buildZigzagFromLadder(renderableLadders[1], 1);
+          }
 
-        const trendLad = renderableLadders.find(l => l.role === "TREND");
-        if (showAltWave && trendLad?.planB && Number.isFinite(trendLad.planB.tp1) && trendLad.planB.tp1 > 0) {
-          const ufeStartLog = Math.max(0, lastIdx - 4);
-          const { sigmaBar: altSigmaBar } = computeSigmaPerBar({
-            atr: trendLad.atr > 0 ? trendLad.atr : chartAtrVal,
-            spot: lastCandle.close,
-            tfSec,
-            impliedVolPct: (effectiveGex as any)?.impliedVolAvg ?? null,
-            gexQuality: ufe.gexQuality,
-            atrToSigma: ufe.atrToSigma ?? empiricalAtrToSigma
+          const trendLad = renderableLadders.find(l => l.role === "TREND");
+          if (showAltWave && trendLad?.planB && Number.isFinite(trendLad.planB.tp1) && trendLad.planB.tp1 > 0) {
+            const ufeStartLog = Math.max(0, anchorIdxForLine - 4);
+            const { sigmaBar: altSigmaBar } = computeSigmaPerBar({
+              atr: trendLad.atr > 0 ? trendLad.atr : chartAtrVal,
+              spot: anchorCandleForLine.close,
+              tfSec,
+              impliedVolPct: (effectiveGex as any)?.impliedVolAvg ?? null,
+              gexQuality: ufe.gexQuality,
+              atrToSigma: ufe.atrToSigma ?? empiricalAtrToSigma
+            });
+            const altTp1Bars = computeExpectedTouchBars(Math.abs(trendLad.planB.tp1 - anchorCandleForLine.close), altSigmaBar);
+            const altTp2Bars = trendLad.planB.tp2
+              ? computeExpectedTouchBars(Math.abs(trendLad.planB.tp2 - anchorCandleForLine.close), altSigmaBar)
+              : altTp1Bars + 2;
+
+            altForecastData = {
+              startTime: cleanCandles[ufeStartLog]?.time ?? anchorCandleForLine.time,
+              startPrice: trendLad.sl,
+              startLogical: ufeStartLog,
+              tp1Time: anchorCandleForLine.time + tfSec * altTp1Bars,
+              tp1Price: trendLad.planB.tp1,
+              tp1Logical: anchorIdxForLine + altTp1Bars,
+              tp2Time: anchorCandleForLine.time + tfSec * altTp2Bars,
+              tp2Price: trendLad.planB.tp2 || trendLad.planB.tp1,
+              tp2Logical: anchorIdxForLine + altTp2Bars,
+              isBull: trendLad.direction !== "LONG",
+              labelTp1: `План Б: ${trendLad.planB.tp1.toFixed(dec)}`,
+              labelTp2: trendLad.planB.tp2 ? `Цель 2: ${trendLad.planB.tp2.toFixed(dec)}` : ""
+            };
+          }
+
+          if (frozenSchemeCacheRef.current.size > 24) frozenSchemeCacheRef.current.clear();
+          frozenSchemeCacheRef.current.set(schemeCacheKey, {
+            forecast: forecastData,
+            secondaryForecast: secondaryForecastData,
+            altForecast: altForecastData
           });
-          const altTp1Bars = computeExpectedTouchBars(Math.abs(trendLad.planB.tp1 - lastCandle.close), altSigmaBar);
-          const altTp2Bars = trendLad.planB.tp2
-            ? computeExpectedTouchBars(Math.abs(trendLad.planB.tp2 - lastCandle.close), altSigmaBar)
-            : altTp1Bars + 2;
-
-          altForecastData = {
-            startTime: cleanCandles[ufeStartLog]?.time ?? lastCandle.time,
-            startPrice: trendLad.sl,
-            startLogical: ufeStartLog,
-            tp1Time: lastCandle.time + tfSec * altTp1Bars,
-            tp1Price: trendLad.planB.tp1,
-            tp1Logical: lastIdx + altTp1Bars,
-            tp2Time: lastCandle.time + tfSec * altTp2Bars,
-            tp2Price: trendLad.planB.tp2 || trendLad.planB.tp1,
-            tp2Logical: lastIdx + altTp2Bars,
-            isBull: trendLad.direction !== "LONG",
-            labelTp1: `План Б: ${trendLad.planB.tp1.toFixed(dec)}`,
-            labelTp2: trendLad.planB.tp2 ? `Цель 2: ${trendLad.planB.tp2.toFixed(dec)}` : ""
-          };
         }
       }
 
       for (const lad of renderableLadders) {
         const isCounter = lad.role === "COUNTER";
         const prefixId = isCounter ? "counter" : "trend";
+        const ladKey = lad.setupId || lad.planId || prefixId;
         const alpha = lad.visibility === "bright" ? 1.0 : 0.38;
         const isInPos = lad.status === "IN_POSITION" || lad.permissionState === "IN_POSITION";
         const isScalpLad = Boolean(lad.isScalpMode || lad.status === "SCALP");
@@ -5216,12 +5420,24 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
         const COL_TP2 = "#38bdf8";
         const COL_TP3 = "#a78bfa";
         const dash: "solid" | "dashed" = isCounter ? "dashed" : "solid";
+        const isTierB = lad.tier === "B";
+        const isTierCt = lad.tier === "CT";
+        const lineDash: "solid" | "dashed" = isCounter || isTierB || isTierCt ? "dashed" : dash;
+        const tierNotice = isTierCt
+          ? " • контртренд, экспериментально"
+          : isTierB
+          ? " • наблюдение, не рекомендация"
+          : "";
         const lw = lad.visibility === "bright" ? 1.6 : 1.0;
-        const badgePrefix = isCounter ? "КОНТРТРЕНД ½" : `ТРЕНД ${lad.timeframe.toUpperCase()}`;
+        const badgePrefix = isTierCt || isCounter
+          ? "КОНТРТРЕНД ½"
+          : isTierB
+          ? `НАБЛЮДЕНИЕ B ${lad.timeframe.toUpperCase()}`
+          : `ТРЕНД ${lad.timeframe.toUpperCase()}`;
         const ladLayersCount = lad.activeLayers?.length ?? activeLayersTotal;
 
         zoneBoxes.push({
-          id: `${prefixId}_entry_zone`,
+          id: `${prefixId}_${ladKey}_entry_zone`,
           type: lad.direction === "LONG" ? "ob_bull" : "ob_bear",
           topPrice: lad.entryZone[1],
           bottomPrice: lad.entryZone[0],
@@ -5229,16 +5445,16 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
           endTime: lineEndTime,
           startLogical: lineStartLog,
           endLogical: lineEndLog,
-          fillColor: isCounter ? "rgba(6, 182, 212, 0.12)" : "rgba(245, 158, 11, 0.14)",
-          borderColor: isCounter ? "#22d3ee" : "#fbbf24",
-          borderStyle: isCounter ? "dashed" : "solid",
+          fillColor: isCounter || isTierCt ? "rgba(6, 182, 212, 0.12)" : "rgba(245, 158, 11, 0.14)",
+          borderColor: isCounter || isTierCt ? "#22d3ee" : "#fbbf24",
+          borderStyle: lineDash,
           opacity: alpha,
-          label: `${badgePrefix} ${lad.direction} ${formatScoreBadge(lad.score, ladLayersCount, ufe.gexQuality)}`
+          label: `${badgePrefix} ${lad.direction} ${formatScoreBadge(lad.score, ladLayersCount, ufe.gexQuality)}${tierNotice}`
         });
 
         // SL Line
         boundedLines.push({
-          id: `${prefixId}_sl_line`,
+          id: `${prefixId}_${ladKey}_sl_line`,
           price: Number(slVal.toFixed(dec)),
           startTime: lineStartTime,
           endTime: lineEndTime,
@@ -5256,7 +5472,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
 
         // Entry Line
         boundedLines.push({
-          id: `${prefixId}_entry_line`,
+          id: `${prefixId}_${ladKey}_entry_line`,
           price: Number(lad.entryMid.toFixed(dec)),
           startTime: lineStartTime,
           endTime: lineEndTime,
@@ -5264,7 +5480,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
           endLogical: lineEndLog,
           color: COL_ENTRY,
           lineWidth: lw,
-          lineStyle: dash,
+          lineStyle: lineDash,
           opacity: alpha,
           label: `${badgePrefix} ВХОД${isInPos ? " ✓" : ""}: ${lad.entryMid.toFixed(dec)} (${resolveLevelProbTag(lad.entryMid)})`,
           labelBg: "rgba(28, 19, 6, 0.96)",
@@ -5275,7 +5491,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
         // TP1 Line
         const cleanTp1Tag = stripDuplicateRFromTag(lad.tp1.tag);
         boundedLines.push({
-          id: `${prefixId}_tp1_line`,
+          id: `${prefixId}_${ladKey}_tp1_line`,
           price: Number(lad.tp1.price.toFixed(dec)),
           startTime: lineStartTime,
           endTime: lineEndTime,
@@ -5283,7 +5499,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
           endLogical: lineEndLog,
           color: COL_TP1,
           lineWidth: lw,
-          lineStyle: dash,
+          lineStyle: lineDash,
           opacity: alpha,
           label: `${badgePrefix} TP1: ${lad.tp1.price.toFixed(dec)}${cleanTp1Tag ? ` ${cleanTp1Tag}` : ""} +${lad.tp1.r}R • ${resolveLevelProbTag(lad.tp1.price, calibratedTp1)}`,
           labelBg: "rgba(6, 26, 20, 0.96)",
@@ -5295,7 +5511,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
         if (!isScalpLad && lad.tp2 != null) {
           const cleanTp2Tag = stripDuplicateRFromTag(lad.tp2.tag);
           boundedLines.push({
-            id: `${prefixId}_tp2_line`,
+            id: `${prefixId}_${ladKey}_tp2_line`,
             price: Number(lad.tp2.price.toFixed(dec)),
             startTime: lineStartTime,
             endTime: lineEndTime,
@@ -5303,7 +5519,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
             endLogical: lineEndLog,
             color: COL_TP2,
             lineWidth: lw,
-            lineStyle: dash,
+            lineStyle: lineDash,
             opacity: alpha,
             label: `${badgePrefix} TP2: ${lad.tp2.price.toFixed(dec)}${cleanTp2Tag ? ` ${cleanTp2Tag}` : ""} +${lad.tp2.r}R • ${resolveLevelProbTag(lad.tp2.price)}`,
             labelBg: "rgba(7, 22, 34, 0.96)",
@@ -5316,7 +5532,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
         if (showTp3 && !isCounter && !isScalpLad && lad.tp3 != null) {
           const cleanTp3Tag = stripDuplicateRFromTag(lad.tp3.tag);
           boundedLines.push({
-            id: `${prefixId}_tp3_line`,
+            id: `${prefixId}_${ladKey}_tp3_line`,
             price: Number(lad.tp3.price.toFixed(dec)),
             startTime: lineStartTime,
             endTime: lineEndTime,
@@ -5333,13 +5549,57 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
           });
         }
 
+        // Тонкие пунктирные линии предыдущей геометрии при перестроении на текущем баре (скрываются при закрытии следующего бара)
+        const prevGeom = lad.previousGeometry || (lad.role === "TREND" ? ufe.previousGeometry : undefined);
+        if (prevGeom) {
+          boundedLines.push({
+            id: `${prefixId}_prev_entry_line`,
+            price: Number(prevGeom.entryMid.toFixed(dec)),
+            startTime: lineStartTime,
+            endTime: lineEndTime,
+            startLogical: lineStartLog,
+            endLogical: lineEndLog,
+            color: "rgba(245, 158, 11, 0.45)",
+            lineWidth: 1,
+            lineStyle: "dashed",
+            opacity: 0.45,
+            label: `предыдущий вход: ${prevGeom.entryMid.toFixed(dec)}`
+          });
+          boundedLines.push({
+            id: `${prefixId}_prev_sl_line`,
+            price: Number(prevGeom.sl.toFixed(dec)),
+            startTime: lineStartTime,
+            endTime: lineEndTime,
+            startLogical: lineStartLog,
+            endLogical: lineEndLog,
+            color: "rgba(239, 68, 68, 0.45)",
+            lineWidth: 1,
+            lineStyle: "dashed",
+            opacity: 0.45,
+            label: `предыдущий SL: ${prevGeom.sl.toFixed(dec)}`
+          });
+          boundedLines.push({
+            id: `${prefixId}_prev_tp1_line`,
+            price: Number(prevGeom.tp1.price.toFixed(dec)),
+            startTime: lineStartTime,
+            endTime: lineEndTime,
+            startLogical: lineStartLog,
+            endLogical: lineEndLog,
+            color: "rgba(16, 185, 129, 0.45)",
+            lineWidth: 1,
+            lineStyle: "dashed",
+            opacity: 0.45,
+            label: `предыдущий TP1: ${prevGeom.tp1.price.toFixed(dec)}`
+          });
+        }
+
         // Plan B separate activation badge (never concatenated onto SL)
         if (showAltWave && !isCounter && lad.planB) {
           const planBTriggerPrice = lad.direction === "LONG"
             ? Number((lad.sl - 0.2 * lad.atr).toFixed(dec))
             : Number((lad.sl + 0.2 * lad.atr).toFixed(dec));
           boundedLines.push({
-            id: "plan_b_activation",
+            id: `${prefixId}_${ladKey}_plan_b_activation`,
             price: planBTriggerPrice,
             startTime: lineStartTime,
             endTime: lineEndTime,
@@ -5680,6 +5940,7 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
     showReversal,
     showForecast,
     showScheme,
+    lockScheme,
     useCll,
     showAltWave,
     showTp3,
@@ -5711,7 +5972,8 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
     serverUnifiedForecast,
     scenarioCalibration,
     chartLabelFontSize,
-    showChartBadgeBorders
+    showChartBadgeBorders,
+    showNegativeTiers
   ]);
 
   // AI Assistant Analysis Dispatcher
@@ -6355,6 +6617,29 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
 
               <button
                 type="button"
+                onClick={() => setLockScheme(prev => !prev)}
+                className={`p-1.5 rounded-lg border flex items-center justify-between text-left cursor-pointer transition ${
+                  lockScheme ? "bg-amber-500/20 border-amber-400 text-white" : "bg-gray-900/60 border-gray-800 text-gray-400"
+                }`}
+                title="Зафиксировать вершины схемы при создании SetupRecord"
+              >
+                <span className="font-bold text-[11px]">Зафиксировать</span>
+                <span className="text-[9px] font-mono">{lockScheme ? "ВКЛ" : "ВЫКЛ"}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleManualRebuildSetup}
+                disabled={isRebuildingSetup}
+                className="p-1.5 rounded-lg border flex items-center justify-between text-left cursor-pointer transition bg-amber-500/15 border-amber-500/40 text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
+                title="Явный сброс и пересоздание замороженного сетапа"
+              >
+                <span className="font-bold text-[11px]">🔄 Пересоздать</span>
+                <span className="text-[9px] font-mono">{isRebuildingSetup ? "…" : "СБРОС"}</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setShowAltWave(prev => !prev)}
                 className={`p-1.5 rounded-lg border flex items-center justify-between text-left cursor-pointer transition ${
                   showAltWave ? "bg-amber-500/20 border-amber-400 text-white" : "bg-gray-900/60 border-gray-800 text-gray-400"
@@ -6389,6 +6674,27 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
                 </div>
                 <span className="text-[9px] font-mono text-cyan-300">DUAL-PLAN</span>
               </button>
+
+              <div className="col-span-2 grid grid-cols-3 gap-1">
+                {([
+                  { id: "strict" as TierProfile, label: "Только A" },
+                  { id: "balanced" as TierProfile, label: "Профиль A+B" },
+                  { id: "wide" as TierProfile, label: "Широкий +CT" }
+                ]).map(opt => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setTierProfile(opt.id)}
+                    className={`p-1 rounded-lg border text-center cursor-pointer transition text-[10px] font-bold ${
+                      tierProfile === opt.id
+                        ? "bg-cyan-500/25 border-cyan-400 text-white"
+                        : "bg-gray-900/60 border-gray-800 text-gray-400 hover:text-white"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
 
               <button
                 type="button"
@@ -7485,6 +7791,12 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
                   onToggleCll={() => setUseCll(prev => !prev)}
                   serverUnifiedForecast={serverUnifiedForecast}
                   isForecastLoading={isForecastLoading}
+                  onRebuildSetup={handleManualRebuildSetup}
+                  isRebuildingSetup={isRebuildingSetup}
+                  tierProfile={tierProfile}
+                  onChangeTierProfile={setTierProfile}
+                  showNegativeTiers={showNegativeTiers}
+                  onToggleShowNegativeTiers={setShowNegativeTiers}
                   showEma9={showEma9}
                   showEma21={showEma21}
                   showEma50={showEma50}
@@ -7822,45 +8134,179 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
                     {/* Table Content (Rows 1–3 strictly mirror serverUnifiedForecast.dualPlan) */}
                     <div className="p-2.5 space-y-1 divide-y divide-gray-800/80">
                       {/* Row 1: 🎯 ТРЕНД (Dual-Plan) */}
-                      <div className="pt-1 flex items-center justify-between gap-1">
-                        <span className="text-gray-400 font-bold shrink-0">🎯 ТРЕНД:</span>
-                        <span
-                          className="font-bold px-1.5 py-0.5 rounded text-[10px] text-right truncate"
-                          style={{
-                            backgroundColor: serverUnifiedForecast?.dualPlan
-                              ? serverUnifiedForecast.dualPlan.trend.status !== "WAIT"
-                                ? "rgba(245, 158, 11, 0.2)"
-                                : "rgba(107, 114, 128, 0.25)"
-                              : "rgba(6, 182, 212, 0.15)",
-                            color: serverUnifiedForecast?.dualPlan
-                              ? serverUnifiedForecast.dualPlan.trend.status !== "WAIT"
-                                ? "#fbbf24"
-                                : "#d1d5db"
-                              : "#67e8f9"
-                          }}
-                        >
-                          {serverUnifiedForecast?.dualPlan
-                            ? serverUnifiedForecast.dualPlan.banner.trendRow
-                            : "📡 Зеркало сервера…"}
-                        </span>
+                      <div className="pt-1 space-y-1">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-gray-400 font-bold shrink-0">🎯 ТРЕНД:</span>
+                          <div className="flex items-center gap-1 min-w-0">
+                            <span
+                              className="font-bold px-1.5 py-0.5 rounded text-[10px] text-right truncate"
+                              style={{
+                                backgroundColor: serverUnifiedForecast?.dualPlan
+                                  ? serverUnifiedForecast.dualPlan.trend.status !== "WAIT"
+                                    ? "rgba(245, 158, 11, 0.2)"
+                                    : "rgba(107, 114, 128, 0.25)"
+                                  : "rgba(6, 182, 212, 0.15)",
+                                color: serverUnifiedForecast?.dualPlan
+                                  ? serverUnifiedForecast.dualPlan.trend.status !== "WAIT"
+                                    ? "#fbbf24"
+                                    : "#d1d5db"
+                                  : "#67e8f9"
+                              }}
+                            >
+                              {serverUnifiedForecast?.dualPlan
+                                ? serverUnifiedForecast.dualPlan.banner.trendRow
+                                : "📡 Зеркало сервера…"}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={handleManualRebuildSetup}
+                              disabled={isRebuildingSetup}
+                              className="shrink-0 px-1.5 py-0.5 rounded text-[9px] font-mono bg-amber-500/15 hover:bg-amber-500/30 text-amber-200 border border-amber-500/40 cursor-pointer disabled:opacity-50"
+                              title="Принудительно пересоздать замороженный сетап"
+                            >
+                              {isRebuildingSetup ? "…" : "Пересоздать"}
+                            </button>
+                          </div>
+                        </div>
+                        {(serverUnifiedForecast?.livePriceStatus || serverUnifiedForecast?.rebuildReason) && (
+                          <div className="flex items-center justify-between gap-1 flex-wrap text-[9px] font-mono">
+                            {serverUnifiedForecast?.livePriceStatus && (
+                              <span className="px-1 py-0.2 rounded bg-cyan-500/10 text-cyan-200 border border-cyan-500/30">
+                                📍 {serverUnifiedForecast.livePriceStatus}
+                              </span>
+                            )}
+                            {serverUnifiedForecast?.rebuildReason && (
+                              <span className="px-1 py-0.2 rounded bg-amber-500/10 text-amber-200 border border-amber-500/30">
+                                🔄 предыдущий отменён: {serverUnifiedForecast.rebuildReason}
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </div>
 
                       {/* Row 2: ⚡ КОНТРТРЕНД ½ ИЛИ ПРИЧИНА БЛОКИРОВКИ */}
-                      <div className="pt-1 flex items-center justify-between gap-1 text-[10px]">
-                        <span className="text-gray-400 font-bold shrink-0">⚡ КОНТР ½:</span>
-                        {serverUnifiedForecast?.dualPlan ? (
-                          serverUnifiedForecast.dualPlan.counter && serverUnifiedForecast.dualPlan.banner.counterRow ? (
-                            <span className="text-cyan-300 font-semibold text-right truncate">
-                              {serverUnifiedForecast.dualPlan.banner.counterRow}
-                            </span>
+                      <div className="pt-1 space-y-1 text-[10px]">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-gray-400 font-bold shrink-0">⚡ КОНТР ½:</span>
+                          {serverUnifiedForecast?.dualPlan ? (
+                            serverUnifiedForecast.dualPlan.counter && serverUnifiedForecast.dualPlan.banner.counterRow ? (
+                              <span className="text-cyan-300 font-semibold text-right truncate">
+                                {serverUnifiedForecast.dualPlan.banner.counterRow}
+                              </span>
+                            ) : (
+                              <span className="text-rose-300 text-right truncate">
+                                ⛔ {serverUnifiedForecast.dualPlan.banner.counterBlockedBadge || "контртренд запрещён"}
+                              </span>
+                            )
                           ) : (
-                            <span className="text-rose-300 text-right truncate">
-                              ⛔ {serverUnifiedForecast.dualPlan.banner.counterBlockedBadge || "контртренд запрещён"}
-                            </span>
-                          )
-                        ) : (
-                          <span className="text-gray-400 text-right truncate">⏳ Ожидание расчёта сервера…</span>
-                        )}
+                            <span className="text-gray-400 text-right truncate">⏳ Ожидание расчёта сервера…</span>
+                          )}
+                        </div>
+
+                        {/* Чеклист контртренда (6 признаков) и историческая статистика по уровням */}
+                        {serverUnifiedForecast && (() => {
+                          const tsMap = serverUnifiedForecast.tierStats;
+                          const activeTier = serverUnifiedForecast.tier || (serverUnifiedForecast.dualPlan?.activeRole === "COUNTER" ? "CT" : "A");
+                          const stat = tsMap?.[activeTier];
+                          const hasHidden = Boolean(tsMap && Object.values(tsMap).some(s => s?.autoHidden));
+                          const checklist = serverUnifiedForecast.ctChecklist;
+                          return (
+                            <div className="space-y-1 text-[9px] font-mono">
+                              <div className="flex items-center justify-between gap-1 flex-wrap">
+                                <div className="flex items-center gap-1">
+                                  {(["strict", "balanced", "wide"] as TierProfile[]).map(p => (
+                                    <button
+                                      key={p}
+                                      type="button"
+                                      onClick={() => setTierProfile(p)}
+                                      className={`px-1 py-0.2 rounded border cursor-pointer ${
+                                        tierProfile === p
+                                          ? "bg-cyan-500/25 text-cyan-200 border-cyan-400/60"
+                                          : "bg-slate-900/80 text-gray-400 border-slate-700"
+                                      }`}
+                                    >
+                                      {p === "strict" ? "A" : p === "balanced" ? "A+B" : "A+B+CT"}
+                                    </button>
+                                  ))}
+                                </div>
+                                {hasHidden && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setShowNegativeTiers(v => !v)}
+                                    className="px-1.5 py-0.2 rounded border bg-rose-950/60 text-amber-200 border-rose-500/40 cursor-pointer"
+                                  >
+                                    {showNegativeTiers ? "Скрыть отрицат." : "Показать всё"}
+                                  </button>
+                                )}
+                              </div>
+                              {stat && (
+                                <div className={`px-1.5 py-0.5 rounded border ${
+                                  stat.autoHidden
+                                    ? "bg-rose-950/60 text-rose-200 border-rose-500/40"
+                                    : "bg-slate-900/70 text-slate-300 border-slate-700/80"
+                                }`}>
+                                  Уровень {activeTier}: {stat.summaryText}
+                                  {stat.autoHidden && <span className="ml-1 text-rose-300 font-bold">• статистика отрицательная</span>}
+                                </div>
+                              )}
+                              {checklist && (tierProfile === "wide" || serverUnifiedForecast.tier === "CT") && (
+                                <div className="p-1 rounded bg-cyan-950/30 border border-cyan-500/30 space-y-0.5">
+                                  <div className="flex items-center justify-between text-[8.5px]">
+                                    <span className="text-cyan-300 font-bold">
+                                      Контртренд ({checklist.htfTrend}, {checklist.metCount}/{checklist.requiredCount}):
+                                    </span>
+                                    <span className="text-amber-300">Это не рекомендация</span>
+                                  </div>
+                                  <div className="grid grid-cols-2 gap-0.5 text-[8px]">
+                                    {checklist.features.map(f => (
+                                      <div
+                                        key={f.code}
+                                        className={f.met ? "text-emerald-300" : "text-gray-500"}
+                                        title={f.details || f.label}
+                                      >
+                                        {f.met ? "☑" : "☐"} {f.label}
+                                      </div>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
+
+                        {/* Дневной замороженный план и 3 сценария (Лондон / Нью-Йорк) */}
+                        {serverUnifiedForecast?.dailyPlan && (() => {
+                          const dpDaily = serverUnifiedForecast.dailyPlan;
+                          const kl = dpDaily.keyLevels;
+                          return (
+                            <div className="p-1.5 rounded bg-indigo-950/30 border border-indigo-500/30 space-y-1 text-[8.5px] font-mono">
+                              <div className="flex items-center justify-between gap-1 flex-wrap">
+                                <span className="text-indigo-300 font-bold">
+                                  📅 Замороженный план ({dpDaily.freezePhase === "LONDON" ? "Лондон" : "Нью-Йорк"}, {dpDaily.tradingDayKey})
+                                </span>
+                                <span className={`px-1 rounded border text-[8px] ${
+                                  dpDaily.ciEdgeConfirmed
+                                    ? "bg-emerald-950/60 text-emerald-300 border-emerald-500/40"
+                                    : "bg-amber-950/60 text-amber-300 border-amber-500/40"
+                                }`}>
+                                  {dpDaily.ciEdgeConfirmed ? "ДИ 95% > 0" : "преимущество не подтверждено"}
+                                </span>
+                              </div>
+                              <div className="text-slate-100">{dpDaily.headline}</div>
+                              <div className="flex items-center gap-2 flex-wrap text-[8px] text-gray-400">
+                                {kl.pdh !== null && kl.pdl !== null && <span>PDH/PDL: {kl.pdh.toFixed(1)} / {kl.pdl.toFixed(1)}</span>}
+                                {kl.asiaHigh !== null && kl.asiaLow !== null && <span>Asia: {kl.asiaHigh.toFixed(1)} / {kl.asiaLow.toFixed(1)}</span>}
+                                {kl.prevDayPoc !== null && <span>Prev POC/VA: {kl.prevDayPoc.toFixed(1)} ({kl.prevDayVal?.toFixed(1) ?? "н/д"}–{kl.prevDayVah?.toFixed(1) ?? "н/д"})</span>}
+                                {kl.dayOpen !== null && <span>Day Open: {kl.dayOpen.toFixed(1)}</span>}
+                              </div>
+                              {dpDaily.activeScenario && (
+                                <div className="text-cyan-200 border-t border-indigo-500/20 pt-0.5">
+                                  {dpDaily.activeScenario.title}: {dpDaily.activeScenario.direction} • Вход {dpDaily.activeScenario.entryMid.toFixed(1)} | SL {dpDaily.activeScenario.sl.toFixed(1)} | TP1 {dpDaily.activeScenario.tp1.price.toFixed(1)} (+{dpDaily.activeScenario.tp1.r}R)
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </div>
 
                       {/* Row 3: 🛡️ Защита & ADR (строго из dualPlan, без локального фолбэка) */}
@@ -10375,6 +10821,10 @@ export const AutonomousTradingStation: React.FC<AutonomousTradingStationProps> =
             onSelectTablePos={setTablePos}
             useAntiRound={useAntiRound}
             onToggleAntiRound={setUseAntiRound}
+            tierProfile={tierProfile}
+            onChangeTierProfile={setTierProfile}
+            showNegativeTiers={showNegativeTiers}
+            onToggleShowNegativeTiers={setShowNegativeTiers}
             onNavigateToTab={(tab) => setActiveTab(tab as any)}
           />
         )}

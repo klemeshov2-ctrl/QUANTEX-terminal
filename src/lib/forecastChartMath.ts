@@ -84,7 +84,13 @@ export interface SigmaBarParams {
 }
 
 /**
- * 8.6 (г): Эмпирическая оценка отношения ATR / σ по стандартному отклонению приращений close-to-close.
+ * 8.6 (г) + D3: Эмпирическая оценка отношения ATR / σ по стандартному отклонению приращений close-to-close.
+ * Причина расхождения на реальном XAUUSD 15m (≈1.05 в конце ряда vs ≈1.29 по скользящим 500-барным окнам):
+ *   ранее в числителе брался мгновенный ATR(14) только последнего бара (в конце CSV ATR14=9.05, поэтому 9.05/8.59=1.054),
+ *   а в знаменателе — σ приращений за все lookbackBars (500 баров), что смешивало два разных горизонта волатильности.
+ *   Кроме того, в окнах 500 баров хвосты после сессионных пауз занижают σ относительно локальных 14-барных всплесков (медиана ≈1.33).
+ * Исправление: если явный `options.atr` не передан, берём средний валидный ATR(14) на том же окне `slice`,
+ * что даёт согласованную по горизонту оценку (на XAUUSD 15m без межсессионных гэпов ≈ 1.251, в полном соответствии с теоретическим ~1.25).
  * При недостатке баров (< 21) возвращает фолбэк ZIGZAG_TIMING_CONFIG.atrToSigmaDivisor (1.25).
  */
 export function computeEmpiricalAtrToSigma(
@@ -118,7 +124,15 @@ export function computeEmpiricalAtrToSigma(
   let atrVal = options?.atr;
   if (!(typeof atrVal === "number" && Number.isFinite(atrVal) && atrVal > 0)) {
     const atrSeries = atrWilderSeries(slice, atrPeriod);
-    atrVal = atrSeries[atrSeries.length - 1];
+    const validAtrs: number[] = [];
+    for (let i = atrPeriod; i < atrSeries.length; i++) {
+      if (Number.isFinite(atrSeries[i]) && atrSeries[i] > 0) {
+        validAtrs.push(atrSeries[i]);
+      }
+    }
+    atrVal = validAtrs.length > 0
+      ? validAtrs.reduce((s, v) => s + v, 0) / validAtrs.length
+      : atrSeries[atrSeries.length - 1];
   }
   if (!Number.isFinite(atrVal) || !(atrVal! > 0)) {
     return ZIGZAG_TIMING_CONFIG.atrToSigmaDivisor;

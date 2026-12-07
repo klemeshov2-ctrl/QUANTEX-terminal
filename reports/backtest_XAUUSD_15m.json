@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-01T19:45:28.654Z",
+  "generatedAt": "2026-12-07T18:51:47.391Z",
   "symbol": "XAUUSD",
   "timeframe": "15m",
   "csvPath": "data/sample.csv",
@@ -17,98 +17,108 @@
       "minNet": 0.45,
       "minScore": 0.7
     },
-    "symGex": true
+    "symGex": false,
+    "tiers": [
+      "A",
+      "B",
+      "CT"
+    ],
+    "scenarios": [
+      "sweep",
+      "breakout",
+      "poc"
+    ]
   },
   "summary": {
     "name": "QUANTEX UFE (Весь период)",
-    "setups": 205,
-    "executedTrades": 193,
-    "longCount": 94,
-    "shortCount": 111,
-    "longPct": 45.85,
-    "tp1HitRatePct": 36.79,
-    "tp2HitRatePct": 8.29,
-    "tp3HitRatePct": 1.55,
-    "slRatePct": 63.21,
+    "setups": 8,
+    "executedTrades": 8,
+    "longCount": 3,
+    "shortCount": 5,
+    "longPct": 37.5,
+    "tp1HitRatePct": 50,
+    "tp2HitRatePct": 12.5,
+    "tp3HitRatePct": 0,
+    "slRatePct": 50,
     "beRatePct": 0,
-    "expectancyR": -0.056,
+    "expectancyR": 0.464,
     "ci95": {
-      "meanR": -0.056,
-      "stdR": 1.585,
-      "ci95LowR": -0.279,
-      "ci95HighR": 0.168,
-      "statisticallySignificant": true,
-      "warning": null
+      "meanR": 0.464,
+      "stdR": 1.924,
+      "ci95LowR": -0.869,
+      "ci95HighR": 1.797,
+      "statisticallySignificant": false,
+      "warning": "статистически не значимо (n = 8 < 100)"
     },
-    "profitFactor": 0.92,
-    "maxDrawdownR": 29.33,
-    "totalR": -10.73,
+    "profitFactor": 1.91,
+    "maxDrawdownR": 3.05,
+    "totalR": 3.71,
     "optimistic": {
-      "executedTrades": 134,
-      "slRatePct": 47.01,
-      "tp1HitRatePct": 52.99,
-      "expectancyR": 0.536,
+      "executedTrades": 7,
+      "slRatePct": 42.86,
+      "tp1HitRatePct": 57.14,
+      "expectancyR": 0.908,
       "ci95": {
-        "meanR": 0.536,
-        "stdR": 1.777,
-        "ci95LowR": 0.235,
-        "ci95HighR": 0.837,
-        "statisticallySignificant": true,
-        "warning": null
+        "meanR": 0.908,
+        "stdR": 2.145,
+        "ci95LowR": -0.681,
+        "ci95HighR": 2.497,
+        "statisticallySignificant": false,
+        "warning": "статистически не значимо (n = 7 < 100)"
       },
-      "biasDeltaR": 0.592
+      "biasDeltaR": 0.444
     }
   },
   "baselines": {
     "randomDirection": {
       "name": "Baseline: Случайное направление",
-      "setups": 205,
-      "executedTrades": 205,
-      "longCount": 99,
-      "shortCount": 106,
-      "longPct": 48.29,
-      "tp1HitRatePct": 26.34,
-      "tp2HitRatePct": 6.34,
-      "tp3HitRatePct": 0.98,
-      "slRatePct": 72.2,
+      "setups": 8,
+      "executedTrades": 8,
+      "longCount": 6,
+      "shortCount": 2,
+      "longPct": 75,
+      "tp1HitRatePct": 12.5,
+      "tp2HitRatePct": 0,
+      "tp3HitRatePct": 0,
+      "slRatePct": 87.5,
       "beRatePct": 0,
-      "expectancyR": -0.3,
+      "expectancyR": -0.763,
       "ci95": {
-        "meanR": -0.3,
-        "stdR": 1.42,
-        "ci95LowR": -0.495,
-        "ci95HighR": -0.106,
-        "statisticallySignificant": true,
-        "warning": null
+        "meanR": -0.763,
+        "stdR": 0.747,
+        "ci95LowR": -1.281,
+        "ci95HighR": -0.245,
+        "statisticallySignificant": false,
+        "warning": "статистически не значимо (n = 8 < 100)"
       },
-      "profitFactor": 0.63,
-      "maxDrawdownR": 71.62,
-      "totalR": -61.55
+      "profitFactor": 0.15,
+      "maxDrawdownR": 7.19,
+      "totalR": -6.11
     },
     "ema50Trend": {
       "name": "Baseline: Всегда по тренду EMA(50)",
-      "setups": 205,
-      "executedTrades": 205,
-      "longCount": 116,
-      "shortCount": 89,
-      "longPct": 56.59,
-      "tp1HitRatePct": 27.32,
-      "tp2HitRatePct": 6.34,
-      "tp3HitRatePct": 2.44,
-      "slRatePct": 71.71,
+      "setups": 8,
+      "executedTrades": 8,
+      "longCount": 6,
+      "shortCount": 2,
+      "longPct": 75,
+      "tp1HitRatePct": 25,
+      "tp2HitRatePct": 0,
+      "tp3HitRatePct": 0,
+      "slRatePct": 75,
       "beRatePct": 0,
-      "expectancyR": -0.299,
+      "expectancyR": -0.519,
       "ci95": {
-        "meanR": -0.299,
-        "stdR": 1.406,
-        "ci95LowR": -0.491,
-        "ci95HighR": -0.106,
-        "statisticallySignificant": true,
-        "warning": null
+        "meanR": -0.519,
+        "stdR": 0.942,
+        "ci95LowR": -1.171,
+        "ci95HighR": 0.134,
+        "statisticallySignificant": false,
+        "warning": "статистически не значимо (n = 8 < 100)"
       },
-      "profitFactor": 0.63,
-      "maxDrawdownR": 68.1,
-      "totalR": -61.21
+      "profitFactor": 0.33,
+      "maxDrawdownR": 5.24,
+      "totalR": -4.15
     }
   },
   "calibrationByScoreNet": [
@@ -156,17 +166,17 @@
       "bucket": "0.5-0.6",
       "minScoreNet": 0.5,
       "maxScoreNet": 0.6,
-      "observations": 63,
-      "tp1Hits": 27,
-      "tp1FrequencyPct": 42.86
+      "observations": 0,
+      "tp1Hits": 0,
+      "tp1FrequencyPct": null
     },
     {
       "bucket": "0.6-0.7",
       "minScoreNet": 0.6,
       "maxScoreNet": 0.7,
-      "observations": 115,
-      "tp1Hits": 38,
-      "tp1FrequencyPct": 33.04
+      "observations": 8,
+      "tp1Hits": 4,
+      "tp1FrequencyPct": 50
     },
     {
       "bucket": "0.7-0.8",
@@ -180,9 +190,9 @@
       "bucket": "0.8-0.9",
       "minScoreNet": 0.8,
       "maxScoreNet": 0.9,
-      "observations": 15,
-      "tp1Hits": 6,
-      "tp1FrequencyPct": 40
+      "observations": 0,
+      "tp1Hits": 0,
+      "tp1FrequencyPct": null
     },
     {
       "bucket": "0.9-1.0",
@@ -196,106 +206,106 @@
   "splits": {
     "full": {
       "label": "Весь период",
-      "barsEvaluated": 16652,
-      "l3ActiveBars": 6574,
-      "l3ActivePct": 39.48,
+      "barsEvaluated": 17854,
+      "l3ActiveBars": 5390,
+      "l3ActivePct": 30.19,
       "lag": {
-        "signalsTotal": 205,
+        "signalsTotal": 8,
         "pastTp1AtCreationCount": 0,
         "pastTp1AtCreationPct": 0,
-        "medianEntryDistAtr": 0.328,
-        "p90EntryDistAtr": 0.77
+        "medianEntryDistAtr": 0.443,
+        "p90EntryDistAtr": 0.967
       },
       "summary": {
         "name": "QUANTEX UFE (Весь период)",
-        "setups": 205,
-        "executedTrades": 193,
-        "longCount": 94,
-        "shortCount": 111,
-        "longPct": 45.85,
-        "tp1HitRatePct": 36.79,
-        "tp2HitRatePct": 8.29,
-        "tp3HitRatePct": 1.55,
-        "slRatePct": 63.21,
+        "setups": 8,
+        "executedTrades": 8,
+        "longCount": 3,
+        "shortCount": 5,
+        "longPct": 37.5,
+        "tp1HitRatePct": 50,
+        "tp2HitRatePct": 12.5,
+        "tp3HitRatePct": 0,
+        "slRatePct": 50,
         "beRatePct": 0,
-        "expectancyR": -0.056,
+        "expectancyR": 0.464,
         "ci95": {
-          "meanR": -0.056,
-          "stdR": 1.585,
-          "ci95LowR": -0.279,
-          "ci95HighR": 0.168,
-          "statisticallySignificant": true,
-          "warning": null
+          "meanR": 0.464,
+          "stdR": 1.924,
+          "ci95LowR": -0.869,
+          "ci95HighR": 1.797,
+          "statisticallySignificant": false,
+          "warning": "статистически не значимо (n = 8 < 100)"
         },
-        "profitFactor": 0.92,
-        "maxDrawdownR": 29.33,
-        "totalR": -10.73,
+        "profitFactor": 1.91,
+        "maxDrawdownR": 3.05,
+        "totalR": 3.71,
         "optimistic": {
-          "executedTrades": 134,
-          "slRatePct": 47.01,
-          "tp1HitRatePct": 52.99,
-          "expectancyR": 0.536,
+          "executedTrades": 7,
+          "slRatePct": 42.86,
+          "tp1HitRatePct": 57.14,
+          "expectancyR": 0.908,
           "ci95": {
-            "meanR": 0.536,
-            "stdR": 1.777,
-            "ci95LowR": 0.235,
-            "ci95HighR": 0.837,
-            "statisticallySignificant": true,
-            "warning": null
+            "meanR": 0.908,
+            "stdR": 2.145,
+            "ci95LowR": -0.681,
+            "ci95HighR": 2.497,
+            "statisticallySignificant": false,
+            "warning": "статистически не значимо (n = 7 < 100)"
           },
-          "biasDeltaR": 0.592
+          "biasDeltaR": 0.444
         }
       },
       "baselines": {
         "randomDirection": {
           "name": "Baseline: Случайное направление",
-          "setups": 205,
-          "executedTrades": 205,
-          "longCount": 99,
-          "shortCount": 106,
-          "longPct": 48.29,
-          "tp1HitRatePct": 26.34,
-          "tp2HitRatePct": 6.34,
-          "tp3HitRatePct": 0.98,
-          "slRatePct": 72.2,
+          "setups": 8,
+          "executedTrades": 8,
+          "longCount": 6,
+          "shortCount": 2,
+          "longPct": 75,
+          "tp1HitRatePct": 12.5,
+          "tp2HitRatePct": 0,
+          "tp3HitRatePct": 0,
+          "slRatePct": 87.5,
           "beRatePct": 0,
-          "expectancyR": -0.3,
+          "expectancyR": -0.763,
           "ci95": {
-            "meanR": -0.3,
-            "stdR": 1.42,
-            "ci95LowR": -0.495,
-            "ci95HighR": -0.106,
-            "statisticallySignificant": true,
-            "warning": null
+            "meanR": -0.763,
+            "stdR": 0.747,
+            "ci95LowR": -1.281,
+            "ci95HighR": -0.245,
+            "statisticallySignificant": false,
+            "warning": "статистически не значимо (n = 8 < 100)"
           },
-          "profitFactor": 0.63,
-          "maxDrawdownR": 71.62,
-          "totalR": -61.55
+          "profitFactor": 0.15,
+          "maxDrawdownR": 7.19,
+          "totalR": -6.11
         },
         "ema50Trend": {
           "name": "Baseline: Всегда по тренду EMA(50)",
-          "setups": 205,
-          "executedTrades": 205,
-          "longCount": 116,
-          "shortCount": 89,
-          "longPct": 56.59,
-          "tp1HitRatePct": 27.32,
-          "tp2HitRatePct": 6.34,
-          "tp3HitRatePct": 2.44,
-          "slRatePct": 71.71,
+          "setups": 8,
+          "executedTrades": 8,
+          "longCount": 6,
+          "shortCount": 2,
+          "longPct": 75,
+          "tp1HitRatePct": 25,
+          "tp2HitRatePct": 0,
+          "tp3HitRatePct": 0,
+          "slRatePct": 75,
           "beRatePct": 0,
-          "expectancyR": -0.299,
+          "expectancyR": -0.519,
           "ci95": {
-            "meanR": -0.299,
-            "stdR": 1.406,
-            "ci95LowR": -0.491,
-            "ci95HighR": -0.106,
-            "statisticallySignificant": true,
-            "warning": null
+            "meanR": -0.519,
+            "stdR": 0.942,
+            "ci95LowR": -1.171,
+            "ci95HighR": 0.134,
+            "statisticallySignificant": false,
+            "warning": "статистически не значимо (n = 8 < 100)"
           },
-          "profitFactor": 0.63,
-          "maxDrawdownR": 68.1,
-          "totalR": -61.21
+          "profitFactor": 0.33,
+          "maxDrawdownR": 5.24,
+          "totalR": -4.15
         }
       },
       "calibrationByScoreNet": [
@@ -343,17 +353,17 @@
           "bucket": "0.5-0.6",
           "minScoreNet": 0.5,
           "maxScoreNet": 0.6,
-          "observations": 63,
-          "tp1Hits": 27,
-          "tp1FrequencyPct": 42.86
+          "observations": 0,
+          "tp1Hits": 0,
+          "tp1FrequencyPct": null
         },
         {
           "bucket": "0.6-0.7",
           "minScoreNet": 0.6,
           "maxScoreNet": 0.7,
-          "observations": 115,
-          "tp1Hits": 38,
-          "tp1FrequencyPct": 33.04
+          "observations": 8,
+          "tp1Hits": 4,
+          "tp1FrequencyPct": 50
         },
         {
           "bucket": "0.7-0.8",
@@ -367,9 +377,9 @@
           "bucket": "0.8-0.9",
           "minScoreNet": 0.8,
           "maxScoreNet": 0.9,
-          "observations": 15,
-          "tp1Hits": 6,
-          "tp1FrequencyPct": 40
+          "observations": 0,
+          "tp1Hits": 0,
+          "tp1FrequencyPct": null
         },
         {
           "bucket": "0.9-1.0",
@@ -383,106 +393,106 @@
     },
     "train": {
       "label": "Train (70%)",
-      "barsEvaluated": 11545,
-      "l3ActiveBars": 4610,
-      "l3ActivePct": 39.93,
+      "barsEvaluated": 12497,
+      "l3ActiveBars": 3939,
+      "l3ActivePct": 31.52,
       "lag": {
-        "signalsTotal": 148,
+        "signalsTotal": 4,
         "pastTp1AtCreationCount": 0,
         "pastTp1AtCreationPct": 0,
-        "medianEntryDistAtr": 0.313,
-        "p90EntryDistAtr": 0.731
+        "medianEntryDistAtr": 0.352,
+        "p90EntryDistAtr": 0.844
       },
       "summary": {
         "name": "QUANTEX UFE (Train (70%))",
-        "setups": 148,
-        "executedTrades": 138,
-        "longCount": 65,
-        "shortCount": 83,
-        "longPct": 43.92,
-        "tp1HitRatePct": 36.96,
-        "tp2HitRatePct": 7.97,
-        "tp3HitRatePct": 1.45,
-        "slRatePct": 63.04,
+        "setups": 4,
+        "executedTrades": 4,
+        "longCount": 1,
+        "shortCount": 3,
+        "longPct": 25,
+        "tp1HitRatePct": 75,
+        "tp2HitRatePct": 25,
+        "tp3HitRatePct": 0,
+        "slRatePct": 25,
         "beRatePct": 0,
-        "expectancyR": -0.052,
+        "expectancyR": 1.42,
         "ci95": {
-          "meanR": -0.052,
-          "stdR": 1.628,
-          "ci95LowR": -0.323,
-          "ci95HighR": 0.22,
-          "statisticallySignificant": true,
-          "warning": null
+          "meanR": 1.42,
+          "stdR": 2.257,
+          "ci95LowR": -0.792,
+          "ci95HighR": 3.632,
+          "statisticallySignificant": false,
+          "warning": "статистически не значимо (n = 4 < 100)"
         },
-        "profitFactor": 0.93,
-        "maxDrawdownR": 27.63,
-        "totalR": -7.11,
+        "profitFactor": 6.53,
+        "maxDrawdownR": 1.03,
+        "totalR": 5.68,
         "optimistic": {
-          "executedTrades": 96,
-          "slRatePct": 46.88,
-          "tp1HitRatePct": 53.13,
-          "expectancyR": 0.538,
+          "executedTrades": 3,
+          "slRatePct": 0,
+          "tp1HitRatePct": 100,
+          "expectancyR": 2.781,
           "ci95": {
-            "meanR": 0.538,
-            "stdR": 1.824,
-            "ci95LowR": 0.173,
-            "ci95HighR": 0.903,
+            "meanR": 2.781,
+            "stdR": 1.708,
+            "ci95LowR": 0.848,
+            "ci95HighR": 4.714,
             "statisticallySignificant": false,
-            "warning": "статистически не значимо (n = 96 < 100)"
+            "warning": "статистически не значимо (n = 3 < 100)"
           },
-          "biasDeltaR": 0.59
+          "biasDeltaR": 1.361
         }
       },
       "baselines": {
         "randomDirection": {
           "name": "Baseline: Случайное направление",
-          "setups": 148,
-          "executedTrades": 148,
-          "longCount": 69,
-          "shortCount": 79,
-          "longPct": 46.62,
-          "tp1HitRatePct": 26.35,
-          "tp2HitRatePct": 6.08,
-          "tp3HitRatePct": 0.68,
-          "slRatePct": 72.3,
+          "setups": 4,
+          "executedTrades": 4,
+          "longCount": 3,
+          "shortCount": 1,
+          "longPct": 75,
+          "tp1HitRatePct": 0,
+          "tp2HitRatePct": 0,
+          "tp3HitRatePct": 0,
+          "slRatePct": 100,
           "beRatePct": 0,
-          "expectancyR": -0.291,
+          "expectancyR": -1.029,
           "ci95": {
-            "meanR": -0.291,
-            "stdR": 1.454,
-            "ci95LowR": -0.525,
-            "ci95HighR": -0.057,
-            "statisticallySignificant": true,
-            "warning": null
+            "meanR": -1.029,
+            "stdR": 0.002,
+            "ci95LowR": -1.031,
+            "ci95HighR": -1.027,
+            "statisticallySignificant": false,
+            "warning": "статистически не значимо (n = 4 < 100)"
           },
-          "profitFactor": 0.64,
-          "maxDrawdownR": 54.61,
-          "totalR": -43.06
+          "profitFactor": 0,
+          "maxDrawdownR": 4.12,
+          "totalR": -4.12
         },
         "ema50Trend": {
           "name": "Baseline: Всегда по тренду EMA(50)",
-          "setups": 148,
-          "executedTrades": 148,
-          "longCount": 80,
-          "shortCount": 68,
-          "longPct": 54.05,
-          "tp1HitRatePct": 27.03,
-          "tp2HitRatePct": 6.08,
-          "tp3HitRatePct": 2.03,
-          "slRatePct": 72.3,
+          "setups": 4,
+          "executedTrades": 4,
+          "longCount": 3,
+          "shortCount": 1,
+          "longPct": 75,
+          "tp1HitRatePct": 25,
+          "tp2HitRatePct": 0,
+          "tp3HitRatePct": 0,
+          "slRatePct": 75,
           "beRatePct": 0,
-          "expectancyR": -0.331,
+          "expectancyR": -0.541,
           "ci95": {
-            "meanR": -0.331,
-            "stdR": 1.36,
-            "ci95LowR": -0.55,
-            "ci95HighR": -0.112,
-            "statisticallySignificant": true,
-            "warning": null
+            "meanR": -0.541,
+            "stdR": 0.977,
+            "ci95LowR": -1.498,
+            "ci95HighR": 0.416,
+            "statisticallySignificant": false,
+            "warning": "статистически не значимо (n = 4 < 100)"
           },
-          "profitFactor": 0.59,
-          "maxDrawdownR": 53.98,
-          "totalR": -48.94
+          "profitFactor": 0.3,
+          "maxDrawdownR": 3.09,
+          "totalR": -2.16
         }
       },
       "calibrationByScoreNet": [
@@ -530,17 +540,17 @@
           "bucket": "0.5-0.6",
           "minScoreNet": 0.5,
           "maxScoreNet": 0.6,
-          "observations": 44,
-          "tp1Hits": 19,
-          "tp1FrequencyPct": 43.18
+          "observations": 0,
+          "tp1Hits": 0,
+          "tp1FrequencyPct": null
         },
         {
           "bucket": "0.6-0.7",
           "minScoreNet": 0.6,
           "maxScoreNet": 0.7,
-          "observations": 84,
-          "tp1Hits": 28,
-          "tp1FrequencyPct": 33.33
+          "observations": 4,
+          "tp1Hits": 3,
+          "tp1FrequencyPct": 75
         },
         {
           "bucket": "0.7-0.8",
@@ -554,9 +564,9 @@
           "bucket": "0.8-0.9",
           "minScoreNet": 0.8,
           "maxScoreNet": 0.9,
-          "observations": 10,
-          "tp1Hits": 4,
-          "tp1FrequencyPct": 40
+          "observations": 0,
+          "tp1Hits": 0,
+          "tp1FrequencyPct": null
         },
         {
           "bucket": "0.9-1.0",
@@ -570,106 +580,106 @@
     },
     "oos": {
       "label": "OOS Test (30%)",
-      "barsEvaluated": 5107,
-      "l3ActiveBars": 1964,
-      "l3ActivePct": 38.46,
+      "barsEvaluated": 5357,
+      "l3ActiveBars": 1451,
+      "l3ActivePct": 27.09,
       "lag": {
-        "signalsTotal": 57,
+        "signalsTotal": 4,
         "pastTp1AtCreationCount": 0,
         "pastTp1AtCreationPct": 0,
-        "medianEntryDistAtr": 0.359,
-        "p90EntryDistAtr": 0.799
+        "medianEntryDistAtr": 0.443,
+        "p90EntryDistAtr": 0.844
       },
       "summary": {
         "name": "QUANTEX UFE (OOS Test (30%))",
-        "setups": 57,
-        "executedTrades": 55,
-        "longCount": 29,
-        "shortCount": 28,
-        "longPct": 50.88,
-        "tp1HitRatePct": 36.36,
-        "tp2HitRatePct": 9.09,
-        "tp3HitRatePct": 1.82,
-        "slRatePct": 63.64,
+        "setups": 4,
+        "executedTrades": 4,
+        "longCount": 2,
+        "shortCount": 2,
+        "longPct": 50,
+        "tp1HitRatePct": 25,
+        "tp2HitRatePct": 0,
+        "tp3HitRatePct": 0,
+        "slRatePct": 75,
         "beRatePct": 0,
-        "expectancyR": -0.066,
+        "expectancyR": -0.492,
         "ci95": {
-          "meanR": -0.066,
-          "stdR": 1.487,
-          "ci95LowR": -0.459,
-          "ci95HighR": 0.327,
+          "meanR": -0.492,
+          "stdR": 1.052,
+          "ci95LowR": -1.523,
+          "ci95HighR": 0.539,
           "statisticallySignificant": false,
-          "warning": "статистически не значимо (n = 55 < 100)"
+          "warning": "статистически не значимо (n = 4 < 100)"
         },
-        "profitFactor": 0.91,
-        "maxDrawdownR": 12.99,
-        "totalR": -3.62,
+        "profitFactor": 0.36,
+        "maxDrawdownR": 3.05,
+        "totalR": -1.97,
         "optimistic": {
-          "executedTrades": 38,
-          "slRatePct": 47.37,
-          "tp1HitRatePct": 52.63,
-          "expectancyR": 0.531,
+          "executedTrades": 4,
+          "slRatePct": 75,
+          "tp1HitRatePct": 25,
+          "expectancyR": -0.497,
           "ci95": {
-            "meanR": 0.531,
-            "stdR": 1.675,
-            "ci95LowR": -0.002,
-            "ci95HighR": 1.063,
+            "meanR": -0.497,
+            "stdR": 1.055,
+            "ci95LowR": -1.531,
+            "ci95HighR": 0.537,
             "statisticallySignificant": false,
-            "warning": "статистически не значимо (n = 38 < 100)"
+            "warning": "статистически не значимо (n = 4 < 100)"
           },
-          "biasDeltaR": 0.597
+          "biasDeltaR": -0.005
         }
       },
       "baselines": {
         "randomDirection": {
           "name": "Baseline: Случайное направление",
-          "setups": 57,
-          "executedTrades": 57,
-          "longCount": 30,
-          "shortCount": 27,
-          "longPct": 52.63,
-          "tp1HitRatePct": 26.32,
-          "tp2HitRatePct": 7.02,
-          "tp3HitRatePct": 1.75,
-          "slRatePct": 71.93,
+          "setups": 4,
+          "executedTrades": 4,
+          "longCount": 3,
+          "shortCount": 1,
+          "longPct": 75,
+          "tp1HitRatePct": 25,
+          "tp2HitRatePct": 0,
+          "tp3HitRatePct": 0,
+          "slRatePct": 75,
           "beRatePct": 0,
-          "expectancyR": -0.324,
+          "expectancyR": -0.497,
           "ci95": {
-            "meanR": -0.324,
-            "stdR": 1.341,
-            "ci95LowR": -0.672,
-            "ci95HighR": 0.024,
+            "meanR": -0.497,
+            "stdR": 1.055,
+            "ci95LowR": -1.531,
+            "ci95HighR": 0.537,
             "statisticallySignificant": false,
-            "warning": "статистически не значимо (n = 57 < 100)"
+            "warning": "статистически не значимо (n = 4 < 100)"
           },
-          "profitFactor": 0.6,
-          "maxDrawdownR": 22.11,
-          "totalR": -18.49
+          "profitFactor": 0.35,
+          "maxDrawdownR": 3.07,
+          "totalR": -1.99
         },
         "ema50Trend": {
           "name": "Baseline: Всегда по тренду EMA(50)",
-          "setups": 57,
-          "executedTrades": 57,
-          "longCount": 36,
-          "shortCount": 21,
-          "longPct": 63.16,
-          "tp1HitRatePct": 28.07,
-          "tp2HitRatePct": 7.02,
-          "tp3HitRatePct": 3.51,
-          "slRatePct": 70.18,
+          "setups": 4,
+          "executedTrades": 4,
+          "longCount": 3,
+          "shortCount": 1,
+          "longPct": 75,
+          "tp1HitRatePct": 25,
+          "tp2HitRatePct": 0,
+          "tp3HitRatePct": 0,
+          "slRatePct": 75,
           "beRatePct": 0,
-          "expectancyR": -0.215,
+          "expectancyR": -0.497,
           "ci95": {
-            "meanR": -0.215,
-            "stdR": 1.527,
-            "ci95LowR": -0.612,
-            "ci95HighR": 0.181,
+            "meanR": -0.497,
+            "stdR": 1.055,
+            "ci95LowR": -1.531,
+            "ci95HighR": 0.537,
             "statisticallySignificant": false,
-            "warning": "статистически не значимо (n = 57 < 100)"
+            "warning": "статистически не значимо (n = 4 < 100)"
           },
-          "profitFactor": 0.73,
-          "maxDrawdownR": 16.1,
-          "totalR": -12.27
+          "profitFactor": 0.35,
+          "maxDrawdownR": 3.07,
+          "totalR": -1.99
         }
       },
       "calibrationByScoreNet": [
@@ -717,17 +727,17 @@
           "bucket": "0.5-0.6",
           "minScoreNet": 0.5,
           "maxScoreNet": 0.6,
-          "observations": 19,
-          "tp1Hits": 8,
-          "tp1FrequencyPct": 42.11
+          "observations": 0,
+          "tp1Hits": 0,
+          "tp1FrequencyPct": null
         },
         {
           "bucket": "0.6-0.7",
           "minScoreNet": 0.6,
           "maxScoreNet": 0.7,
-          "observations": 31,
-          "tp1Hits": 10,
-          "tp1FrequencyPct": 32.26
+          "observations": 4,
+          "tp1Hits": 1,
+          "tp1FrequencyPct": 25
         },
         {
           "bucket": "0.7-0.8",
@@ -741,9 +751,9 @@
           "bucket": "0.8-0.9",
           "minScoreNet": 0.8,
           "maxScoreNet": 0.9,
-          "observations": 5,
-          "tp1Hits": 2,
-          "tp1FrequencyPct": 40
+          "observations": 0,
+          "tp1Hits": 0,
+          "tp1FrequencyPct": null
         },
         {
           "bucket": "0.9-1.0",
@@ -756,5 +766,570 @@
       ]
     }
   },
-  "tradesCount": 205
+  "tierReports": {
+    "A": {
+      "key": "A",
+      "label": "Tier A (строгий)",
+      "full": {
+        "key": "A",
+        "label": "Tier A (строгий)",
+        "tradesCount": 11,
+        "executedTrades": 9,
+        "wins": 4,
+        "losses": 5,
+        "be": 0,
+        "winRatePct": 44.4,
+        "wilsonCi": {
+          "lowerPct": 18.9,
+          "upperPct": 73.3
+        },
+        "expectancyR": 0.299,
+        "ci95LowR": -0.92,
+        "ci95HighR": 1.519,
+        "ciEdgeConfirmed": false,
+        "edgeNote": "мало данных (<30) — преимущество не подтверждено",
+        "profitFactor": 1.53,
+        "maxDrawdownR": 3.05,
+        "coverage": {
+          "totalTradingDays": 188,
+          "daysWithSetup": 9,
+          "daysWithSetupPct": 4.8,
+          "avgSetupsPerActiveDay": 1.22,
+          "daysWithoutPlanPct": 95.2,
+          "geometryChangesWhileAlive": 0
+        }
+      },
+      "train": {
+        "key": "A",
+        "label": "Tier A (строгий) [Train]",
+        "tradesCount": 5,
+        "executedTrades": 4,
+        "wins": 3,
+        "losses": 1,
+        "be": 0,
+        "winRatePct": 75,
+        "wilsonCi": {
+          "lowerPct": 30.1,
+          "upperPct": 95.4
+        },
+        "expectancyR": 1.42,
+        "ci95LowR": -0.792,
+        "ci95HighR": 3.632,
+        "ciEdgeConfirmed": false,
+        "edgeNote": "мало данных (<30) — преимущество не подтверждено",
+        "profitFactor": 6.53,
+        "maxDrawdownR": 1.03,
+        "coverage": {
+          "totalTradingDays": 132,
+          "daysWithSetup": 4,
+          "daysWithSetupPct": 3,
+          "avgSetupsPerActiveDay": 1.25,
+          "daysWithoutPlanPct": 97,
+          "geometryChangesWhileAlive": 0
+        }
+      },
+      "oos": {
+        "key": "A",
+        "label": "Tier A (строгий) [OOS]",
+        "tradesCount": 6,
+        "executedTrades": 5,
+        "wins": 1,
+        "losses": 4,
+        "be": 0,
+        "winRatePct": 20,
+        "wilsonCi": {
+          "lowerPct": 3.6,
+          "upperPct": 62.4
+        },
+        "expectancyR": -0.598,
+        "ci95LowR": -1.423,
+        "ci95HighR": 0.227,
+        "ciEdgeConfirmed": false,
+        "edgeNote": "мало данных (<30) — преимущество не подтверждено",
+        "profitFactor": 0.27,
+        "maxDrawdownR": 3.05,
+        "coverage": {
+          "totalTradingDays": 57,
+          "daysWithSetup": 5,
+          "daysWithSetupPct": 8.8,
+          "avgSetupsPerActiveDay": 1.2,
+          "daysWithoutPlanPct": 91.2,
+          "geometryChangesWhileAlive": 0
+        }
+      }
+    },
+    "B": {
+      "key": "B",
+      "label": "Tier B (наблюдение)",
+      "full": {
+        "key": "B",
+        "label": "Tier B (наблюдение)",
+        "tradesCount": 145,
+        "executedTrades": 114,
+        "wins": 27,
+        "losses": 87,
+        "be": 0,
+        "winRatePct": 23.7,
+        "wilsonCi": {
+          "lowerPct": 16.8,
+          "upperPct": 32.3
+        },
+        "expectancyR": -0.189,
+        "ci95LowR": -0.493,
+        "ci95HighR": 0.116,
+        "ciEdgeConfirmed": false,
+        "edgeNote": "преимущество не подтверждено (ДИ включает 0)",
+        "profitFactor": 0.76,
+        "maxDrawdownR": 31.72,
+        "coverage": {
+          "totalTradingDays": 188,
+          "daysWithSetup": 82,
+          "daysWithSetupPct": 43.6,
+          "avgSetupsPerActiveDay": 1.77,
+          "daysWithoutPlanPct": 56.4,
+          "geometryChangesWhileAlive": 0
+        }
+      },
+      "train": {
+        "key": "B",
+        "label": "Tier B (наблюдение) [Train]",
+        "tradesCount": 105,
+        "executedTrades": 83,
+        "wins": 17,
+        "losses": 66,
+        "be": 0,
+        "winRatePct": 20.5,
+        "wilsonCi": {
+          "lowerPct": 13.2,
+          "upperPct": 30.4
+        },
+        "expectancyR": -0.207,
+        "ci95LowR": -0.586,
+        "ci95HighR": 0.172,
+        "ciEdgeConfirmed": false,
+        "edgeNote": "преимущество не подтверждено (ДИ включает 0)",
+        "profitFactor": 0.75,
+        "maxDrawdownR": 26.21,
+        "coverage": {
+          "totalTradingDays": 132,
+          "daysWithSetup": 55,
+          "daysWithSetupPct": 41.7,
+          "avgSetupsPerActiveDay": 1.91,
+          "daysWithoutPlanPct": 58.3,
+          "geometryChangesWhileAlive": 0
+        }
+      },
+      "oos": {
+        "key": "B",
+        "label": "Tier B (наблюдение) [OOS]",
+        "tradesCount": 40,
+        "executedTrades": 31,
+        "wins": 10,
+        "losses": 21,
+        "be": 0,
+        "winRatePct": 32.3,
+        "wilsonCi": {
+          "lowerPct": 18.6,
+          "upperPct": 49.9
+        },
+        "expectancyR": -0.139,
+        "ci95LowR": -0.625,
+        "ci95HighR": 0.346,
+        "ciEdgeConfirmed": false,
+        "edgeNote": "преимущество не подтверждено (ДИ включает 0)",
+        "profitFactor": 0.8,
+        "maxDrawdownR": 10.15,
+        "coverage": {
+          "totalTradingDays": 57,
+          "daysWithSetup": 27,
+          "daysWithSetupPct": 47.4,
+          "avgSetupsPerActiveDay": 1.48,
+          "daysWithoutPlanPct": 52.6,
+          "geometryChangesWhileAlive": 0
+        }
+      }
+    },
+    "CT": {
+      "key": "CT",
+      "label": "Tier CT (контртренд)",
+      "full": {
+        "key": "CT",
+        "label": "Tier CT (контртренд)",
+        "tradesCount": 162,
+        "executedTrades": 138,
+        "wins": 53,
+        "losses": 84,
+        "be": 1,
+        "winRatePct": 38.7,
+        "wilsonCi": {
+          "lowerPct": 30.9,
+          "upperPct": 47
+        },
+        "expectancyR": -0.019,
+        "ci95LowR": -0.256,
+        "ci95HighR": 0.219,
+        "ciEdgeConfirmed": false,
+        "edgeNote": "преимущество не подтверждено (ДИ включает 0)",
+        "profitFactor": 0.97,
+        "maxDrawdownR": 16.96,
+        "coverage": {
+          "totalTradingDays": 188,
+          "daysWithSetup": 94,
+          "daysWithSetupPct": 50,
+          "avgSetupsPerActiveDay": 1.72,
+          "daysWithoutPlanPct": 50,
+          "geometryChangesWhileAlive": 0
+        }
+      },
+      "train": {
+        "key": "CT",
+        "label": "Tier CT (контртренд) [Train]",
+        "tradesCount": 121,
+        "executedTrades": 103,
+        "wins": 37,
+        "losses": 65,
+        "be": 1,
+        "winRatePct": 36.3,
+        "wilsonCi": {
+          "lowerPct": 27.6,
+          "upperPct": 45.9
+        },
+        "expectancyR": -0.117,
+        "ci95LowR": -0.359,
+        "ci95HighR": 0.126,
+        "ciEdgeConfirmed": false,
+        "edgeNote": "преимущество не подтверждено (ДИ включает 0)",
+        "profitFactor": 0.82,
+        "maxDrawdownR": 16.96,
+        "coverage": {
+          "totalTradingDays": 132,
+          "daysWithSetup": 68,
+          "daysWithSetupPct": 51.5,
+          "avgSetupsPerActiveDay": 1.78,
+          "daysWithoutPlanPct": 48.5,
+          "geometryChangesWhileAlive": 0
+        }
+      },
+      "oos": {
+        "key": "CT",
+        "label": "Tier CT (контртренд) [OOS]",
+        "tradesCount": 41,
+        "executedTrades": 35,
+        "wins": 16,
+        "losses": 19,
+        "be": 0,
+        "winRatePct": 45.7,
+        "wilsonCi": {
+          "lowerPct": 30.5,
+          "upperPct": 61.8
+        },
+        "expectancyR": 0.271,
+        "ci95LowR": -0.332,
+        "ci95HighR": 0.874,
+        "ciEdgeConfirmed": false,
+        "edgeNote": "преимущество не подтверждено (ДИ включает 0)",
+        "profitFactor": 1.49,
+        "maxDrawdownR": 4.28,
+        "coverage": {
+          "totalTradingDays": 57,
+          "daysWithSetup": 26,
+          "daysWithSetupPct": 45.6,
+          "avgSetupsPerActiveDay": 1.58,
+          "daysWithoutPlanPct": 54.4,
+          "geometryChangesWhileAlive": 0
+        }
+      }
+    }
+  },
+  "scenarioReports": {
+    "sweep": {
+      "key": "sweep",
+      "label": "Сценарий 1 (Sweep)",
+      "full": {
+        "key": "sweep",
+        "label": "Сценарий 1 (Sweep)",
+        "tradesCount": 1096,
+        "executedTrades": 1096,
+        "wins": 425,
+        "losses": 670,
+        "be": 1,
+        "winRatePct": 38.8,
+        "wilsonCi": {
+          "lowerPct": 36,
+          "upperPct": 41.7
+        },
+        "expectancyR": -0.064,
+        "ci95LowR": -0.138,
+        "ci95HighR": 0.01,
+        "ciEdgeConfirmed": false,
+        "edgeNote": "преимущество не подтверждено (ДИ включает 0)",
+        "profitFactor": 0.9,
+        "maxDrawdownR": 88.65,
+        "coverage": {
+          "totalTradingDays": 188,
+          "daysWithSetup": 187,
+          "daysWithSetupPct": 99.5,
+          "avgSetupsPerActiveDay": 5.86,
+          "daysWithoutPlanPct": 0.5,
+          "geometryChangesWhileAlive": 0
+        }
+      },
+      "train": {
+        "key": "sweep",
+        "label": "Сценарий 1 (Sweep) [Train]",
+        "tradesCount": 789,
+        "executedTrades": 789,
+        "wins": 309,
+        "losses": 479,
+        "be": 1,
+        "winRatePct": 39.2,
+        "wilsonCi": {
+          "lowerPct": 35.9,
+          "upperPct": 42.7
+        },
+        "expectancyR": -0.053,
+        "ci95LowR": -0.141,
+        "ci95HighR": 0.034,
+        "ciEdgeConfirmed": false,
+        "edgeNote": "преимущество не подтверждено (ДИ включает 0)",
+        "profitFactor": 0.91,
+        "maxDrawdownR": 56.98,
+        "coverage": {
+          "totalTradingDays": 132,
+          "daysWithSetup": 132,
+          "daysWithSetupPct": 100,
+          "avgSetupsPerActiveDay": 5.98,
+          "daysWithoutPlanPct": 0,
+          "geometryChangesWhileAlive": 0
+        }
+      },
+      "oos": {
+        "key": "sweep",
+        "label": "Сценарий 1 (Sweep) [OOS]",
+        "tradesCount": 307,
+        "executedTrades": 307,
+        "wins": 116,
+        "losses": 191,
+        "be": 0,
+        "winRatePct": 37.8,
+        "wilsonCi": {
+          "lowerPct": 32.5,
+          "upperPct": 43.3
+        },
+        "expectancyR": -0.092,
+        "ci95LowR": -0.232,
+        "ci95HighR": 0.047,
+        "ciEdgeConfirmed": false,
+        "edgeNote": "преимущество не подтверждено (ДИ включает 0)",
+        "profitFactor": 0.85,
+        "maxDrawdownR": 34.62,
+        "coverage": {
+          "totalTradingDays": 57,
+          "daysWithSetup": 56,
+          "daysWithSetupPct": 98.2,
+          "avgSetupsPerActiveDay": 5.48,
+          "daysWithoutPlanPct": 1.8,
+          "geometryChangesWhileAlive": 0
+        }
+      }
+    },
+    "breakout": {
+      "key": "breakout",
+      "label": "Сценарий 2 (Breakout)",
+      "full": {
+        "key": "breakout",
+        "label": "Сценарий 2 (Breakout)",
+        "tradesCount": 535,
+        "executedTrades": 535,
+        "wins": 185,
+        "losses": 350,
+        "be": 0,
+        "winRatePct": 34.6,
+        "wilsonCi": {
+          "lowerPct": 30.7,
+          "upperPct": 38.7
+        },
+        "expectancyR": -0.156,
+        "ci95LowR": -0.26,
+        "ci95HighR": -0.052,
+        "ciEdgeConfirmed": false,
+        "edgeNote": "преимущество не подтверждено (ДИ включает 0)",
+        "profitFactor": 0.76,
+        "maxDrawdownR": 93.67,
+        "coverage": {
+          "totalTradingDays": 188,
+          "daysWithSetup": 173,
+          "daysWithSetupPct": 92,
+          "avgSetupsPerActiveDay": 3.09,
+          "daysWithoutPlanPct": 8,
+          "geometryChangesWhileAlive": 0
+        }
+      },
+      "train": {
+        "key": "breakout",
+        "label": "Сценарий 2 (Breakout) [Train]",
+        "tradesCount": 373,
+        "executedTrades": 373,
+        "wins": 123,
+        "losses": 250,
+        "be": 0,
+        "winRatePct": 33,
+        "wilsonCi": {
+          "lowerPct": 28.4,
+          "upperPct": 37.9
+        },
+        "expectancyR": -0.209,
+        "ci95LowR": -0.331,
+        "ci95HighR": -0.088,
+        "ciEdgeConfirmed": false,
+        "edgeNote": "преимущество не подтверждено (ДИ включает 0)",
+        "profitFactor": 0.69,
+        "maxDrawdownR": 92.46,
+        "coverage": {
+          "totalTradingDays": 132,
+          "daysWithSetup": 123,
+          "daysWithSetupPct": 93.2,
+          "avgSetupsPerActiveDay": 3.03,
+          "daysWithoutPlanPct": 6.8,
+          "geometryChangesWhileAlive": 0
+        }
+      },
+      "oos": {
+        "key": "breakout",
+        "label": "Сценарий 2 (Breakout) [OOS]",
+        "tradesCount": 162,
+        "executedTrades": 162,
+        "wins": 62,
+        "losses": 100,
+        "be": 0,
+        "winRatePct": 38.3,
+        "wilsonCi": {
+          "lowerPct": 31.1,
+          "upperPct": 45.9
+        },
+        "expectancyR": -0.034,
+        "ci95LowR": -0.234,
+        "ci95HighR": 0.166,
+        "ciEdgeConfirmed": false,
+        "edgeNote": "преимущество не подтверждено (ДИ включает 0)",
+        "profitFactor": 0.95,
+        "maxDrawdownR": 13.96,
+        "coverage": {
+          "totalTradingDays": 57,
+          "daysWithSetup": 51,
+          "daysWithSetupPct": 89.5,
+          "avgSetupsPerActiveDay": 3.18,
+          "daysWithoutPlanPct": 10.5,
+          "geometryChangesWhileAlive": 0
+        }
+      }
+    },
+    "poc": {
+      "key": "poc",
+      "label": "Сценарий 3 (POC/VA)",
+      "full": {
+        "key": "poc",
+        "label": "Сценарий 3 (POC/VA)",
+        "tradesCount": 820,
+        "executedTrades": 820,
+        "wins": 342,
+        "losses": 478,
+        "be": 0,
+        "winRatePct": 41.7,
+        "wilsonCi": {
+          "lowerPct": 38.4,
+          "upperPct": 45.1
+        },
+        "expectancyR": -0.003,
+        "ci95LowR": -0.089,
+        "ci95HighR": 0.084,
+        "ciEdgeConfirmed": false,
+        "edgeNote": "преимущество не подтверждено (ДИ включает 0)",
+        "profitFactor": 1,
+        "maxDrawdownR": 45.99,
+        "coverage": {
+          "totalTradingDays": 188,
+          "daysWithSetup": 157,
+          "daysWithSetupPct": 83.5,
+          "avgSetupsPerActiveDay": 5.22,
+          "daysWithoutPlanPct": 16.5,
+          "geometryChangesWhileAlive": 0
+        }
+      },
+      "train": {
+        "key": "poc",
+        "label": "Сценарий 3 (POC/VA) [Train]",
+        "tradesCount": 562,
+        "executedTrades": 562,
+        "wins": 239,
+        "losses": 323,
+        "be": 0,
+        "winRatePct": 42.5,
+        "wilsonCi": {
+          "lowerPct": 38.5,
+          "upperPct": 46.7
+        },
+        "expectancyR": 0.024,
+        "ci95LowR": -0.082,
+        "ci95HighR": 0.13,
+        "ciEdgeConfirmed": false,
+        "edgeNote": "преимущество не подтверждено (ДИ включает 0)",
+        "profitFactor": 1.04,
+        "maxDrawdownR": 25.43,
+        "coverage": {
+          "totalTradingDays": 132,
+          "daysWithSetup": 106,
+          "daysWithSetupPct": 80.3,
+          "avgSetupsPerActiveDay": 5.3,
+          "daysWithoutPlanPct": 19.7,
+          "geometryChangesWhileAlive": 0
+        }
+      },
+      "oos": {
+        "key": "poc",
+        "label": "Сценарий 3 (POC/VA) [OOS]",
+        "tradesCount": 258,
+        "executedTrades": 258,
+        "wins": 103,
+        "losses": 155,
+        "be": 0,
+        "winRatePct": 39.9,
+        "wilsonCi": {
+          "lowerPct": 34.1,
+          "upperPct": 46
+        },
+        "expectancyR": -0.06,
+        "ci95LowR": -0.209,
+        "ci95HighR": 0.088,
+        "ciEdgeConfirmed": false,
+        "edgeNote": "преимущество не подтверждено (ДИ включает 0)",
+        "profitFactor": 0.9,
+        "maxDrawdownR": 33.41,
+        "coverage": {
+          "totalTradingDays": 57,
+          "daysWithSetup": 51,
+          "daysWithSetupPct": 89.5,
+          "avgSetupsPerActiveDay": 5.06,
+          "daysWithoutPlanPct": 10.5,
+          "geometryChangesWhileAlive": 0
+        }
+      }
+    }
+  },
+  "coverageSummary": {
+    "totalTradingDays": 188,
+    "baseUfeDaysWithSetup": 8,
+    "baseUfeDaysPct": 4.3,
+    "tiersActive": [
+      "A",
+      "B",
+      "CT"
+    ],
+    "scenariosActive": [
+      "sweep",
+      "breakout",
+      "poc"
+    ]
+  },
+  "tradesCount": 8
 }

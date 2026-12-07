@@ -85,8 +85,12 @@ import {
   buildCachedUserMessage,
   CachedPromptMode
 } from "./server/seniorPropTraderPrompt";
-import { computeUnifiedForecast, computeDualPlan, DualPlanResult } from "./src/lib/unifiedForecastEngine";
+import { computeUnifiedForecast, computeDualPlan, DualPlanResult, TierProfile } from "./src/lib/unifiedForecastEngine";
 import { resolveGexQuality, type GexQuality, type EconomicCalendarEvent } from "./src/lib/confluenceEngine";
+import { initSetupPersistence } from "./server/setupPersistence";
+import { markManualSetupReset } from "./src/lib/setupRecordManager";
+import { computeDailyPlan, markManualDailyPlanReset } from "./src/lib/dailyPlanEngine";
+import { initDailyPlanPersistence } from "./server/dailyPlanPersistence";
 import { computeIndependentTrendFilter } from "./src/lib/marketStructure";
 import {
   computeEmpiricalAtrToSigma,
@@ -1678,6 +1682,8 @@ export interface DualMarketFetchOverrides {
   mockGexReport?: any;
 }
 
+let moexIssCooldownUntil = 0;
+
 export async function fetchDualGoldMarketData(
   forceFresh = false,
   overrides?: DualMarketFetchOverrides
@@ -1872,7 +1878,7 @@ export async function fetchDualGoldMarketData(
       gldRubf = overrides.mockMoex.gldRubf ?? null;
       isMoexLiveFetched = true;
     }
-  } else if (!overrides?.forceUnavailableMoex) {
+  } else if (!overrides?.forceUnavailableMoex && Date.now() >= moexIssCooldownUntil) {
     try {
       const resMoex = await fetchMoexWithRetry(
         "https://iss.moex.com/iss/engines/futures/markets/forts/boards/RFUD/securities.json?iss.meta=off&iss.only=marketdata,securities&marketdata.columns=SECID,LAST,OPEN,HIGH,LOW,SETTLEPRICE,OPENPOSITION,NUMTRADES,VOLTODAY,VALTODAY,UPDATETIME,BID,OFFER&securities.columns=SECID,SHORTNAME,SECNAME,LASTTRADEDATE,PREVPRICE",
@@ -1931,9 +1937,12 @@ export async function fetchDualGoldMarketData(
             : (Number(rubRow.SETTLEPRICE) > 0 ? Number(rubRow.SETTLEPRICE) : (Number(rubSec.PREVPRICE) || 0));
           if (rubVal > 0) gldRubf = rubVal;
         }
+      } else {
+        moexIssCooldownUntil = Date.now() + 2 * 60 * 1000;
       }
-    } catch (err: any) {
-      console.warn("Notice fetching MOEX ISS data:", err.message);
+    } catch {
+      // При недоступности сети / MOEX ISS ставим паузу 2 мин и возвращаем moex: null без спама в консоль
+      moexIssCooldownUntil = Date.now() + 2 * 60 * 1000;
     }
   }
 
@@ -6235,8 +6244,8 @@ app.get("/api/market/candles", async (req, res) => {
         moexCandlesCacheMap.set(moexCacheKey, { data: moexPayload, updatedAt: Date.now() });
         return res.json(moexPayload);
       }
-    } catch (err: any) {
-      console.warn("MOEX ISS candles fetch error:", err?.message);
+    } catch {
+      // Тихий переход на локальный 503-ответ при недоступности MOEX ISS
     }
 
     // Stage 1 Security: Return null with "Данные недоступны" on API failure instead of generating fake Math.sin candles
@@ -6590,10 +6599,26 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
 
   const symbol = ((req.query.symbol as string) || "XAUUSD").toUpperCase();
   const interval = (req.query.interval as string) || "15m";
-  const cacheKey = `${symbol}_${interval}`;
+  const rebuildRequested = req.query.rebuild === "true" || req.query.rebuild === "1";
+  const rawTierProfile = String(req.query.tierProfile || "balanced").toLowerCase();
+  const tierProfile: TierProfile =
+    rawTierProfile === "strict" || rawTierProfile === "wide" || rawTierProfile === "balanced"
+      ? rawTierProfile
+      : "balanced";
+  const cacheKey = `${symbol}_${interval}_${tierProfile}`;
   const now = Date.now();
 
-  const cached = serverUnifiedForecastCache.get(cacheKey);
+  if (rebuildRequested) {
+    markManualSetupReset(symbol, interval, "api_unified");
+    markManualDailyPlanReset(symbol, interval, "api_unified");
+    for (const k of Array.from(serverUnifiedForecastCache.keys())) {
+      if (k.startsWith(`${symbol}_${interval}_`)) {
+        serverUnifiedForecastCache.delete(k);
+      }
+    }
+  }
+
+  const cached = !rebuildRequested ? serverUnifiedForecastCache.get(cacheKey) : undefined;
   if (cached && now - cached.timestamp < 5000 && cached.data) {
     return res.json({
       success: true,
@@ -6817,6 +6842,15 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
     }
 
     // 4. Compute Unified Forecast строго по закрытым свечам, а актуальная цена передаётся через currentPrice
+    let htfForCtCandles: any[] | undefined = undefined;
+    for (const prefCtTf of ["1h", "4h", "30m"]) {
+      const idx = htfList.indexOf(prefCtTf as any);
+      if (idx >= 0 && Array.isArray(closedHtfCandlesArr[idx]) && closedHtfCandlesArr[idx].length >= 20) {
+        htfForCtCandles = closedHtfCandlesArr[idx];
+        break;
+      }
+    }
+
     const activeLayerWeights = getUnifiedLayerWeights();
     const workingLegacyWave = resolveLegacyWaveForTf(interval);
     const rawForecast = computeUnifiedForecast({
@@ -6833,7 +6867,9 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
       now: Date.now(),
       economicEvents: calendarResult.available ? calendarResult.events : null,
       lastBarClosed: true,
-      cacheScope: "api_unified"
+      cacheScope: "api_unified",
+      tierProfile,
+      htfCandles: htfForCtCandles
     });
 
     // 4.1 Build setupsByTf & compute Dual-Plan Protocol (TREND + sanctioned COUNTER)
@@ -6876,7 +6912,9 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
         economicEvents: calendarResult.available ? calendarResult.events : null,
         skipStateTracking: true,
         lastBarClosed: true,
-        cacheScope: "api_unified"
+        cacheScope: "api_unified",
+        tierProfile,
+        htfCandles: htfForCtCandles
       });
     }
 
@@ -6949,7 +6987,8 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
               leg1Hit: isTriggered,
               leg2Hit: isTp1Reached,
               leg3Hit: false,
-              counterTrend: false,
+              tier: tRaw.tier || rawForecast.tier || (tRaw.role === "COUNTER" ? "CT" : "A"),
+              counterTrend: tRaw.role === "COUNTER" || tRaw.tier === "CT",
               lockRole: tRaw.badge || `ТРЕНД ${trendTf.toUpperCase()}`,
               setupName: `UFE ${tRaw.permissionState || tRaw.status} [${cleanTag}]`,
               trailingStageStr: isTp1Reached ? "🎯 TP1 взят → Трейл в BE" : "🛡️ Начальный SL"
@@ -6987,6 +7026,7 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
               rrTp1: cLadder.tp1.r,
               probability: Math.min(90, Math.max(50, Math.round((cLadder.score || 0.68) * 100))),
               leg1Hit: isCounterTriggered,
+              tier: cLadder.tier || "CT",
               counterTrend: true,
               lockRole: cLadder.badge || "ОТКАТ ½ (контртренд, уменьшенный размер)",
               setupName: `UFE Откат ½ [${cleanCounterTag}]`,
@@ -6997,6 +7037,54 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
         }
       } catch (statErr: any) {
         console.warn("[Server UFE Stats] Notice recording setup:", statErr.message);
+      }
+    }
+
+    const indicatorStatsSnapshot = computeIndicatorOverallStats();
+
+    const dailyPlan = computeDailyPlan({
+      candles: closedCandles,
+      symbol,
+      timeframe: interval,
+      schedule,
+      currentPrice: spot,
+      now: Date.now(),
+      lastBarClosed: true,
+      cacheScope: "api_unified",
+      tierStats: indicatorStatsSnapshot.byTier
+    });
+
+    if (
+      process.env.QUANTEX_UNIT_TEST !== "1" &&
+      dailyPlan.activeScenario &&
+      (dailyPlan.status === "TRIGGERED" || dailyPlan.status === "IN_POSITION")
+    ) {
+      try {
+        const sc = dailyPlan.activeScenario;
+        recordOrUpdateIndicatorSetup(`${symbol}_${interval}_DP_${sc.scenarioId}`, {
+          forecast: {
+            direction: sc.direction,
+            p1Entry: sc.entryMid,
+            p2Tp1: sc.tp1.price,
+            p3Tp2: sc.tp2?.price ?? 0,
+            p5Tp3: 0,
+            invalidLevelSl: sc.sl,
+            activeTrailingSl: sc.managedSl ?? sc.sl,
+            rrTp1: sc.tp1.r,
+            probability: 62,
+            leg1Hit: sc.entered,
+            leg2Hit: sc.hitTp1,
+            leg3Hit: false,
+            tier: sc.scenarioId,
+            counterTrend: false,
+            lockRole: sc.title,
+            setupName: `${sc.title} [${sc.tp1.tag.replace(/^\[+|\]+$/g, "")}]`,
+            trailingStageStr: sc.hitTp1 ? "🎯 TP1 взят" : "🛡️ SL дневного плана"
+          },
+          activeLayers: []
+        });
+      } catch (dpStatErr: any) {
+        console.warn("[Server DailyPlan Stats] Notice recording scenario:", dpStatErr?.message || dpStatErr);
       }
     }
 
@@ -7025,7 +7113,9 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
       stateHistoryLast5: rawForecast.stateHistoryLast5 || [],
       dualPlan,
       empiricalTouchTable: empiricalTouchMetrics.table,
-      atrToSigma: empiricalTouchMetrics.atrToSigma
+      atrToSigma: empiricalTouchMetrics.atrToSigma,
+      tierStats: indicatorStatsSnapshot.byTier,
+      dailyPlan
     };
 
     return result;
@@ -7056,6 +7146,26 @@ app.get("/api/forecast/unified", authenticateJwt, generalApiLimiter, async (req,
       error: err.message || "Failed to compute server unified forecast"
     });
   }
+});
+
+// Явный ручной сброс замороженного сетапа пользователем (причина №7: «сброшен пользователем»)
+app.post("/api/forecast/reset-setup", authenticateJwt, generalApiLimiter, (req, res) => {
+  const symbol = String(req.body?.symbol || "XAUUSD").toUpperCase();
+  const interval = String(req.body?.interval || "15m");
+  markManualSetupReset(symbol, interval, "api_unified");
+  markManualDailyPlanReset(symbol, interval, "api_unified");
+  for (const key of Array.from(serverUnifiedForecastCache.keys())) {
+    if (key.startsWith(`${symbol}_`)) {
+      serverUnifiedForecastCache.delete(key);
+    }
+  }
+  return res.json({
+    success: true,
+    symbol,
+    interval,
+    rebuildReason: "сброшен пользователем",
+    message: `Сетап ${symbol} (${interval}) помечен к пересозданию`
+  });
 });
 
 // Кэш эмпирической таблицы касаний (8.6 а, г)
@@ -9306,6 +9416,7 @@ app.get("/api/indicator/stats", (_req, res) => {
       wilsonLower: stats.wilsonLower,
       wilsonUpper: stats.wilsonUpper,
       wilsonInterval: stats.wilsonInterval,
+      byTier: stats.byTier,
       stats
     });
   } catch (err: any) {
@@ -14323,6 +14434,8 @@ ${formattedNewsFacts}
 
 // Serve static build or set up Vite middleware in development
 async function startServer() {
+  initSetupPersistence();
+  initDailyPlanPersistence();
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
       server: { middlewareMode: true },

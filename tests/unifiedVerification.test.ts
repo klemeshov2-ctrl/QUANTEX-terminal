@@ -57,55 +57,44 @@ function generateTestCandles(count: number, basePrice = 4000): CandleLike[] {
 }
 
 function generateHighConfluenceData() {
+  const startMs = new Date("2026-11-10T01:00:00Z").getTime(); // 20:00 NY -> торговый день 2026-11-10
   const candles: CandleLike[] = [];
-  for (let i = 0; i < 40; i++) {
-    candles.push({
-      time: 1700000000000 + i * 900000,
-      open: 4000,
-      high: 4003,
-      low: 3996,
-      close: 4001,
-      volume: 200
-    });
-  }
-  candles[8].low = 3990.0;
-  candles[18].low = 3990.1;
-  candles[10].high = 4050.0;
-  candles[10].open = 4040.0;
-  candles[10].close = 4045.0;
-  candles[25].high = 4050.2;
-  candles[25].open = 4040.0;
-  candles[25].close = 4045.0;
-  candles[30].low = 3985.0;
-  candles[30].close = 3998.0;
+  for (let i = 0; i < 70; i++) {
+    let c = 4000;
+    if (i < 10) c = 3996 - i * 0.7;
+    else if (i < 20) c = 3989 + (i - 10) * 1.9;
+    else if (i < 32) c = 4008 - (i - 20) * 1.1;
+    else if (i < 38) c = 3995 + (i - 32) * 3.0;
+    else if (i < 44) c = 4013 - (i - 38) * 3.1;
+    else if (i < 50) c = 3995 + (i - 44) * 3.0;
+    else if (i < 58) c = 4013 - (i - 50) * 1.6;
+    else c = 3998 + (i - 58) * 0.25;
 
-  for (let i = 40; i < 70; i++) {
-    const dist = Math.abs(4000 - (3998 + (i % 5)));
     candles.push({
-      time: 1700000000000 + i * 900000,
-      open: 3998,
-      high: 4004,
-      low: 3996,
-      close: 4001,
-      volume: Math.round(500 + 1500 * Math.exp(-((dist * dist) / 50)))
+      time: startMs + i * 900_000,
+      open: c - 0.5,
+      high: c + 2.5,
+      low: c - 2.5,
+      close: c + 0.5,
+      volume: i >= 59 ? 1200 : i >= 36 && i <= 52 ? 1100 : 300
     });
   }
 
-  candles[68].open = 3998.0;
-  candles[68].high = 4003.0;
-  candles[68].low = 3990.0;
-  candles[68].close = 4000.5;
-  candles[68].volume = 4000;
-
-  candles[69].open = 4000.5;
-  candles[69].high = 4006.0;
-  candles[69].low = 3999.0;
-  candles[69].close = 4005.0;
-  candles[69].volume = 800;
+  candles[10].low = 3986.0;
+  candles[20].high = 4010.0;
+  candles[32].low = 3993.0;
+  candles[38].high = 4014.0;
+  candles[44].low = 3993.1;
+  candles[50].high = 4014.1;
+  // Свежий EQL-свип с возвратом и бычья абсорбция на закрытом окне
+  candles[58] = { ...candles[58], open: 3999, high: 4001, low: 3990.5, close: 3999.5, volume: 900 };
+  candles[67] = { ...candles[67], open: 4000.5, high: 4001.5, low: 3998.5, close: 3999.0, volume: 800 };
+  candles[68] = { ...candles[68], open: 3999.0, high: 4003.0, low: 3996.5, close: 4001.5, volume: 4500 };
+  candles[69] = { ...candles[69], open: 4001.5, high: 4003.0, low: 3999.8, close: 4001.8, volume: 1200 };
 
   const gexReport = {
-    spotPrice: 4005,
-    putWall: 3998,
+    spotPrice: 4001.8,
+    putWall: 3999,
     callWall: 4080,
     gammaFlip: 3990,
     regime: "+GAMMA (Mean Reversion)"
@@ -117,14 +106,14 @@ function generateHighConfluenceData() {
 function generateTradeableData() {
   const { candles, gexReport } = generateHighConfluenceData();
   const lastTime = candles[candles.length - 1].time;
-  // 16 свечей выше зоны входа, чтобы вход еще не был взят (ST0_PENDING -> TRADEABLE)
-  for (let i = 1; i <= 16; i++) {
+  // 8 свечей выше зоны входа, но ниже TP1 (~4012.8), чтобы замороженный сетап оставался в ST0_PENDING -> TRADEABLE
+  for (let i = 1; i <= 8; i++) {
     candles.push({
       time: lastTime + i * 900000,
-      open: 4020,
-      high: 4025,
-      low: 4016,
-      close: 4022,
+      open: 4005.0,
+      high: 4007.5,
+      low: 4004.5,
+      close: 4006.0,
       volume: 400
     });
   }
@@ -259,7 +248,28 @@ async function runVerification() {
     const testDate = new Date("2026-11-10T12:00:00Z"); // 15:00 MSK (London session active)
     const schedule = getSessionSchedule(testDate);
 
-    // 4.3.1. TRADEABLE: Высокий score, согласие моделей (вход ожидается в зоне)
+    // 4.3.1. TRADEABLE: Инициализируем замороженный сетап на закрытии бара формирования (bar 70),
+    // затем на последующих барах цена отходит к 4022, а сетап остаётся TRADEABLE с замороженной геометрией
+    clearUfeAntiFlickerCache();
+    computeUnifiedForecast({
+      candles: hcCandles,
+      gexReport: hcGex,
+      schedule,
+      adrPct: 40,
+      adr: { available: true, adr14: 25, todayRange: 10, usedPct: 40 },
+      symbol: "XAUUSD",
+      timeframe: "15m",
+      currentPrice: 4005,
+      legacyWave: {
+        direction: "LONG",
+        entry: 4005,
+        sl: 3995,
+        tp1: 4030,
+        tp2: 4050,
+        confidence: 85
+      },
+      cacheScope: "uv_431"
+    });
     const tradeableRes = computeUnifiedForecast({
       candles: tradeableCandles,
       gexReport: tradeableGex,
@@ -276,7 +286,8 @@ async function runVerification() {
         tp1: 4030,
         tp2: 4050,
         confidence: 85
-      }
+      },
+      cacheScope: "uv_431"
     });
 
     assert.ok(tradeableRes.entryZone[0] < tradeableRes.entryZone[1], "Зона входа должна быть валидной");
@@ -376,6 +387,21 @@ async function runVerification() {
     const t0 = tSpike - 10_000;
     const sym = "TEST_FLICKER";
 
+    // Инициализируем базовый сетап на баре формирования перед тестом анти-фликера
+    computeUnifiedForecast({
+      candles: hcCandles,
+      gexReport: hcGex,
+      schedule,
+      adrPct: 40,
+      adr: { available: true, adr14: 25, todayRange: 10, usedPct: 40 },
+      symbol: sym,
+      timeframe: "15m",
+      currentPrice: 4005,
+      legacyWave: { direction: "LONG", entry: 4005, sl: 3995, tp1: 4030, tp2: 4050 },
+      now: t0 - 60_000,
+      cacheScope: "uv_435"
+    });
+
     // Опрос 1: стабильный сетап TRADEABLE
     const f1 = computeUnifiedForecast({
       candles: tradeableCandles,
@@ -387,7 +413,8 @@ async function runVerification() {
       timeframe: "15m",
       currentPrice: 4022,
       legacyWave: { direction: "LONG", entry: 4005, sl: 3995, tp1: 4030, tp2: 4050 },
-      now: t0
+      now: t0,
+      cacheScope: "uv_435"
     });
     assert.strictEqual(f1.permission.state, "TRADEABLE", "Опрос 1 инициализирует TRADEABLE");
 
@@ -403,7 +430,8 @@ async function runVerification() {
       timeframe: "15m",
       currentPrice: 4022,
       legacyWave: { direction: "LONG", entry: 4005, sl: 3995, tp1: 4030, tp2: 4050 },
-      now: tSpike
+      now: tSpike,
+      cacheScope: "uv_435"
     });
     // Анти-фликер ДОЛЖЕН удержать прежнее состояние на 1-м спайке
     assert.strictEqual(f2.permission.state, "TRADEABLE", "Анти-фликер должен удерживать TRADEABLE на 1-м ложном спайке");
@@ -420,7 +448,8 @@ async function runVerification() {
       timeframe: "15m",
       currentPrice: 4022,
       legacyWave: { direction: "LONG", entry: 4005, sl: 3995, tp1: 4030, tp2: 4050 },
-      now: tSpike + 10000
+      now: tSpike + 10000,
+      cacheScope: "uv_435"
     });
     assert.strictEqual(f3.permission.state, "TRADEABLE", "Анти-фликер удерживает TRADEABLE на 2-м опросе");
 
@@ -436,7 +465,8 @@ async function runVerification() {
       timeframe: "15m",
       currentPrice: 4022,
       legacyWave: { direction: "LONG", entry: 4005, sl: 3995, tp1: 4030, tp2: 4050 },
-      now: tSpike + 20000
+      now: tSpike + 20000,
+      cacheScope: "uv_435"
     });
     assert.strictEqual(f4.permission.state, "BLOCKED", "На 3-й последовательный опрос переход в BLOCKED подтверждается");
     console.log("  ✓ Анти-фликер подтвержден: 1-2 ложных опроса отфильтрованы, 3-й опрос переключил состояние");

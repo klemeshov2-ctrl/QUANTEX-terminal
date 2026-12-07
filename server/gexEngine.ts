@@ -3452,6 +3452,9 @@ let moexContractsCache: {
 } | null = null;
 
 let isMoexContractsRefreshing = false;
+let moexContractsFailCooldownUntil = 0;
+let moexRopdFailCooldownUntil = 0;
+const MOEX_FAIL_COOLDOWN_MS = 2 * 60 * 1000;
 
 // Real-time 0-second tick overlay for MOEX contracts (shared between candles stream & contracts endpoint)
 const moexLivePriceOverlayMap = new Map<
@@ -3670,11 +3673,11 @@ export async function fetchMoexFrontQuarterlyContracts(): Promise<{
   cachedAt?: number;
 }> {
   const now = Date.now();
-  if (moexContractsCache && now - moexContractsCache.cachedAt < 15 * 1000) {
+  if (moexContractsCache && (now - moexContractsCache.cachedAt < 15 * 1000 || now < moexContractsFailCooldownUntil)) {
     return enrichMoexContractsWithLiveTicks(moexContractsCache);
   }
   if (moexContractsCache && !isMoexContractsRefreshing) {
-    // Non-blocking background refresh of MOEX ISS snapshot so UI never stalls
+    // Фоновое обновление снимка MOEX ISS без блокировки основного потока
     isMoexContractsRefreshing = true;
     refreshMoexContractsSnapshotFromIss().finally(() => {
       isMoexContractsRefreshing = false;
@@ -4029,11 +4032,12 @@ async function refreshMoexContractsSnapshotFromIss(): Promise<NonNullable<typeof
       };
       return moexContractsCache;
     }
-  } catch (e: any) {
-    console.warn("[GEX Engine] MOEX contracts notice:", e.message);
+  } catch {
+    // Сетевой сбой / песочница без доступа к MOEX ISS — включаем cooldown и возвращаем fallback без спама в stderr
+    moexContractsFailCooldownUntil = Date.now() + MOEX_FAIL_COOLDOWN_MS;
   }
 
-  return {
+  const fallbackSnapshot: NonNullable<typeof moexContractsCache> = {
     large: { ...defaultLarge, isFallbackContract: true },
     mini: { ...defaultMini, isFallbackContract: true },
     rub: { ...defaultRub, isFallbackContract: true },
@@ -4044,6 +4048,10 @@ async function refreshMoexContractsSnapshotFromIss(): Promise<NonNullable<typeof
     allQuarterly: [defaultLarge, defaultMini, defaultSi, defaultRi, defaultBr, defaultNg].map(c => ({ ...c, isFallbackContract: true })),
     cachedAt: now
   };
+  if (!moexContractsCache) {
+    moexContractsCache = fallbackSnapshot;
+  }
+  return fallbackSnapshot;
 }
 
 // ============================================================================
@@ -4073,12 +4081,18 @@ async function fetchMoexRopdOptionsBoard(): Promise<MoexRawOptionRow[]> {
   if (moexRopdOptionsCache && now - moexRopdOptionsCache.cachedAt < CACHE_TTL_MS) {
     return moexRopdOptionsCache.rows;
   }
+  if (now < moexRopdFailCooldownUntil) {
+    return moexRopdOptionsCache?.rows || [];
+  }
 
   try {
     const url =
       "https://iss.moex.com/iss/engines/futures/markets/options/boards/ROPD/securities.json?iss.meta=off&iss.only=securities,marketdata&securities.columns=SECID,ASSETCODE,STRIKE,OPTIONTYPE&marketdata.columns=SECID,OPENPOSITION,VOLTODAY,IMPLEDVOLATILITY";
     const res = await fetchMoexWithRetry(url, { headers: { "User-Agent": "Mozilla/5.0" } }, 0, 3500, 500);
-    if (!res.ok) return [];
+    if (!res.ok) {
+      moexRopdFailCooldownUntil = Date.now() + MOEX_FAIL_COOLDOWN_MS;
+      return moexRopdOptionsCache?.rows || [];
+    }
 
     const json = await res.json();
     const sCols: string[] = json?.securities?.columns || [];
@@ -4132,9 +4146,9 @@ async function fetchMoexRopdOptionsBoard(): Promise<MoexRawOptionRow[]> {
       moexRopdOptionsCache = { rows: parsed, cachedAt: now };
     }
     return parsed;
-  } catch (err: any) {
-    console.warn(`[GEX Engine] MOEX ISS ROPD options board notice: ${err.message}`);
-    return [];
+  } catch {
+    moexRopdFailCooldownUntil = Date.now() + MOEX_FAIL_COOLDOWN_MS;
+    return moexRopdOptionsCache?.rows || [];
   }
 }
 
@@ -4606,14 +4620,11 @@ async function buildHybridMoexGexReport(params: MoexHybridParams): Promise<GexMa
         ]
       };
     }
-  } catch (err: any) {
-    console.warn(`[GEX Engine] MOEX hybrid real options error for ${reportAsset}: ${err.message}`);
+  } catch {
+    moexRopdFailCooldownUntil = Date.now() + MOEX_FAIL_COOLDOWN_MS;
   }
 
   // Fallback to spot-anchored mathematical model if MOEX ISS API timed out or had < 4 strikes
-  console.warn(
-    `[GEX Engine] MOEX ISS real options unavailable or sparse for ${reportAsset} (${activeTicker}). Using mathematical fallback.`
-  );
   return calculateSyntheticMoexGex(params);
 }
 

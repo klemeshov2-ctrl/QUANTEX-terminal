@@ -38,6 +38,7 @@
 import {
   computeConfluenceSetup,
   CONFLUENCE_THRESHOLDS,
+  SIGNAL_TIER_THRESHOLDS,
   MAX_ENTRY_DIST_ATR,
   ConfluenceSetupResult,
   ConfluenceTarget,
@@ -49,14 +50,38 @@ import {
   LiquidityPoolItem,
   EconomicCalendarEvent,
   GexQuality,
-  resolveGexQuality
+  resolveGexQuality,
+  SetupLifecycleConfigOverride
 } from "./confluenceEngine";
+import {
+  SetupRecord,
+  SignalTier,
+  TierProfile,
+  CountertrendChecklist,
+  SetupRebuildReasonCode,
+  SetupGeometrySnapshot,
+  computeLivePriceStatus,
+  clearSetupRecordStore,
+  markManualSetupReset
+} from "./setupRecordManager";
 import { getSessionSchedule, SessionSchedule, toMs } from "./marketSessions";
 import { atrWilder, RISK_LIMITS } from "./indicators";
 import { computeIndependentTrendFilter, MARKET_STRUCTURE_CONFIG } from "./marketStructure";
 import type { EmpiricalTouchTable } from "./forecastChartMath";
+import type { DailyPlanResult } from "./dailyPlanEngine";
 
-export type { EconomicCalendarEvent, GexQuality };
+export { clearSetupRecordStore, markManualSetupReset };
+export type {
+  EconomicCalendarEvent,
+  GexQuality,
+  SetupRecord,
+  SignalTier,
+  TierProfile,
+  CountertrendChecklist,
+  SetupRebuildReasonCode,
+  SetupGeometrySnapshot,
+  DailyPlanResult
+};
 
 export type UnifiedPermissionState =
   | "TRADEABLE"
@@ -108,6 +133,27 @@ export interface PoolChip {
   volume: number;
   distancePts: number;
   label: string;
+}
+
+export type StatsTierKey = "A" | "B" | "CT" | "SCENARIO_1" | "SCENARIO_2" | "SCENARIO_3";
+
+export interface TierStatSummary {
+  tier: StatsTierKey | string;
+  n: number;
+  wins: number;
+  losses: number;
+  be: number;
+  winRate: number;
+  wilsonInterval: { lower: number; upper: number };
+  expectancyR: number | null;
+  ci95LowR: number | null;
+  ci95HighR: number | null;
+  profitFactor: number | null;
+  rolling100N: number;
+  rolling100ExpectancyR: number | null;
+  rolling100Ci95HighR: number | null;
+  autoHidden: boolean;
+  summaryText: string;
 }
 
 export interface UnifiedForecastResult {
@@ -164,6 +210,20 @@ export interface UnifiedForecastResult {
   };
   empiricalTouchTable?: EmpiricalTouchTable | null;
   atrToSigma?: number;
+  // Необязательные поля Этапа 9 (замороженный SetupRecord, причины перестройки, живой статус)
+  setupRecord?: SetupRecord | null;
+  setupId?: string;
+  tier?: SignalTier;
+  reasons?: string[];
+  noRealTarget?: boolean;
+  rebuildReason?: string;
+  rebuildReasonCode?: SetupRebuildReasonCode;
+  supersedes?: string;
+  previousGeometry?: SetupGeometrySnapshot;
+  livePriceStatus?: string;
+  ctChecklist?: CountertrendChecklist;
+  tierStats?: Record<string, TierStatSummary>;
+  dailyPlan?: DailyPlanResult | null;
 }
 
 export interface UnifiedForecastParams {
@@ -214,6 +274,14 @@ export interface UnifiedForecastParams {
   minRiskAtr?: number;
   /** Предвычисленный ATR (для ускорения walk-forward без изменения результата) */
   precomputedAtr?: number;
+  /** Переопределение параметров жизненного цикла SetupRecord */
+  lifecycleConfig?: SetupLifecycleConfigOverride;
+  /** Профиль уровней сигналов (Этап 9, Часть B) */
+  tierProfile?: TierProfile;
+  /** Отклонять кандидатов без реального структурного TP1 >= 1.5R */
+  requireRealTp1?: boolean;
+  /** Старшие свечи (например 1h) для независимой оценки тренда CT */
+  htfCandles?: CandleLike[];
 }
 
 // Дефолтные веса 7 слоёв UFE v1 (сумма = 1.00)
@@ -502,7 +570,11 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
     thresholds: thresholdOverrides,
     maxEntryDistAtr = MAX_ENTRY_DIST_ATR,
     minRiskAtr = RISK_LIMITS.minAtr,
-    precomputedAtr
+    precomputedAtr,
+    lifecycleConfig,
+    tierProfile = "strict",
+    requireRealTp1 = false,
+    htfCandles
   } = params;
   const now = resolvedNow;
 
@@ -513,7 +585,8 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
   };
 
   const weights = normalizeUfeWeights(dynamicWeights);
-  const spot = currentPrice ?? (lastRawCandle ? lastRawCandle.close : (lastCandle ? lastCandle.close : 0));
+  const closedPrice = lastCandle && Number.isFinite(lastCandle.close) ? lastCandle.close : 0;
+  const spot = currentPrice ?? (lastRawCandle ? lastRawCandle.close : closedPrice);
 
   // Проверка качества GEX: синтетический/устаревший/разреженный GEX не допускается к прогнозу
   const gexQuality: GexQuality = resolveGexQuality(gexReport);
@@ -695,12 +768,16 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
     lastBarClosed: true,
     skipSetupPersistence: skipStateTracking,
     cacheScope,
-    thresholds: resolvedThresholds,
+    thresholds: thresholdOverrides,
     maxEntryDistAtr,
     minRiskAtr,
     precomputedAtr: atr,
     precomputedVp: vp,
-    precomputedPools: rawPoolsAll
+    precomputedPools: rawPoolsAll,
+    lifecycleConfig,
+    tierProfile,
+    requireRealTp1,
+    htfCandles
   });
 
   // Преобразуем слои CLL в UnifiedLayers с весами UFE (L6 — нейтральный модулятор)
@@ -723,7 +800,7 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
   const l7Active = legDir !== "NONE" && (targetDir === "NONE" || legDir === targetDir);
   const l7Zone: [number, number] = legacyWave?.entry
     ? [legacyWave.entry - 0.15 * atr, legacyWave.entry + 0.15 * atr]
-    : [spot - 0.15 * atr, spot + 0.15 * atr];
+    : [closedPrice - 0.15 * atr, closedPrice + 0.15 * atr];
 
   const l7Layer: UnifiedLayer = {
     id: "L7",
@@ -766,51 +843,43 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
   const scoreShort = Number(ufeShortW.toFixed(2));
   const scoreNet = Number(Math.abs(ufeLongW - ufeShortW).toFixed(2));
 
-  // 4. ПРАВИЛА АРБИТРАЖА И ГОЛОСОВАНИЯ (без системного уклона в LONG)
-  let decidedDirection: "LONG" | "SHORT" | "NONE" = cllDir;
-  let arbiterNote = "Согласие моделей (CLL + Wave)";
+  // 4. ЖЁСТКОЕ ЗАМОРАЖИВАНИЕ (Этап 9 A2):
+  // - При активной замороженной SetupRecord в cllSetup берём её направление и геометрию ДОСЛОВНО (без пересчёта и cllEntryFresh).
+  // - Если подтверждённого сетапа нет (NO_TRADE / NONE) -> НЕ синтезируем лестницу от close/POC, честно возвращаем NONE + WAIT.
+  const hasConfirmedFrozenSetup = Boolean(
+    cllSetup.status !== "NO_TRADE" &&
+    (cllSetup.direction === "LONG" || cllSetup.direction === "SHORT") &&
+    cllSetup.entryZone &&
+    Number.isFinite(cllSetup.entryZone[0]) &&
+    Number.isFinite(cllSetup.entryZone[1]) &&
+    cllSetup.tp1 &&
+    Number.isFinite(cllSetup.tp1.price)
+  );
+
+  let decidedDirection: "LONG" | "SHORT" | "NONE" = hasConfirmedFrozenSetup ? cllSetup.direction : "NONE";
+  let arbiterNote = "Ожидание подтверждённого сетапа (синтез от close отключён)";
   let isModelConflict = false;
   let modelConflictTrigger = "";
-
   const l1GexActive = cllLayers.find(l => l.id === "L1")?.active ?? false;
 
-  if (cllDir !== "NONE" && legDir !== "NONE" && cllDir !== legDir) {
-    if (cllSetup.score >= 0.80 && l1GexActive) {
-      decidedDirection = cllDir;
-      arbiterNote = "Арбитраж: CLL доминирует (расхождение с wave)";
-    } else if (cllSetup.score >= 0.70 && cllSetup.score < 0.80) {
-      decidedDirection = cllDir;
-      isModelConflict = true;
-      arbiterNote = `Конфликт моделей: CLL (${cllDir}) vs Wave (${legDir})`;
-      modelConflictTrigger = cllDir === "LONG"
-        ? `Пробой максимума ${cllSetup.entryZone[1].toFixed(2)} или свип ${cllSetup.entryZone[0].toFixed(2)}`
-        : `Пробой минимума ${cllSetup.entryZone[0].toFixed(2)} или свип ${cllSetup.entryZone[1].toFixed(2)}`;
-    } else {
-      const gexRegime = usableGex?.regime || "";
-      const isGexWaveShift =
-        (legDir === "LONG" && (gexRegime.includes("BULL") || (usableGex?.callWall && spot > usableGex.callWall))) ||
-        (legDir === "SHORT" && (gexRegime.includes("BEAR") || (usableGex?.putWall && spot < usableGex.putWall)));
-
-      if (isGexWaveShift) {
-        decidedDirection = legDir;
-        arbiterNote = "Арбитраж: Выбрано направление Wave по миграции GEX";
+  if (hasConfirmedFrozenSetup) {
+    if (legDir !== "NONE" && cllDir !== legDir) {
+      if (cllSetup.score >= 0.80 && l1GexActive) {
+        arbiterNote = "Замороженный сетап CLL доминирует (расхождение с wave)";
+      } else if (cllSetup.score >= 0.70 && cllSetup.score < 0.80) {
+        isModelConflict = true;
+        arbiterNote = `Конфликт моделей: CLL (${cllDir}) vs Wave (${legDir})`;
+        modelConflictTrigger = cllDir === "LONG"
+          ? `Пробой максимума ${cllSetup.entryZone[1].toFixed(2)} или свип ${cllSetup.entryZone[0].toFixed(2)}`
+          : `Пробой минимума ${cllSetup.entryZone[0].toFixed(2)} или свип ${cllSetup.entryZone[1].toFixed(2)}`;
       } else {
-        decidedDirection = cllDir;
-        arbiterNote = "Арбитраж: Оценка по доминирующему весу слоёв";
+        arbiterNote = "Замороженный сетап CLL активен";
       }
+    } else {
+      arbiterNote = legDir === cllDir ? "Согласие моделей (CLL + Wave)" : "Замороженный сетап CLL активен";
     }
-  } else if (cllDir === "NONE" && legDir !== "NONE") {
-    decidedDirection = legDir;
-    arbiterNote = "Арбитраж: Использовано направление Legacy Wave (CLL нейтрален)";
-  } else if (cllDir !== "NONE") {
-    decidedDirection = cllDir;
-    arbiterNote = legDir === cllDir ? "Согласие моделей (CLL + Wave)" : "CLL активен";
-  } else {
-    decidedDirection = "NONE";
-    arbiterNote = "Нейтральный рынок / паритет весов — направление не определено";
   }
 
-  // Направленные слои выбранной стороны; totalScore учитывает чистый перевес + нейтральный модулятор L6
   const winningSideLayers =
     decidedDirection === "LONG"
       ? ufeLongLayers
@@ -826,9 +895,11 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
   const totalScore =
     decidedDirection === "NONE"
       ? 0
+      : cllSetup.tier === "CT" && Number.isFinite(cllSetup.score)
+      ? cllSetup.score
       : Math.min(1.0, Number((scoreNet + (scoreNet > 0 ? ufeL6Bonus : 0)).toFixed(2)));
 
-  // Если направление не определено -> BLOCKED при newsBlock, иначе честный CONDITIONAL / NONE без вымышленной LONG-лестницы
+  // Если подтверждённого сетапа нет -> BLOCKED при newsBlock, иначе честный CONDITIONAL / NONE без вымышленной лестницы
   if (decidedDirection === "NONE") {
     const isScalpNeutral = Boolean(isAdrAvailable && adrUsed !== null && adrUsed >= 85);
     const isNewsBlockedNeutral = Boolean(cllSetup.gates.newsBlock);
@@ -840,6 +911,11 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
       ? (stateHistoryMap.get(historyKey)?.items || [])
       : recordStateHistory(historyKey, finalNeutralState, now);
 
+    const noSetupPrimary = isNewsBlockedNeutral
+      ? "Новостное окно"
+      : (cllSetup.expireReason || "Ожидание подтверждённого сетапа");
+    const closedRounded = Number(closedPrice.toFixed(2));
+
     return {
       symbol,
       timeframe,
@@ -848,10 +924,10 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
       scoreLong,
       scoreShort,
       scoreNet,
-      entryZone: [spot, spot],
-      entryMid: Number(spot.toFixed(2)),
-      sl: Number(spot.toFixed(2)),
-      managedSl: Number(spot.toFixed(2)),
+      entryZone: [closedRounded, closedRounded],
+      entryMid: closedRounded,
+      sl: closedRounded,
+      managedSl: closedRounded,
       riskR: 0,
       riskAtrRatio: 0,
       atr: Number(atr.toFixed(2)),
@@ -863,7 +939,7 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
         state: finalNeutralState,
         reasons: isNewsBlockedNeutral
           ? [cllSetup.gates.newsDetails || "Новостное макро-окно (высокая волатильность)"]
-          : ["Паритет или недостаточный перевес слоёв — ожидание направления"],
+          : [cllSetup.expireReason || "Нет подтверждённого сетапа — ожидание условий у ключевых уровней"],
         reasonsDetailed: isNewsBlockedNeutral
           ? [
               {
@@ -874,15 +950,15 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
             ]
           : [
               {
-                code: "NEUTRAL_MARKET",
-                text: "Нейтральный рынок / паритет LONG и SHORT",
-                unblockTrigger: "Появление перевеса слоёв и импульсного BOS"
+                code: "WAIT_CONFIRMED_SETUP",
+                text: cllSetup.expireReason || "Нет подтверждённого сетапа без синтеза от close",
+                unblockTrigger: "Появление подтверждённого консенсуса слоёв у зоны входа"
               }
             ],
-        primaryReason: isNewsBlockedNeutral ? "Новостное окно" : "Нейтральный рынок (нет направления)",
+        primaryReason: noSetupPrimary,
         unblockTrigger: isNewsBlockedNeutral
           ? "Истечение окна ±15 мин от выхода новости"
-          : "Ожидание подтверждения направления",
+          : "Ожидание подтверждения сетапа",
         score: totalScore,
         scoreLong,
         scoreShort,
@@ -906,337 +982,26 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
       gates: {
         newsUnknown: cllSetup.gates.newsUnknown,
         newsBlock: cllSetup.gates.newsBlock
-      }
+      },
+      setupRecord: null,
+      reasons: cllSetup.reasons || (cllSetup.expireReason ? [cllSetup.expireReason] : []),
+      livePriceStatus: "нет активного сетапа",
+      ctChecklist: cllSetup.ctChecklist
     };
   }
 
-  // 5. ПОСТРОЕНИЕ ПОЛНОЙ ГАРАНТИРОВАННОЙ ЛЕСТНИЦЫ С СОБЛЮДЕНИЕМ НАПРАВЛЕНИЯ
-  let entryZone: [number, number];
-  let entryMid: number;
-  let sl: number;
-  let tp1: ConfluenceTarget;
-  let tp2: ConfluenceTarget | null = null;
-  let tp3: ConfluenceTarget | null = null;
-  let noRealTarget = false;
+  // 5. ГЕОМЕТРИЯ БЕРЁТСЯ ДОСЛОВНО ИЗ ЗАМОРОЖЕННОЙ SetupRecord / cllSetup (БЕЗ ПЕРЕСЧЁТА SL/TP1/TP2/TP3)
+  const entryZone: [number, number] = [cllSetup.entryZone[0], cllSetup.entryZone[1]];
+  const entryMid = cllSetup.entryMid;
+  const sl = cllSetup.sl;
+  const tp1: ConfluenceTarget = { ...cllSetup.tp1! };
+  let tp2: ConfluenceTarget | null = cllSetup.tp2 ? { ...cllSetup.tp2 } : null;
+  let tp3: ConfluenceTarget | null = cllSetup.tp3 ? { ...cllSetup.tp3 } : null;
+  const noRealTarget = Boolean(cllSetup.noRealTarget || tp1.tag === "[1.5R]");
 
-  const effectiveMinRiskAtr =
-    typeof minRiskAtr === "number" && Number.isFinite(minRiskAtr) && minRiskAtr > 0
-      ? minRiskAtr
-      : RISK_LIMITS.minAtr;
-  const minRiskAllowed = Math.max(4 * tickSize, effectiveMinRiskAtr * atr);
-  const maxRiskAllowed = Math.max(minRiskAllowed * 1.05, RISK_LIMITS.getMaxAtr(timeframe) * atr);
-  const buffer = Math.max(0.25 * atr, 5 * tickSize);
-
-  const isHtfUfe = timeframe === "1h" || timeframe === "4h" || timeframe === "1d";
-
-  const wallCap: number | null =
-    decidedDirection === "LONG" && usableGex?.callWall && isFinite(usableGex.callWall) && Number(usableGex.callWall) > 0
-      ? Number(usableGex.callWall) + atr
-      : decidedDirection === "SHORT" && usableGex?.putWall && isFinite(usableGex.putWall) && Number(usableGex.putWall) > 0
-      ? Number(usableGex.putWall) - atr
-      : null;
-
-  // Сбор реальных структурных уровней для таргетов (GEX + VP + актуальные неснятые пулы <= maxAgeBars)
-  const realLevels: Array<{ price: number; tag: string }> = [];
-  const pushRealLevel = (p: any, tag: string) => {
-    const n = Number(p);
-    if (isFinite(n) && n > 0) realLevels.push({ price: n, tag });
-  };
-  if (usableGex) {
-    pushRealLevel(usableGex.callWall, `[CW ${Number(usableGex.callWall).toFixed(0)}]`);
-    pushRealLevel(usableGex.putWall, `[PW ${Number(usableGex.putWall).toFixed(0)}]`);
-    pushRealLevel(usableGex.maxPain, "[Magnet]");
-    pushRealLevel(usableGex.gammaFlip, "[Flip]");
-  }
-  if (vp) {
-    pushRealLevel(vp.poc, "[POC]");
-    pushRealLevel(vp.vah, "[VAH]");
-    pushRealLevel(vp.val, "[VAL]");
-  }
-  for (const p of rawPools) {
-    if (!p.swept && isFinite(p.price) && p.price > 0 && (p.barsSinceFormed ?? 0) <= MARKET_STRUCTURE_CONFIG.maxAgeBars) {
-      pushRealLevel(p.price, `[${p.type}]`);
-    }
-  }
-
-  const pickRealTp1 = (
-    dir: "LONG" | "SHORT",
-    eMid: number,
-    baseR: number
-  ): { price: number; tag: string; foundReal: boolean } => {
-    const isLong = dir === "LONG";
-    const minDistPrice = isLong ? eMid + 1.5 * baseR : eMid - 1.5 * baseR;
-    const maxTp1Dist = isHtfUfe ? Math.max(3.2 * baseR, 3.2 * atr) : Math.max(5.0 * baseR, 6.2 * atr);
-
-    const validReal = realLevels
-      .filter(lvl => {
-        if (Math.abs(lvl.price - eMid) > maxTp1Dist + 1e-4) return false;
-        if (isLong) {
-          if (lvl.price < minDistPrice - 1e-4) return false;
-          if (wallCap !== null && lvl.price > wallCap + 1e-4) return false;
-          return true;
-        } else {
-          if (lvl.price > minDistPrice + 1e-4) return false;
-          if (wallCap !== null && lvl.price < wallCap - 1e-4) return false;
-          return true;
-        }
-      })
-      .sort((a, b) => (isLong ? a.price - b.price : b.price - a.price));
-
-    if (validReal.length > 0) {
-      return { price: validReal[0].price, tag: stripDuplicateRFromTag(validReal[0].tag), foundReal: true };
-    }
-
-    const fallbackPrice = isLong ? eMid + 1.5 * baseR : eMid - 1.5 * baseR;
-    return { price: fallbackPrice, tag: "[1.5R]", foundReal: false };
-  };
-
-  const pickRealTp2 = (
-    dir: "LONG" | "SHORT",
-    eMid: number,
-    baseR: number,
-    tp1Price: number
-  ): { price: number; tag: string } | null => {
-    const isLong = dir === "LONG";
-    const minTp2Price = isLong
-      ? Math.max(eMid + 2.6 * baseR, tp1Price + 0.8 * atr)
-      : Math.min(eMid - 2.6 * baseR, tp1Price - 0.8 * atr);
-    const maxTp2Dist = isHtfUfe ? Math.max(3.8 * baseR, 3.8 * atr) : Math.max(4.8 * baseR, 5.5 * atr);
-    const maxTp2Price = isLong ? eMid + maxTp2Dist : eMid - maxTp2Dist;
-
-    if (wallCap !== null && ((isLong && minTp2Price > wallCap + 1e-4) || (!isLong && minTp2Price < wallCap - 1e-4))) {
-      return null;
-    }
-
-    const validReal = realLevels
-      .filter(lvl => {
-        if (isLong) {
-          if (lvl.price < minTp2Price - 1e-4) return false;
-          if (lvl.price > maxTp2Price + 1e-4) return false;
-          if (wallCap !== null && lvl.price > wallCap + 1e-4) return false;
-          return true;
-        } else {
-          if (lvl.price > minTp2Price + 1e-4) return false;
-          if (lvl.price < maxTp2Price - 1e-4) return false;
-          if (wallCap !== null && lvl.price < wallCap - 1e-4) return false;
-          return true;
-        }
-      })
-      .sort((a, b) => (isLong ? a.price - b.price : b.price - a.price));
-
-    if (validReal.length > 0) {
-      return { price: validReal[0].price, tag: stripDuplicateRFromTag(validReal[0].tag) };
-    }
-
-    return null;
-  };
-
-  // Если CLL направление совпадает с решением арбитра и точка входа не устарела относительно спота
-  const cllEntryFresh =
-    cllSetup.entryMid &&
-    isFinite(cllSetup.entryMid) &&
-    Math.abs(cllSetup.entryMid - spot) <= 5.0 * atr;
-
-  const usedCllSetup = Boolean(
-    cllSetup.status !== "NO_TRADE" &&
-    cllSetup.entryZone &&
-    isFinite(cllSetup.entryZone[0]) &&
-    cllSetup.direction === decidedDirection &&
-    cllEntryFresh
-  );
-
-  if (usedCllSetup) {
-    entryZone = [cllSetup.entryZone[0], cllSetup.entryZone[1]];
-    entryMid = cllSetup.entryMid;
-    sl = cllSetup.sl;
-
-    // 2.2 Структурный риск: привязка SL за ближайший неснятый EQL/PDL (LONG) или EQH/PDH (SHORT) до расчёта целей
-    if (decidedDirection === "LONG") {
-      if (sl >= entryMid) sl = entryMid - 1.0 * atr;
-      const validEql = rawPools
-        .filter(p => !p.swept && (p.type === "EQL" || p.type === "PDL") && p.price < entryMid)
-        .sort((a, b) => b.price - a.price);
-      for (const pool of validEql) {
-        const candSl = pool.price - buffer;
-        const structR = entryMid - candSl;
-        if (structR >= minRiskAllowed && structR <= maxRiskAllowed) {
-          sl = candSl;
-          break;
-        }
-      }
-      const clampedR = Math.max(minRiskAllowed, Math.min(maxRiskAllowed, Math.abs(entryMid - sl)));
-      sl = entryMid - clampedR;
-      const baseR = Math.max(0.1, clampedR);
-
-      // 2.3 Реальные цели в CLL-ветке
-      const realTp1 = pickRealTp1("LONG", entryMid, baseR);
-      if (!realTp1.foundReal) noRealTarget = true;
-      const tp1P = Number(realTp1.price.toFixed(2));
-      const tp1TagClean = stripDuplicateRFromTag(realTp1.foundReal ? realTp1.tag : cllSetup.tp1?.tag) || "[CLL TP1]";
-      tp1 = { price: tp1P, tag: tp1TagClean, r: Number((Math.abs(tp1P - entryMid) / baseR).toFixed(2)) };
-
-      const realTp2 = pickRealTp2("LONG", entryMid, baseR, tp1P);
-      if (realTp2) {
-        const tp2P = Number(realTp2.price.toFixed(2));
-        const tp2TagClean = stripDuplicateRFromTag(realTp2.tag) || "[CLL TP2]";
-        tp2 = { price: tp2P, tag: tp2TagClean, r: Number((Math.abs(tp2P - entryMid) / baseR).toFixed(2)) };
-        const tp3P = cllSetup.tp3 && cllSetup.tp3.price > tp2P ? cllSetup.tp3.price : tp2P + 1.2 * atr;
-        tp3 = { price: Number(tp3P.toFixed(2)), tag: stripDuplicateRFromTag(cllSetup.tp3?.tag) || "[Runner]", r: Number((Math.abs(tp3P - entryMid) / baseR).toFixed(2)) };
-      } else {
-        tp2 = null;
-        tp3 = null;
-      }
-    } else {
-      // SHORT
-      if (sl <= entryMid) sl = entryMid + 1.0 * atr;
-      const validEqh = rawPools
-        .filter(p => !p.swept && (p.type === "EQH" || p.type === "PDH") && p.price > entryMid)
-        .sort((a, b) => a.price - b.price);
-      for (const pool of validEqh) {
-        const candSl = pool.price + buffer;
-        const structR = candSl - entryMid;
-        if (structR >= minRiskAllowed && structR <= maxRiskAllowed) {
-          sl = candSl;
-          break;
-        }
-      }
-      const clampedR = Math.max(minRiskAllowed, Math.min(maxRiskAllowed, Math.abs(entryMid - sl)));
-      sl = entryMid + clampedR;
-      const baseR = Math.max(0.1, clampedR);
-
-      const realTp1 = pickRealTp1("SHORT", entryMid, baseR);
-      if (!realTp1.foundReal) noRealTarget = true;
-      const tp1P = Number(realTp1.price.toFixed(2));
-      const tp1TagClean = stripDuplicateRFromTag(realTp1.foundReal ? realTp1.tag : cllSetup.tp1?.tag) || "[CLL TP1]";
-      tp1 = { price: tp1P, tag: tp1TagClean, r: Number((Math.abs(entryMid - tp1P) / baseR).toFixed(2)) };
-
-      const realTp2 = pickRealTp2("SHORT", entryMid, baseR, tp1P);
-      if (realTp2) {
-        const tp2P = Number(realTp2.price.toFixed(2));
-        const tp2TagClean = stripDuplicateRFromTag(realTp2.tag) || "[CLL TP2]";
-        tp2 = { price: tp2P, tag: tp2TagClean, r: Number((Math.abs(entryMid - tp2P) / baseR).toFixed(2)) };
-        const tp3P = cllSetup.tp3 && cllSetup.tp3.price < tp2P ? cllSetup.tp3.price : tp2P - 1.2 * atr;
-        tp3 = { price: Number(tp3P.toFixed(2)), tag: stripDuplicateRFromTag(cllSetup.tp3?.tag) || "[Runner]", r: Number((Math.abs(entryMid - tp3P) / baseR).toFixed(2)) };
-      } else {
-        tp2 = null;
-        tp3 = null;
-      }
-    }
-  } else {
-    // Синтез лестницы строго по направлению decidedDirection:
-    // якоримся на vp.poc только если он в правильную сторону от цены (LONG не гонится выше рынка > 0.15 ATR, SHORT не ниже > 0.15 ATR)
-    const lastClosedClose = lastCandle ? lastCandle.close : spot;
-    const canAnchorToPoc =
-      vp &&
-      Math.abs(vp.poc - lastClosedClose) <= Math.min(0.85, maxEntryDistAtr) * atr &&
-      (decidedDirection === "LONG"
-        ? vp.poc <= lastClosedClose + 0.15 * atr
-        : vp.poc >= lastClosedClose - 0.15 * atr);
-    const anchor = canAnchorToPoc ? vp!.poc : lastClosedClose;
-    const span = Math.max(0.2 * atr, 4 * tickSize);
-    entryMid = anchor;
-    entryZone = [entryMid - span, entryMid + span];
-
-    const baseR = Math.max(minRiskAllowed, Math.min(maxRiskAllowed, 1.0 * atr));
-
-    if (decidedDirection === "LONG") {
-      const validEql = rawPools
-        .filter(
-          p =>
-            !p.swept &&
-            (p.type === "EQL" || p.type === "PDL") &&
-            p.price < entryMid &&
-            entryMid - (p.price - buffer) >= minRiskAllowed &&
-            entryMid - (p.price - buffer) <= maxRiskAllowed
-        )
-        .sort((a, b) => b.price - a.price);
-      const nearestPool = validEql[0];
-      sl = nearestPool ? nearestPool.price - buffer : entryMid - baseR;
-      const clampedR = Math.max(minRiskAllowed, Math.min(maxRiskAllowed, Math.abs(entryMid - sl)));
-      sl = entryMid - clampedR;
-
-      const actualR = Math.max(0.1, clampedR);
-      const realTp1 = pickRealTp1("LONG", entryMid, actualR);
-      if (!realTp1.foundReal) noRealTarget = true;
-      const tp1P = Number(realTp1.price.toFixed(2));
-      tp1 = { price: tp1P, tag: stripDuplicateRFromTag(realTp1.tag) || "[UFE TP1]", r: Number((Math.abs(tp1P - entryMid) / actualR).toFixed(2)) };
-
-      const realTp2 = pickRealTp2("LONG", entryMid, actualR, tp1P);
-      if (realTp2) {
-        const tp2P = Number(realTp2.price.toFixed(2));
-        tp2 = { price: tp2P, tag: stripDuplicateRFromTag(realTp2.tag) || "[UFE TP2]", r: Number((Math.abs(tp2P - entryMid) / actualR).toFixed(2)) };
-        const tp3P = tp2P + 1.2 * atr;
-        tp3 = { price: Number(tp3P.toFixed(2)), tag: "[Runner]", r: Number((Math.abs(tp3P - entryMid) / actualR).toFixed(2)) };
-      } else {
-        tp2 = null;
-        tp3 = null;
-      }
-    } else {
-      // SHORT: строго выше entryMid
-      const validEqh = rawPools
-        .filter(
-          p =>
-            !p.swept &&
-            (p.type === "EQH" || p.type === "PDH") &&
-            p.price > entryMid &&
-            (p.price + buffer) - entryMid >= minRiskAllowed &&
-            (p.price + buffer) - entryMid <= maxRiskAllowed
-        )
-        .sort((a, b) => a.price - b.price);
-      const nearestPool = validEqh[0];
-      sl = nearestPool ? nearestPool.price + buffer : entryMid + baseR;
-      const clampedR = Math.max(minRiskAllowed, Math.min(maxRiskAllowed, Math.abs(entryMid - sl)));
-      sl = entryMid + clampedR;
-
-      const actualR = Math.max(0.1, clampedR);
-      const realTp1 = pickRealTp1("SHORT", entryMid, actualR);
-      if (!realTp1.foundReal) noRealTarget = true;
-      const tp1P = Number(realTp1.price.toFixed(2));
-      tp1 = { price: tp1P, tag: stripDuplicateRFromTag(realTp1.tag) || "[UFE TP1]", r: Number((Math.abs(entryMid - tp1P) / actualR).toFixed(2)) };
-
-      const realTp2 = pickRealTp2("SHORT", entryMid, actualR, tp1P);
-      if (realTp2) {
-        const tp2P = Number(realTp2.price.toFixed(2));
-        tp2 = { price: tp2P, tag: stripDuplicateRFromTag(realTp2.tag) || "[UFE TP2]", r: Number((Math.abs(entryMid - tp2P) / actualR).toFixed(2)) };
-        const tp3P = tp2P - 1.2 * atr;
-        tp3 = { price: Number(tp3P.toFixed(2)), tag: "[Runner]", r: Number((Math.abs(entryMid - tp3P) / actualR).toFixed(2)) };
-      } else {
-        tp2 = null;
-        tp3 = null;
-      }
-    }
-  }
-
-  const riskR = Math.max(0.1, Math.abs(entryMid - sl));
-  const riskAtrRatio = riskR / atr;
-
-  // 2.6 Ограничитель раннера TP3: cap min(6R, 3*ATR, |CW-PW|) И wall cap (CW+1ATR / PW-1ATR)
-  const gexCorridor = (usableGex?.callWall && usableGex?.putWall && isFinite(usableGex.callWall) && isFinite(usableGex.putWall))
-    ? Math.abs(Number(usableGex.callWall) - Number(usableGex.putWall))
-    : 0.05 * spot;
-  const maxRunnerDist = Math.min(6 * riskR, 3 * atr, gexCorridor);
-
-  if (tp3) {
-    const isLong = decidedDirection === "LONG";
-    const maxTp3Bound = isLong
-      ? Math.min(entryMid + maxRunnerDist, wallCap ?? Infinity)
-      : Math.max(entryMid - maxRunnerDist, wallCap ?? -Infinity);
-    let clampedTp3 = isLong ? Math.min(tp3.price, maxTp3Bound) : Math.max(tp3.price, maxTp3Bound);
-    clampedTp3 = Number(clampedTp3.toFixed(2));
-    if (Math.abs(clampedTp3 - entryMid) > maxRunnerDist + 1e-6) {
-      clampedTp3 = Number((isLong ? clampedTp3 - 0.01 : clampedTp3 + 0.01).toFixed(2));
-    }
-    const minAnchor = tp2 ? tp2.price : tp1.price;
-    if ((isLong && clampedTp3 > minAnchor + 0.05 * atr) || (!isLong && clampedTp3 < minAnchor - 0.05 * atr)) {
-      tp3 = {
-        price: clampedTp3,
-        tag: stripDuplicateRFromTag(tp3.tag) || "[Runner]",
-        r: Number((Math.abs(clampedTp3 - entryMid) / riskR).toFixed(2))
-      };
-    } else {
-      tp3 = null;
-    }
-  }
+  const atrFrozen = cllSetup.atr > 0 ? cllSetup.atr : atr;
+  const riskR = Math.max(0.1, cllSetup.riskR > 0 ? cllSetup.riskR : Math.abs(entryMid - sl));
+  const riskAtrRatio = cllSetup.riskAtrRatio > 0 ? cllSetup.riskAtrRatio : riskR / atrFrozen;
 
   // 6. ОПРЕДЕЛЕНИЕ СТАТУСА ДОПУСКА (PERMISSION-BASED LADDER)
   const reasons: string[] = [];
@@ -1247,11 +1012,11 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
 
   const stage =
     stateProgressionOverride?.stage ||
-    (usedCllSetup ? cllSetup.stateProgression?.stage : undefined) ||
+    cllSetup.stateProgression?.stage ||
     "ST0";
   const barsSinceEntry =
     stateProgressionOverride?.barsSinceEntry ??
-    (usedCllSetup ? cllSetup.stateProgression?.barsSinceEntry : undefined) ??
+    cllSetup.stateProgression?.barsSinceEntry ??
     0;
 
   const isPositionActive =
@@ -1259,19 +1024,24 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
     stage === "TP1" ||
     stage === "TP2" ||
     stage === "TRAIL" ||
-    (usedCllSetup &&
-      (cllSetup.status === "ST1_ACTIVE" ||
-        cllSetup.status === "TP1_HIT" ||
-        cllSetup.status === "TP2_HIT" ||
-        cllSetup.status === "TRAIL"));
+    cllSetup.status === "ST1_ACTIVE" ||
+    cllSetup.status === "TP1_HIT" ||
+    cllSetup.status === "TP2_HIT" ||
+    cllSetup.status === "TRAIL";
 
   const isExpired = stage === "EXPIRED";
 
   // 2.5 Plan B только при входе в позицию или триггере
   const exposedPlanB =
-    isPositionActive || (usedCllSetup && cllSetup.planB?.isTriggered)
+    isPositionActive || cllSetup.planB?.isTriggered
       ? cllSetup.planB || null
       : null;
+
+  const isTierCT = cllSetup.tier === "CT";
+  const isTierB = cllSetup.tier === "B";
+  const tierThresholds = isTierB && !thresholdOverrides
+    ? SIGNAL_TIER_THRESHOLDS.B
+    : resolvedThresholds;
 
   if (isExpired) {
     rawState = "EXPIRED";
@@ -1298,7 +1068,7 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
     });
     primaryReason = "Новостное окно";
     unblockTrigger = "Истечение окна ±15 мин от выхода новости";
-  } else if (isModelConflict) {
+  } else if (!isTierCT && isModelConflict) {
     rawState = "BLOCKED";
     reasons.push("Конфликт моделей CLL vs Wave");
     reasonsDetailed.push({
@@ -1321,8 +1091,8 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
     unblockTrigger = "Смена режима или возврат цены к Flip";
   } else if (noRealTarget) {
     const pullbackLevel = decidedDirection === "LONG"
-      ? (entryMid - 0.6 * atr).toFixed(2)
-      : (entryMid + 0.6 * atr).toFixed(2);
+      ? (entryMid - 0.6 * atrFrozen).toFixed(2)
+      : (entryMid + 0.6 * atrFrozen).toFixed(2);
     const triggerMsg = `Откат входа к ${pullbackLevel} сузит риск и вернёт R:R`;
     rawState = "BLOCKED";
     reasons.push("NO_REAL_TARGET");
@@ -1333,7 +1103,7 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
     });
     primaryReason = "NO_REAL_TARGET";
     unblockTrigger = triggerMsg;
-  } else if (!isAdrAvailable) {
+  } else if (!isAdrAvailable && !isTierCT) {
     // ADR честно: мало дневных корзин -> не скальп, а CONDITIONAL
     rawState = "CONDITIONAL";
     reasons.push("ADR н/д (мало дневных корзин)");
@@ -1344,6 +1114,11 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
     });
     primaryReason = "ADR н/д (мало дневных корзин)";
     unblockTrigger = "Работа с фиксированным ATR";
+  } else if (isTierCT) {
+    // Для независимого контртренда CT статус определяется чек-листом (ADR >= 85% не блокирует разворот)
+    rawState = cllSetup.isScalpMode || (isAdrAvailable && adrUsed !== null && adrUsed >= 85) ? "SCALP" : "CONDITIONAL";
+    primaryReason = "Контртренд CT (экспериментально, не рекомендация)";
+    unblockTrigger = "Закрытие с возвратом за экстремум свипа";
   } else if (isAdrAvailable && adrUsed !== null && adrUsed >= 85) {
     // ADR исчерпан при доступных данных -> SCALP только при реальном ADR >= 85%
     if (cllSetup.isScalpMode) {
@@ -1362,13 +1137,13 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
       unblockTrigger = "Откат от экстремума дня либо новая сессия";
     }
   } else if (
-    totalScore < resolvedThresholds.minScore ||
-    winningSideLayers.length < resolvedThresholds.minLayers ||
-    scoreNet < resolvedThresholds.minNet
+    totalScore < tierThresholds.minScore ||
+    winningSideLayers.length < tierThresholds.minLayers ||
+    scoreNet < tierThresholds.minNet
   ) {
     rawState = "CONDITIONAL";
     reasons.push(
-      `Score S=${totalScore.toFixed(2)} (net=${scoreNet.toFixed(2)}) или направленных слоёв ${winningSideLayers.length} (нужно S>=${resolvedThresholds.minScore.toFixed(2)}, net>=${resolvedThresholds.minNet.toFixed(2)}, >=${resolvedThresholds.minLayers} направленных слоёв)`
+      `Score S=${totalScore.toFixed(2)} (net=${scoreNet.toFixed(2)}) или направленных слоёв ${winningSideLayers.length} (нужно S>=${tierThresholds.minScore.toFixed(2)}, net>=${tierThresholds.minNet.toFixed(2)}, >=${tierThresholds.minLayers} направленных слоёв)`
     );
     reasonsDetailed.push({
       code: "INSUFFICIENT_CONFLUENCE",
@@ -1387,101 +1162,10 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
     });
     primaryReason = "Нет привязки к GEX или POC";
     unblockTrigger = "Тест границы Value Area или опционной стены";
-  }
-
-  // 6.1 (8.1) Валидация нового сетапа UFE при создании (ST0) по close последнего закрытого бара
-  if (
-    stage === "ST0" &&
-    !isPositionActive &&
-    !isExpired &&
-    !cllSetup.gates.newsBlock &&
-    lastCandle &&
-    Number.isFinite(lastCandle.close)
-  ) {
-    const closePrice = lastCandle.close;
-    const isLongUfe = decidedDirection === "LONG";
-    const [zLo, zHi] = entryZone;
-    const barTouchedEntry = lastCandle.low <= zHi && lastCandle.high >= zLo;
-    const distAtr = Math.abs(closePrice - entryMid) / atr;
-    const tp1Span = isLongUfe ? tp1.price - entryMid : entryMid - tp1.price;
-    const progressToTp1 = tp1Span > 0
-      ? (isLongUfe ? closePrice - entryMid : entryMid - closePrice) / tp1Span
-      : 0;
-
-    let creationInvalidReason: string | null = null;
-    if (isLongUfe ? closePrice >= tp1.price - 1e-9 : closePrice <= tp1.price + 1e-9) {
-      creationInvalidReason = `Цена закрытия (${closePrice.toFixed(2)}) уже достигла/прошла TP1 (${tp1.price.toFixed(2)})`;
-    } else if (isLongUfe ? closePrice <= sl + 1e-9 : closePrice >= sl - 1e-9) {
-      creationInvalidReason = `Цена закрытия (${closePrice.toFixed(2)}) уже за уровнем SL (${sl.toFixed(2)})`;
-    } else if (distAtr > maxEntryDistAtr + 1e-9) {
-      creationInvalidReason = `Цена закрытия слишком далеко от зоны входа (${distAtr.toFixed(2)} ATR > ${maxEntryDistAtr.toFixed(2)} ATR)`;
-    } else if (!barTouchedEntry && progressToTp1 > 0.5) {
-      creationInvalidReason = `Цена прошла ${(progressToTp1 * 100).toFixed(0)}% пути от входа к TP1 без касания зоны входа`;
-    }
-
-    if (creationInvalidReason) {
-      const invalidState: UnifiedPermissionState = "CONDITIONAL";
-      const finalInvState = skipStateTracking ? invalidState : applyAntiFlicker(flickerKey, invalidState, now);
-      const invHist = skipStateTracking
-        ? (stateHistoryMap.get(historyKey)?.items || [])
-        : recordStateHistory(historyKey, finalInvState, now);
-      return {
-        symbol,
-        timeframe,
-        timestamp: now,
-        direction: "NONE",
-        scoreLong,
-        scoreShort,
-        scoreNet,
-        entryZone: [closePrice, closePrice],
-        entryMid: Number(closePrice.toFixed(2)),
-        sl: Number(closePrice.toFixed(2)),
-        managedSl: Number(closePrice.toFixed(2)),
-        riskR: 0,
-        riskAtrRatio: 0,
-        atr: Number(atr.toFixed(2)),
-        tp1: { price: 0, tag: "[NO_SETUP]", r: 0 },
-        tp2: null,
-        tp3: null,
-        planB: null,
-        permission: {
-          state: finalInvState,
-          reasons: [creationInvalidReason],
-          reasonsDetailed: [
-            {
-              code: "NO_TRADE_STALE_ENTRY",
-              text: creationInvalidReason,
-              unblockTrigger: "Ожидание возврата цены в зону входа или нового сетапа"
-            }
-          ],
-          primaryReason: creationInvalidReason,
-          unblockTrigger: "Ожидание нового сетапа около зоны входа",
-          score: totalScore,
-          scoreLong,
-          scoreShort,
-          scoreNet,
-          activeLayers: [],
-          allLayers,
-          arbiterNote: `NO_TRADE: ${creationInvalidReason}`
-        },
-        stateProgression: stateProgressionOverride || { stage: "ST0", barsSinceEntry: 0 },
-        isScalpMode: false,
-        cllSetup,
-        legacyWave,
-        poolsChips,
-        vp,
-        adr: adr || { available: false, adr14: null, todayRange: 0, usedPct: null },
-        scheduleLabel: schedule?.labelRu || "Regular",
-        stateHistoryLast5: invHist,
-        nextSetup: null,
-        invariantValid: true,
-        gexQuality,
-        gates: {
-          newsUnknown: cllSetup.gates.newsUnknown,
-          newsBlock: cllSetup.gates.newsBlock
-        }
-      };
-    }
+  } else if (isTierB) {
+    rawState = "CONDITIONAL";
+    primaryReason = "Уровень B: наблюдение, не рекомендация";
+    unblockTrigger = "Подтверждение 4-го слоя для повышения до A";
   }
 
   // 7. СКАЛЬП-РЕЖИМ СКРЫВАЕТ TP2 И TP3 (только при доступном ADR >= 85%)
@@ -1491,16 +1175,19 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
     tp3 = null;
   }
 
-  // 8. УПРАВЛЯЕМЫЙ СТОП (managedSl) — единственное место перевода в БУ
+  // 8. УПРАВЛЯЕМЫЙ СТОП (managedSl) — единственное допустимое изменение уровня (БУ + 0.15R после TP1); исходный SL заморожен!
   let managedSl = sl;
-  if (stage === "TP1" || cllSetup.status === "TP1_HIT") {
+  if (
+    stage === "TP1" ||
+    stage === "TP2" ||
+    stage === "TRAIL" ||
+    cllSetup.status === "TP1_HIT" ||
+    cllSetup.status === "TP2_HIT" ||
+    cllSetup.status === "TRAIL"
+  ) {
     managedSl = decidedDirection === "LONG"
       ? Number((entryMid + 0.15 * riskR).toFixed(2))
       : Number((entryMid - 0.15 * riskR).toFixed(2));
-  } else if (stage === "TP2" || stage === "TRAIL" || cllSetup.status === "TP2_HIT" || cllSetup.status === "TRAIL") {
-    managedSl = decidedDirection === "LONG"
-      ? Number(Math.max(entryMid + 0.15 * riskR, (tp1 ? tp1.price - 0.5 * atr : entryMid)).toFixed(2))
-      : Number(Math.min(entryMid - 0.15 * riskR, (tp1 ? tp1.price + 0.5 * atr : entryMid)).toFixed(2));
   }
 
   // 9. ПРОВЕРКА ИНВАРИАНТА НАПРАВЛЕНИЯ
@@ -1556,6 +1243,19 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
     });
   }
 
+  const livePriceStatus = computeLivePriceStatus(
+    {
+      direction: decidedDirection,
+      entryZone,
+      entryMid,
+      sl,
+      tp1,
+      tp2,
+      status: cllSetup.status
+    },
+    spot
+  );
+
   return {
     symbol,
     timeframe,
@@ -1570,7 +1270,7 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
     managedSl: Number(managedSl.toFixed(2)),
     riskR: Number(riskR.toFixed(2)),
     riskAtrRatio: Number(riskAtrRatio.toFixed(2)),
-    atr: Number(atr.toFixed(2)),
+    atr: Number(atrFrozen.toFixed(2)),
     tp1,
     tp2,
     tp3,
@@ -1599,7 +1299,18 @@ export function computeUnifiedForecast(params: UnifiedForecastParams): UnifiedFo
     gates: {
       newsUnknown: cllSetup.gates.newsUnknown,
       newsBlock: cllSetup.gates.newsBlock
-    }
+    },
+    setupRecord: cllSetup.setupRecord ?? null,
+    setupId: cllSetup.setupId,
+    tier: cllSetup.tier,
+    reasons: cllSetup.reasons,
+    noRealTarget,
+    rebuildReason: cllSetup.rebuildReason,
+    rebuildReasonCode: cllSetup.rebuildReasonCode,
+    supersedes: cllSetup.supersedes,
+    previousGeometry: cllSetup.previousGeometry,
+    livePriceStatus,
+    ctChecklist: cllSetup.ctChecklist
   };
 }
 
@@ -1643,6 +1354,15 @@ export interface DualPlanLadder {
   poolsChips: PoolChip[]; // max 4
   triggerDistanceAtr: number;
   isScalpMode: boolean;
+  setupId?: string;
+  tier?: SignalTier;
+  reasons?: string[];
+  rebuildReason?: string;
+  rebuildReasonCode?: SetupRebuildReasonCode;
+  supersedes?: string;
+  previousGeometry?: SetupGeometrySnapshot;
+  livePriceStatus?: string;
+  ctChecklist?: CountertrendChecklist;
 }
 
 export interface DualPlanWaitTrend {
@@ -1826,9 +1546,20 @@ function validateAndCapTrendSetup(
     return { valid: false, reason: `статус ${pState}` };
   }
 
-  // Этап 3.10: Сетапы CONDITIONAL при score < 0.70 допускаются только как «наблюдение», но не как ТРЕНД
-  if (pState === "CONDITIONAL" && (setup.permission?.score ?? 0) < 0.70) {
+  const isTierBOrCt = setup.tier === "B" || setup.tier === "CT";
+  // Этап 3.10 + 9 B1: Для строгого A (или legacy без tier) CONDITIONAL < 0.70 — не в ТРЕНД; для уровней B и CT допускаем отображение пунктиром
+  if (
+    !isTierBOrCt &&
+    pState === "CONDITIONAL" &&
+    (setup.permission?.score ?? 0) < 0.70
+  ) {
     return { valid: false, reason: `CONDITIONAL при S=${(setup.permission?.score ?? 0).toFixed(2)} < 0.70 (наблюдение)` };
+  }
+  if (
+    setup.tier === "B" &&
+    (setup.permission?.score ?? 0) < SIGNAL_TIER_THRESHOLDS.B.minScore - 1e-6
+  ) {
+    return { valid: false, reason: `Tier B при S=${(setup.permission?.score ?? 0).toFixed(2)} < ${SIGNAL_TIER_THRESHOLDS.B.minScore}` };
   }
 
   const stage = setup.stateProgression?.stage;
@@ -1870,9 +1601,10 @@ function validateAndCapTrendSetup(
     if (!isLong && tp1Price < cap) tp1Price = cap;
   }
 
+  const minAllowedTp1R = setup.tier === "CT" ? 0.8 : 1.5;
   const tp1R = Number((Math.abs(tp1Price - setup.entryMid) / riskR).toFixed(2));
-  if (tp1R < 1.5 - 1e-4) {
-    return { valid: false, reason: `TP1 ${tp1R.toFixed(2)}R < 1.5R${cap !== null ? ` (cap ${cap.toFixed(1)})` : ""}` };
+  if (tp1R < minAllowedTp1R - 1e-4) {
+    return { valid: false, reason: `TP1 ${tp1R.toFixed(2)}R < ${minAllowedTp1R.toFixed(1)}R${cap !== null ? ` (cap ${cap.toFixed(1)})` : ""}` };
   }
 
   // Real level check when structural levels exist and tag isn't explicit structural
@@ -1958,17 +1690,23 @@ function validateAndCapTrendSetup(
   const triggerDistanceAtr = Number((Math.abs(spot - setup.entryMid) / atr).toFixed(2));
   const barsSince = setup.stateProgression?.barsSinceEntry ?? 0;
 
+  const isCtLadder = setup.tier === "CT";
+  const isBLadder = setup.tier === "B";
   return {
     valid: true,
     ladder: {
-      planId: `TREND_${setup.symbol}_${setup.timeframe}_${setup.direction}_${anchorBarTime}`,
-      role: "TREND",
+      planId: setup.setupId || `${isCtLadder ? "CT" : "TREND"}_${setup.symbol}_${setup.timeframe}_${setup.direction}_${anchorBarTime}`,
+      role: isCtLadder ? "COUNTER" : "TREND",
       status: mappedStatus,
       timeframe: setup.timeframe,
       direction: setup.direction,
-      size: 1.0,
-      badge: `ТРЕНД ${setup.timeframe.toUpperCase()}`,
-      style: "solid_amber",
+      size: isCtLadder || isBLadder ? 0.5 : 1.0,
+      badge: isCtLadder
+        ? `CT КОНТРТРЕНД ${setup.timeframe.toUpperCase()} • экспериментально`
+        : isBLadder
+        ? `ТРЕНД ${setup.timeframe.toUpperCase()} • B (наблюдение)`
+        : `ТРЕНД ${setup.timeframe.toUpperCase()}`,
+      style: isCtLadder || isBLadder ? "dashed_cyan" : "solid_amber",
       visibility: "bright",
       entryZone: [Number(setup.entryZone[0].toFixed(2)), Number(setup.entryZone[1].toFixed(2))],
       entryMid: Number(setup.entryMid.toFixed(2)),
@@ -1992,7 +1730,16 @@ function validateAndCapTrendSetup(
       planB: setup.planB || null,
       poolsChips: (setup.poolsChips || []).slice(0, 4),
       triggerDistanceAtr,
-      isScalpMode: isScalpTrend
+      isScalpMode: isScalpTrend,
+      setupId: setup.setupId,
+      tier: setup.tier,
+      reasons: setup.reasons,
+      rebuildReason: setup.rebuildReason,
+      rebuildReasonCode: setup.rebuildReasonCode,
+      supersedes: setup.supersedes,
+      previousGeometry: setup.previousGeometry,
+      livePriceStatus: setup.livePriceStatus,
+      ctChecklist: setup.ctChecklist
     }
   };
 }
@@ -2448,7 +2195,22 @@ export function computeDualPlan(
   }
 
   let trend: DualPlanLadder | DualPlanWaitTrend;
-  if (selectedTrend) {
+  let standaloneCtLadder: DualPlanLadder | null = null;
+  if (selectedTrend && selectedTrend.tier === "CT") {
+    standaloneCtLadder = selectedTrend;
+    const refTf = setupsByTf[workingTf] ? workingTf : (orderedKeys[0] || workingTf || "15m");
+    trend = {
+      planId: `TREND_${symbol}_${refTf}_WAIT_${anchorBarTime}`,
+      role: "TREND",
+      status: "WAIT",
+      timeframe: refTf,
+      direction: "NONE",
+      size: 0,
+      badge: `ТРЕНД ${refTf.toUpperCase()} WAIT`,
+      reason: "Основной тренд не подтверждён — активен экспериментальный контртренд CT",
+      anchorBarTime
+    };
+  } else if (selectedTrend) {
     trend = selectedTrend;
   } else {
     const refTf = setupsByTf[workingTf] ? workingTf : (orderedKeys[0] || workingTf || "1h");
@@ -2500,30 +2262,32 @@ export function computeDualPlan(
     }
   }
 
-  let counter: DualPlanLadder | null = null;
+  let counter: DualPlanLadder | null = standaloneCtLadder;
   let counterBlockReason: string | null = null;
 
-  if (trend.status === "WAIT") {
-    counterBlockReason = `ТРЕНД в режиме WAIT (${trend.reason})`;
-  } else if (!counterCandidateSetup) {
-    counterBlockReason = "нет данных рабочего ТФ";
-  } else if (counterCandidateSetup.timeframe === trend.timeframe && orderedKeys.length === 1) {
-    counterBlockReason = "требуется отдельный рабочий ТФ для контртренда";
-  } else {
-    const evalRes = evaluateCounterPlan(
-      trend,
-      selectedTrendRaw!,
-      counterCandidateSetup,
-      effectiveGex,
-      propContext,
-      resolvedSchedule,
-      spot,
-      anchorBarTime,
-      { ...opts, now },
-      independentHtfTrend
-    );
-    counter = evalRes.counter;
-    counterBlockReason = evalRes.blockReason;
+  if (!standaloneCtLadder) {
+    if (trend.status === "WAIT") {
+      counterBlockReason = `ТРЕНД в режиме WAIT (${trend.reason})`;
+    } else if (!counterCandidateSetup) {
+      counterBlockReason = "нет данных рабочего ТФ";
+    } else if (counterCandidateSetup.timeframe === trend.timeframe && orderedKeys.length === 1) {
+      counterBlockReason = "требуется отдельный рабочий ТФ для контртренда";
+    } else {
+      const evalRes = evaluateCounterPlan(
+        trend,
+        selectedTrendRaw!,
+        counterCandidateSetup,
+        effectiveGex,
+        propContext,
+        resolvedSchedule,
+        spot,
+        anchorBarTime,
+        { ...opts, now },
+        independentHtfTrend
+      );
+      counter = evalRes.counter;
+      counterBlockReason = evalRes.blockReason;
+    }
   }
 
   // 3. АНТИ-ПЕРИРИСОВКА: Фиксация геометрии по planId + anchorBarTime
@@ -2539,6 +2303,14 @@ export function computeDualPlan(
 
     const trendSlHit = locked.trend.status !== "WAIT" && isHitSl(locked.trend);
     const counterSlHit = isHitSl(locked.counter);
+    const bothHaveSetupId =
+      locked.trend.status !== "WAIT" &&
+      trend.status !== "WAIT" &&
+      Boolean(locked.trend.setupId && trend.setupId);
+    const setupIdentityChanged =
+      locked.trend.status !== "WAIT" &&
+      trend.status !== "WAIT" &&
+      Boolean(locked.trend.setupId && trend.setupId && locked.trend.setupId !== trend.setupId);
     const geometryDrift =
       anchorBarTime > locked.anchorBarTime &&
       locked.trend.status !== "WAIT" &&
@@ -2552,6 +2324,7 @@ export function computeDualPlan(
         (trend.direction !== lockedTrendDir ||
           trend.status !== lockedTrendStatus ||
           (counter?.direction ?? null) !== lockedCounterDir)) ||
+      setupIdentityChanged ||
       geometryDrift;
 
     const barsElapsed = opts.barsElapsed ?? 0;
@@ -2626,7 +2399,7 @@ export function computeDualPlan(
   if (
     trend.status !== "WAIT" &&
     trend.permissionState !== "EXPIRED" &&
-    !(trend.permissionState === "CONDITIONAL" && trend.score < 0.70)
+    !(trend.tier !== "B" && trend.tier !== "CT" && trend.permissionState === "CONDITIONAL" && trend.score < 0.70)
   ) {
     renderable.push(trend);
   }
@@ -2664,6 +2437,7 @@ export function computeDualPlan(
   // 5. Формирование баннера (<= 4 пулов, 1 R-лейбл, честный ADR)
   const rawPoolsChips =
     (trend.status !== "WAIT" && trend.poolsChips.length > 0 ? trend.poolsChips : null) ||
+    (counter && counter.poolsChips.length > 0 ? counter.poolsChips : null) ||
     workingSetup?.poolsChips ||
     [];
   const bannerPoolsChips = rawPoolsChips.slice(0, 4);
@@ -2677,7 +2451,7 @@ export function computeDualPlan(
       : `ТРЕНД ${trend.timeframe.toUpperCase()} ${trend.direction} | Вход ${trend.entryMid.toFixed(1)} | SL ${trend.sl.toFixed(1)} | TP1 ${trend.tp1.price.toFixed(1)} (+${trend.tp1.r}R)${trend.tp2 ? ` | TP2 ${trend.tp2.price.toFixed(1)}` : ""}${trend.capLabel ? ` | cap ${trend.capLabel}` : ""}`;
 
   const counterRow = counter
-    ? `ИНТРАДЕЙ-контр ${counter.timeframe.toUpperCase()} ${counter.direction} ½ | Вход ${counter.entryMid.toFixed(1)} | SL ${counter.sl.toFixed(1)} | TP1 ${counter.tp1.price.toFixed(1)} (+${counter.tp1.r}R)${counter.capLabel ? ` | cap ${counter.capLabel}` : ""} | kill-switch: ${counter.killSwitchCondition}`
+    ? `${counter.tier === "CT" ? "CT КОНТРТРЕНД (экспериментально)" : "ИНТРАДЕЙ-контр"} ${counter.timeframe.toUpperCase()} ${counter.direction} ½ | Вход ${counter.entryMid.toFixed(1)} | SL ${counter.sl.toFixed(1)} | TP1 ${counter.tp1.price.toFixed(1)} (+${counter.tp1.r}R)${counter.capLabel ? ` | cap ${counter.capLabel}` : ""}${counter.killSwitchCondition ? ` | kill-switch: ${counter.killSwitchCondition}` : ""}`
     : null;
 
   const counterBlockedBadge = counter

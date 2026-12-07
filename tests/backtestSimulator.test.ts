@@ -1,6 +1,8 @@
+import fs from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   parseCsvCandlesContent,
+  parseCliArgs,
   simulateSetupForward,
   computeExpectancyCi95,
   runOfflineBacktest,
@@ -167,6 +169,56 @@ describe("8.7 & 8.7б: Backtester & Simulator Fixes", () => {
       expect(Math.abs(directMean - summary.expectancyR)).toBeLessThanOrEqual(0.002);
       expect(directMean).toBeGreaterThanOrEqual(summary.ci95.ci95LowR - 0.002);
       expect(directMean).toBeLessThanOrEqual(summary.ci95.ci95HighR + 0.002);
+    }
+  });
+
+  it("9.D1: поддержка --tiers A,B,CT и --scenarios sweep,breakout,poc с 0 дрейфом геометрии и покрытием дней", () => {
+    const parsed = parseCliArgs([
+      "node",
+      "scripts/backtest.ts",
+      "data/sample.csv",
+      "--tiers",
+      "A,B,CT",
+      "--scenarios",
+      "sweep,breakout,poc",
+      "--oos",
+      "0.3"
+    ]);
+    expect(parsed.tiers).toEqual(["A", "B", "CT"]);
+    expect(parsed.scenarios).toEqual(["sweep", "breakout", "poc"]);
+
+    const candles = parseCsvCandlesContent(
+      fs.readFileSync("data/sample.csv", "utf8")
+    ).slice(0, 2400);
+
+    const bt = runOfflineBacktest({
+      candles,
+      csvPath: "data/sample.csv",
+      symbol: "XAUUSD",
+      timeframe: "15m",
+      spread: 0.3,
+      commission: 0,
+      step: 4,
+      oos: 0.3,
+      window: 300,
+      tiers: ["A", "B", "CT"],
+      scenarios: ["sweep", "breakout", "poc"],
+      writeReport: false
+    });
+
+    expect(bt.report.tierReports).toBeDefined();
+    expect(bt.report.scenarioReports).toBeDefined();
+    for (const k of ["A", "B", "CT"]) {
+      const row = bt.report.tierReports![k];
+      expect(row).toBeDefined();
+      expect(row.full.coverage.geometryChangesWhileAlive).toBe(0);
+      expect(row.oos.coverage.totalTradingDays).toBeGreaterThan(0);
+    }
+    for (const s of ["sweep", "breakout", "poc"]) {
+      const row = bt.report.scenarioReports![s];
+      expect(row).toBeDefined();
+      expect(row.full.coverage.geometryChangesWhileAlive).toBe(0);
+      expect(row.train.coverage.totalTradingDays).toBeGreaterThan(0);
     }
   });
 });

@@ -122,32 +122,69 @@ async function runTests() {
   console.log("✅ Г4: Честный расчёт ADR (4 дня vs 12 дней) OK");
 
   // Г5. Управляемый стоп (managedSl) на стадиях ST0 -> TP1 -> TP2/TRAIL
-  // После этапа 3 нейтральная синусоида без перевеса слоёв честно даёт direction="NONE",
-  // поэтому для проверки прогрессии managedSl передаём согласованный направленный сценарий.
+  // После этапа 9 синтез от close при NO_TRADE удалён: передаём валидный сетап confluence для проверки ST0 -> TP1 -> TRAIL.
   clearUfeAntiFlickerCache();
-  const baseGex = { callWall: 4080, putWall: 3920, gammaFlip: 3960, maxPain: 4000, regime: "POSITIVE_GAMMA" };
-  const g5Wave = { direction: "LONG" as const, entry: 3970, sl: 3955, tp1: 3995, tp2: 4025, confidence: 82 };
+  const g5StartMs = Date.UTC(2026, 2, 18, 12, 0, 0) - 69 * 900_000;
+  const g5Candles: CandleLike[] = [];
+  for (let i = 0; i < 70; i++) {
+    let c = 4000;
+    if (i < 10) c = 3996 - i * 0.7;
+    else if (i < 20) c = 3989 + (i - 10) * 1.9;
+    else if (i < 32) c = 4008 - (i - 20) * 1.1;
+    else if (i < 38) c = 3995 + (i - 32) * 3.0;
+    else if (i < 44) c = 4013 - (i - 38) * 3.1;
+    else if (i < 50) c = 3995 + (i - 44) * 3.0;
+    else if (i < 58) c = 4013 - (i - 50) * 1.6;
+    else c = 3998 + (i - 58) * 0.25;
+    g5Candles.push({
+      time: g5StartMs + i * 900_000,
+      open: c - 0.5,
+      high: c + 2.5,
+      low: c - 2.5,
+      close: c + 0.5,
+      volume: i >= 59 ? 1200 : i >= 36 && i <= 52 ? 1100 : 300
+    });
+  }
+  g5Candles[10].low = 3986.0;
+  g5Candles[20].high = 4010.0;
+  g5Candles[32].low = 3993.0;
+  g5Candles[38].high = 4014.0;
+  g5Candles[44].low = 3993.1;
+  g5Candles[50].high = 4014.1;
+  g5Candles[58] = { ...g5Candles[58], open: 3999, high: 4001, low: 3990.5, close: 3999.5, volume: 900 };
+  g5Candles[67] = { ...g5Candles[67], open: 4000.5, high: 4001.5, low: 3998.5, close: 3999.0, volume: 800 };
+  g5Candles[68] = { ...g5Candles[68], open: 3999.0, high: 4003.0, low: 3996.5, close: 4001.5, volume: 4500 };
+  g5Candles[69] = { ...g5Candles[69], open: 4001.5, high: 4003.0, low: 3999.8, close: 4001.8, volume: 1200 };
+  const baseGex = { callWall: 4080, putWall: 3999, gammaFlip: 3990, maxPain: 4020, regime: "POSITIVE_GAMMA", spotPrice: 4001.8 };
+  const g5Wave = { direction: "LONG" as const, entry: 4001.5, sl: 3992, tp1: 4025, tp2: 4050, confidence: 82 };
+  const g5Time = g5Candles[69].time;
+  const g5Sched = getSessionSchedule(new Date(g5Time));
   const st0 = computeUnifiedForecast({
-    candles: candles80,
+    candles: g5Candles,
     symbol: "XAUUSD",
     timeframe: "15m",
+    currentPrice: 4001.8,
+    schedule: g5Sched,
     gexReport: baseGex,
     legacyWave: g5Wave,
     stateProgressionOverride: { stage: "ST0", barsSinceEntry: 0 },
-    now: Date.UTC(2026, 2, 18, 13, 0, 0)
+    skipStateTracking: true,
+    now: g5Time
   });
   assert.strictEqual(st0.direction, "LONG", "Направленный сценарий Г5 должен дать LONG");
   assert.strictEqual(st0.managedSl, st0.sl, "На стадии ST0 managedSl === sl");
 
   clearUfeAntiFlickerCache();
   const tp1Stage = computeUnifiedForecast({
-    candles: candles80,
+    candles: g5Candles,
     symbol: "XAUUSD",
     timeframe: "15m",
+    schedule: g5Sched,
     gexReport: baseGex,
     legacyWave: g5Wave,
     stateProgressionOverride: { stage: "TP1", barsSinceEntry: 5 },
-    now: Date.UTC(2026, 2, 18, 13, 1, 0)
+    skipStateTracking: true,
+    now: g5Time + 60_000
   });
   if (tp1Stage.direction === "LONG") {
     assert.ok(tp1Stage.managedSl > tp1Stage.entryMid, "На стадии TP1 LONG managedSl переводится в BE + 0.15R > entryMid");
@@ -157,13 +194,15 @@ async function runTests() {
 
   clearUfeAntiFlickerCache();
   const trailStage = computeUnifiedForecast({
-    candles: candles80,
+    candles: g5Candles,
     symbol: "XAUUSD",
     timeframe: "15m",
+    schedule: g5Sched,
     gexReport: baseGex,
     legacyWave: g5Wave,
     stateProgressionOverride: { stage: "TRAIL", barsSinceEntry: 12 },
-    now: Date.UTC(2026, 2, 18, 13, 2, 0)
+    skipStateTracking: true,
+    now: g5Time + 120_000
   });
   assert.notStrictEqual(trailStage.managedSl, trailStage.sl, "На стадии TRAIL managedSl сдвинут от начального sl");
   console.log("✅ Г5: Прогрессия managedSl (ST0 -> TP1 -> TRAIL) OK");
@@ -171,13 +210,15 @@ async function runTests() {
   // Г6. EXPIRED включает nextSetup
   clearUfeAntiFlickerCache();
   const expiredRes = computeUnifiedForecast({
-    candles: candles80,
+    candles: g5Candles,
     symbol: "XAUUSD",
     timeframe: "15m",
+    schedule: g5Sched,
     gexReport: baseGex,
     legacyWave: g5Wave,
     stateProgressionOverride: { stage: "EXPIRED", barsSinceEntry: 35 },
-    now: Date.UTC(2026, 2, 18, 14, 0, 0)
+    now: g5Time + 300_000,
+    cacheScope: "um_g6"
   });
   assert.strictEqual(expiredRes.permission.state, "EXPIRED", "Состояние должно быть EXPIRED");
   assert.ok(expiredRes.nextSetup !== null && expiredRes.nextSetup !== undefined, "В EXPIRED должен формироваться nextSetup");

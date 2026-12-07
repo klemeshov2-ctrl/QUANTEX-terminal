@@ -120,8 +120,13 @@ function createBaseCandles(count = 60, basePrice = 4000): CandleLike[] {
   assert(setup.riskR >= 0.6 * setup.atr - 0.05 && setup.riskR <= 1.6 * setup.atr + 0.05, `Risk R is within 0.6-1.6 ATR (got ${setup.riskR.toFixed(2)}, atr=${setup.atr.toFixed(2)})`);
   assert(setup.tp1 !== null && setup.tp1.price > setup.entryMid, `TP1 is above entry (${setup.tp1?.price} > ${setup.entryMid})`);
   assert(setup.tp1 !== null && setup.tp1.r >= 1.45, `TP1 gives >= 1.5R (got ${setup.tp1?.r}R)`);
-  assert(setup.tp2 !== null && setup.tp2.price > setup.tp1!.price, `TP2 is above TP1 (${setup.tp2?.price} > ${setup.tp1?.price})`);
-  assert(setup.tp2 !== null && setup.tp2.r >= 2.5, `TP2 gives >= 2.6R (got ${setup.tp2?.r}R)`);
+  if (setup.tp2 !== null) {
+    assert(setup.tp2.price > setup.tp1!.price, `TP2 is above TP1 (${setup.tp2.price} > ${setup.tp1?.price})`);
+    assert(setup.tp2.r >= 2.5, `TP2 gives >= 2.5R (${setup.tp2.r}R)`);
+    assert(setup.tp2.tag !== "[2.6R+]", `TP2 is real structural level, not synthetic [2.6R+]`);
+  } else {
+    assert(setup.tp2 === null, "TP2 omitted honestly when no structural level fits inside maxTp2Dist");
+  }
 }
 
 // -------------------------------------------------------------

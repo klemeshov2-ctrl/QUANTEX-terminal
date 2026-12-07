@@ -32,6 +32,7 @@ import {
   Database
 } from "lucide-react";
 import { Timeframe } from "../types";
+import { TierProfile } from "../lib/unifiedForecastEngine";
 import { getStoredJwtToken, setStoredJwtToken, getAuthHeaders } from "../lib/apiClient";
 
 export type ThemeId =
@@ -207,6 +208,10 @@ export interface UnifiedStationSettingsProps {
   onSelectTablePos?: (pos: string) => void;
   useAntiRound?: boolean;
   onToggleAntiRound?: (v: boolean) => void;
+  tierProfile?: TierProfile;
+  onChangeTierProfile?: (p: TierProfile) => void;
+  showNegativeTiers?: boolean;
+  onToggleShowNegativeTiers?: (v: boolean) => void;
   // Navigation
   onNavigateToTab?: (tab: string) => void;
 }
@@ -227,6 +232,10 @@ export const UnifiedStationSettings: React.FC<UnifiedStationSettingsProps> = ({
   onSelectTablePos,
   useAntiRound,
   onToggleAntiRound,
+  tierProfile = "balanced",
+  onChangeTierProfile,
+  showNegativeTiers = false,
+  onToggleShowNegativeTiers,
   onNavigateToTab
 }) => {
   const [activeSubTab, setActiveSubTab] = useState<string>(initialSection);
@@ -2295,6 +2304,66 @@ export const UnifiedStationSettings: React.FC<UnifiedStationSettingsProps> = ({
                     <option value="⚡ Мини-Смартфон (3 строки: Сетап / Зона / Цели)">⚡ Мини-Смартфон (3 строки: Сетап / Зона / Цели)</option>
                   </select>
                 </div>
+              )}
+
+              {/* Профиль уровней сигналов (Часть B Этапа 9) */}
+              {onChangeTierProfile && (
+                <div className="pt-3 border-t border-gray-800 space-y-2">
+                  <label className="text-xs font-bold text-gray-300 block">
+                    Профиль уровней сигналов (A / B / CT):
+                  </label>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    {[
+                      {
+                        id: "strict" as TierProfile,
+                        title: "Строгий (только A)",
+                        desc: "≥ 4 слоя, |net| ≥ 0.45, S ≥ 0.70"
+                      },
+                      {
+                        id: "balanced" as TierProfile,
+                        title: "Сбалансированный (A + B)",
+                        desc: "По умолчанию: сигнал A + наблюдение B"
+                      },
+                      {
+                        id: "wide" as TierProfile,
+                        title: "Широкий (A + B + CT)",
+                        desc: "Включая экспериментальный контртренд CT"
+                      }
+                    ].map(opt => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => onChangeTierProfile(opt.id)}
+                        className={`p-2.5 rounded-xl border text-left text-xs transition cursor-pointer ${
+                          tierProfile === opt.id
+                            ? "bg-cyan-500/20 border-cyan-400 text-white font-bold"
+                            : "bg-[#111624] border-gray-800 text-gray-400 hover:text-white"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between">
+                          <span>{opt.title}</span>
+                          {tierProfile === opt.id && <span className="text-cyan-300">✓</span>}
+                        </div>
+                        <span className="text-[10px] text-gray-500 block mt-0.5 font-normal">{opt.desc}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {onToggleShowNegativeTiers && (
+                <label className="flex items-center justify-between p-2.5 rounded-xl bg-[#111624] border border-gray-800 cursor-pointer text-xs">
+                  <div>
+                    <span className="font-bold text-white block">Показать всё (включая уровни с отрицательной статистикой)</span>
+                    <span className="text-[10px] text-gray-500">Уровни, у которых за последние 100 сделок верхняя граница ДИ ожидания &lt; 0, скрыты по умолчанию</span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(showNegativeTiers)}
+                    onChange={e => onToggleShowNegativeTiers(e.target.checked)}
+                    className="rounded text-cyan-500 focus:ring-0 h-4 w-4 ml-3 shrink-0"
+                  />
+                </label>
               )}
             </div>
           </div>

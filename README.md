@@ -63,3 +63,4 @@ npx tsx scripts/backtest.ts data/sample.csv --symbol XAUUSD --tf 15m --step 1 --
 npm ci && npm run verify
 ```
 
+```

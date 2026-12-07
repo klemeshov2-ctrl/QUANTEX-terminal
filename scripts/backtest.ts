@@ -12,10 +12,21 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { computeUnifiedForecast, clearUfeAntiFlickerCache } from "../src/lib/unifiedForecastEngine";
-import { CONFLUENCE_THRESHOLDS } from "../src/lib/confluenceEngine";
+import {
+  computeUnifiedForecast,
+  clearUfeAntiFlickerCache,
+  SignalTier,
+  TierProfile
+} from "../src/lib/unifiedForecastEngine";
+import { CONFLUENCE_THRESHOLDS, clearCllSetupStore } from "../src/lib/confluenceEngine";
+import { clearSetupRecordStore } from "../src/lib/setupRecordManager";
+import {
+  computeDailyPlan,
+  clearDailyPlanStore,
+  DailyScenarioSlug
+} from "../src/lib/dailyPlanEngine";
 import { computeAdr } from "../server/propContextEngine";
-import { getSessionSchedule } from "../src/lib/marketSessions";
+import { getSessionSchedule, getTradingDayKey } from "../src/lib/marketSessions";
 import { resolveBarOutcome } from "../src/lib/marketStructure";
 import { atrWilderSeries, RISK_LIMITS } from "../src/lib/indicators";
 
@@ -193,6 +204,43 @@ export interface MinAtrGridRow {
   };
 }
 
+export interface CoverageMetrics {
+  totalTradingDays: number;
+  daysWithSetup: number;
+  daysWithSetupPct: number;
+  avgSetupsPerActiveDay: number;
+  daysWithoutPlanPct: number;
+  geometryChangesWhileAlive: number;
+}
+
+export interface BenchmarkRowStats {
+  key: string;
+  label: string;
+  tradesCount: number;
+  executedTrades: number;
+  wins: number;
+  losses: number;
+  be: number;
+  winRatePct: number;
+  wilsonCi: { lowerPct: number; upperPct: number };
+  expectancyR: number;
+  ci95LowR: number;
+  ci95HighR: number;
+  ciEdgeConfirmed: boolean;
+  edgeNote: string;
+  profitFactor: number;
+  maxDrawdownR: number;
+  coverage: CoverageMetrics;
+}
+
+export interface TierOrScenarioSplitReport {
+  key: string;
+  label: string;
+  full: BenchmarkRowStats;
+  train: BenchmarkRowStats;
+  oos: BenchmarkRowStats;
+}
+
 export function parseCliArgs(argv: string[]) {
   const args = argv.slice(2);
   let csvPath = "data/sample.csv";
@@ -206,6 +254,8 @@ export function parseCliArgs(argv: string[]) {
   let minAtr: number | undefined;
   let gridMinAtr = false;
   let symGex = false;
+  let tiers: SignalTier[] | undefined;
+  let scenarios: DailyScenarioSlug[] | undefined;
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -233,9 +283,23 @@ export function parseCliArgs(argv: string[]) {
       gridMinAtr = true;
     } else if (a === "--sym-gex") {
       symGex = true;
+    } else if (a === "--tiers") {
+      const rawList = args[i + 1] && !args[i + 1].startsWith("--") ? args[++i] : "A,B,CT";
+      const parsed = rawList
+        .split(",")
+        .map((s) => s.trim().toUpperCase())
+        .filter((s): s is SignalTier => s === "A" || s === "B" || s === "CT");
+      tiers = parsed.length > 0 ? Array.from(new Set(parsed)) : ["A", "B", "CT"];
+    } else if (a === "--scenarios") {
+      const rawList = args[i + 1] && !args[i + 1].startsWith("--") ? args[++i] : "sweep,breakout,poc";
+      const parsed = rawList
+        .split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter((s): s is DailyScenarioSlug => s === "sweep" || s === "breakout" || s === "poc");
+      scenarios = parsed.length > 0 ? Array.from(new Set(parsed)) : ["sweep", "breakout", "poc"];
     }
   }
-  return { csvPath, symbol, timeframe, spread, commission, step, oos, window, minAtr, gridMinAtr, symGex };
+  return { csvPath, symbol, timeframe, spread, commission, step, oos, window, minAtr, gridMinAtr, symGex, tiers, scenarios };
 }
 
 /**
@@ -760,6 +824,105 @@ function buildSymEquilibriumGex(history: BacktestCandle[], price: number, atr: n
   };
 }
 
+function computeWilsonCiPct(wins: number, n: number, z = 1.96): { lowerPct: number; upperPct: number } {
+  if (!Number.isFinite(n) || n <= 0) return { lowerPct: 0, upperPct: 0 };
+  const p = Math.max(0, Math.min(n, wins)) / n;
+  const z2 = z * z;
+  const denom = 1 + z2 / n;
+  const center = (p + z2 / (2 * n)) / denom;
+  const margin = (z * Math.sqrt((p * (1 - p) + z2 / (4 * n)) / n)) / denom;
+  return {
+    lowerPct: Number((Math.max(0, center - margin) * 100).toFixed(1)),
+    upperPct: Number((Math.min(1, center + margin) * 100).toFixed(1))
+  };
+}
+
+function aggregateM15ToH1(candles: BacktestCandle[]): BacktestCandle[] {
+  const out: BacktestCandle[] = [];
+  for (const c of candles) {
+    const bucketTime = Math.floor(c.time / 3600_000) * 3600_000;
+    const prev = out[out.length - 1];
+    if (prev && prev.time === bucketTime) {
+      prev.high = Math.max(prev.high, c.high);
+      prev.low = Math.min(prev.low, c.low);
+      prev.close = c.close;
+      prev.volume += c.volume;
+    } else {
+      out.push({
+        time: bucketTime,
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close,
+        volume: c.volume
+      });
+    }
+  }
+  return out;
+}
+
+function summarizeBenchmarkTrades(
+  key: string,
+  label: string,
+  trades: BacktestTradeRecord[],
+  allBarsInSlice: BacktestCandle[],
+  symbol: string,
+  geometryChangesWhileAlive: number
+): BenchmarkRowStats {
+  const summary = summarizeTrades(label, trades);
+  const executed = trades.filter((t) => t.outcome !== "NO_ENTRY");
+  const wins = executed.filter((t) => t.hitTp1 || t.pnlR > 0.1).length;
+  const losses = executed.filter((t) => t.outcome === "LOSS_SL" || t.pnlR < -0.1).length;
+  const be = Math.max(0, executed.length - wins - losses);
+  const winLossN = wins + losses;
+  const winRatePct = winLossN > 0 ? Number(((wins / winLossN) * 100).toFixed(1)) : 0;
+  const wilsonCi = computeWilsonCiPct(wins, winLossN);
+
+  const daySet = new Set(allBarsInSlice.map((b) => getTradingDayKey(b.time, symbol)));
+  const activeDaySet = new Set(trades.map((t) => getTradingDayKey(t.time, symbol)));
+  const totalTradingDays = daySet.size;
+  const daysWithSetup = activeDaySet.size;
+  const daysWithSetupPct = totalTradingDays > 0 ? Number(((daysWithSetup / totalTradingDays) * 100).toFixed(1)) : 0;
+  const avgSetupsPerActiveDay = daysWithSetup > 0 ? Number((trades.length / daysWithSetup).toFixed(2)) : 0;
+
+  const ciLow = summary.ci95.ci95LowR;
+  const ciHigh = summary.ci95.ci95HighR;
+  const ciEdgeConfirmed = executed.length >= 30 && ciLow > 0;
+  const edgeNote =
+    executed.length < 30
+      ? "мало данных (<30) — преимущество не подтверждено"
+      : ciLow > 0
+      ? "преимущество подтверждено (ДИ > 0)"
+      : "преимущество не подтверждено (ДИ включает 0)";
+
+  return {
+    key,
+    label,
+    tradesCount: trades.length,
+    executedTrades: executed.length,
+    wins,
+    losses,
+    be,
+    winRatePct,
+    wilsonCi,
+    expectancyR: summary.expectancyR,
+    ci95LowR: ciLow,
+    ci95HighR: ciHigh,
+    ciEdgeConfirmed,
+    edgeNote,
+    profitFactor: summary.profitFactor,
+    maxDrawdownR: summary.maxDrawdownR,
+    coverage: {
+      totalTradingDays,
+      daysWithSetup,
+      daysWithSetupPct,
+      avgSetupsPerActiveDay,
+      daysWithoutPlanPct: Number((100 - daysWithSetupPct).toFixed(1)),
+      geometryChangesWhileAlive
+    }
+  };
+}
+
 export interface RunBacktestOptions {
   csvPath?: string;
   candles?: BacktestCandle[];
@@ -773,6 +936,8 @@ export interface RunBacktestOptions {
   minAtr?: number;
   symGex?: boolean;
   thresholds?: { minLayers?: number; minNet?: number; minScore?: number };
+  tiers?: SignalTier[];
+  scenarios?: DailyScenarioSlug[];
   writeReport?: boolean;
 }
 
@@ -789,6 +954,8 @@ export function runOfflineBacktest(opts: RunBacktestOptions) {
     minAtr,
     symGex = false,
     thresholds,
+    tiers,
+    scenarios,
     writeReport = true
   } = opts;
 
@@ -1076,6 +1243,246 @@ export function runOfflineBacktest(opts: RunBacktestOptions) {
     l3ActiveOos
   );
 
+  // D1: Независимый прогон по уровням сигналов (A, B, CT) и сценариям (sweep, breakout, poc)
+  const warmupBarsSlice = candles.slice(warmup, candles.length - 5);
+  const trainBarsSlice = candles.slice(warmup, splitIdx);
+  const oosBarsSlice = candles.slice(splitIdx, candles.length - 5);
+
+  const tierReports: Record<string, TierOrScenarioSplitReport> = {};
+  if (tiers && tiers.length > 0) {
+    for (const targetTier of tiers) {
+      const profile: TierProfile = targetTier === "A" ? "strict" : targetTier === "B" ? "balanced" : "wide";
+      const scope = `bt_tier_${targetTier}_${symbol}_${timeframe}`;
+      clearSetupRecordStore(scope);
+      clearCllSetupStore(scope);
+      clearUfeAntiFlickerCache();
+
+      const trades: BacktestTradeRecord[] = [];
+      let nextAllowed = warmup;
+      let prevAliveId: string | undefined;
+      let prevGeom: { entryMid: number; sl: number; tp1: number } | null = null;
+      let geometryChangesWhileAlive = 0;
+
+      for (let i = warmup; i < candles.length - 5; i += step) {
+        const winStart = Math.max(0, i + 1 - window);
+        const history = candles.slice(winStart, i + 1);
+        const bar = history[history.length - 1];
+        const preAtr = Number.isFinite(atrSeries[i]) && atrSeries[i] > 0 ? atrSeries[i] : undefined;
+        const htfHistory = targetTier === "CT" ? aggregateM15ToH1(candles.slice(Math.max(0, i + 1 - 600), i + 1)) : undefined;
+
+        const fc = computeUnifiedForecast({
+          candles: history,
+          htfCandles: htfHistory,
+          symbol,
+          timeframe,
+          currentPrice: bar.close,
+          gexReport: symGex && preAtr ? buildSymEquilibriumGex(history, bar.close, preAtr) : null,
+          schedule: getSessionSchedule(new Date(bar.time)),
+          adr: computeAdr(history, symbol),
+          now: bar.time,
+          economicEvents: [],
+          skipStateTracking: false,
+          lastBarClosed: true,
+          cacheScope: scope,
+          precomputedAtr: preAtr,
+          tierProfile: profile,
+          ...(typeof minAtr === "number" ? { minRiskAtr: minAtr } : {}),
+          ...(thresholds && targetTier === "A" ? { thresholds } : {})
+        });
+
+        const hasActiveRec = (fc.direction === "LONG" || fc.direction === "SHORT") && Boolean(fc.setupId);
+        if (hasActiveRec && fc.setupId && prevAliveId === fc.setupId && prevGeom) {
+          if (
+            Math.abs(prevGeom.entryMid - fc.entryMid) > 1e-6 ||
+            Math.abs(prevGeom.sl - fc.sl) > 1e-6 ||
+            Math.abs(prevGeom.tp1 - (fc.tp1?.price ?? 0)) > 1e-6
+          ) {
+            geometryChangesWhileAlive++;
+          }
+        }
+        prevAliveId = hasActiveRec ? fc.setupId : undefined;
+        prevGeom = hasActiveRec ? { entryMid: fc.entryMid, sl: fc.sl, tp1: fc.tp1.price } : null;
+
+        if (i < nextAllowed) continue;
+        if (fc.direction !== "LONG" && fc.direction !== "SHORT") continue;
+        if ((fc.tier || "A") !== targetTier) continue;
+        if (!fc.tp1 || fc.riskR <= 0) continue;
+
+        const sim = simulateSetupForward({
+          candles,
+          signalIdx: i,
+          direction: fc.direction,
+          entryMin: fc.entryZone[0],
+          entryMax: fc.entryZone[1],
+          entryMid: fc.entryMid,
+          sl: fc.sl,
+          tp1: fc.tp1.price,
+          tp2: fc.tp2 ? fc.tp2.price : null,
+          tp3: fc.tp3 ? fc.tp3.price : null,
+          riskR: fc.riskR,
+          spread,
+          commission,
+          mode: "realistic"
+        });
+
+        const atrVal = fc.atr > 0 ? fc.atr : preAtr || 1;
+        trades.push({
+          barIndex: i,
+          time: bar.time,
+          direction: fc.direction,
+          score: fc.permission?.score ?? 0,
+          scoreNet: fc.scoreNet ?? fc.permission?.scoreNet ?? 0,
+          entryMid: fc.entryMid,
+          fillPrice: sim.fillPrice,
+          sl: fc.sl,
+          tp1: fc.tp1.price,
+          tp2: fc.tp2 ? fc.tp2.price : null,
+          tp3: fc.tp3 ? fc.tp3.price : null,
+          riskR: fc.riskR,
+          actualRiskR: sim.actualRiskR,
+          entryDistAtr: Math.abs(bar.close - fc.entryMid) / atrVal,
+          pastTp1AtCreation: fc.direction === "LONG" ? bar.close >= fc.tp1.price : bar.close <= fc.tp1.price,
+          outcome: sim.outcome,
+          hitTp1: sim.hitTp1,
+          hitTp2: sim.hitTp2,
+          hitTp3: sim.hitTp3,
+          pnlR: sim.pnlR,
+          barsHeld: sim.barsHeld
+        });
+        nextAllowed = Math.max(i + Math.max(3, step), sim.exitBarIdx + 1);
+      }
+
+      const tierLabel = targetTier === "A" ? "Tier A (строгий)" : targetTier === "B" ? "Tier B (наблюдение)" : "Tier CT (контртренд)";
+      const trainT = trades.filter((t) => t.barIndex < splitIdx);
+      const oosT = trades.filter((t) => t.barIndex >= splitIdx);
+      tierReports[targetTier] = {
+        key: targetTier,
+        label: tierLabel,
+        full: summarizeBenchmarkTrades(targetTier, tierLabel, trades, warmupBarsSlice, symbol, geometryChangesWhileAlive),
+        train: summarizeBenchmarkTrades(targetTier, `${tierLabel} [Train]`, trainT, trainBarsSlice, symbol, geometryChangesWhileAlive),
+        oos: summarizeBenchmarkTrades(targetTier, `${tierLabel} [OOS]`, oosT, oosBarsSlice, symbol, geometryChangesWhileAlive)
+      };
+    }
+  }
+
+  const scenarioReports: Record<string, TierOrScenarioSplitReport> = {};
+  if (scenarios && scenarios.length > 0) {
+    for (const slug of scenarios) {
+      const scope = `bt_sc_${slug}_${symbol}_${timeframe}`;
+      clearDailyPlanStore(scope);
+      const trades: BacktestTradeRecord[] = [];
+      let lastTriggeredBarTime = -1;
+      let prevKey = "";
+      let prevGeom: { entryMid: number; sl: number; tp1: number } | null = null;
+      let geometryChangesWhileAlive = 0;
+
+      for (let i = warmup; i < candles.length - 5; i += step) {
+        const winStart = Math.max(0, i + 1 - Math.max(window, 350));
+        const history = candles.slice(winStart, i + 1);
+        const bar = history[history.length - 1];
+
+        const plan = computeDailyPlan({
+          candles: history,
+          symbol,
+          timeframe,
+          schedule: getSessionSchedule(new Date(bar.time)),
+          currentPrice: bar.close,
+          now: bar.time,
+          lastBarClosed: true,
+          cacheScope: scope,
+          enabledScenarios: [slug],
+          skipPersistence: true
+        });
+
+        const sc = plan.activeScenario;
+        const curKey = sc ? `${plan.planId}::${sc.triggeredBarTime}` : "";
+        if (sc && curKey === prevKey && prevGeom) {
+          if (
+            Math.abs(prevGeom.entryMid - sc.entryMid) > 1e-6 ||
+            Math.abs(prevGeom.sl - sc.sl) > 1e-6 ||
+            Math.abs(prevGeom.tp1 - sc.tp1.price) > 1e-6
+          ) {
+            geometryChangesWhileAlive++;
+          }
+        }
+        prevKey = curKey;
+        prevGeom = sc ? { entryMid: sc.entryMid, sl: sc.sl, tp1: sc.tp1.price } : null;
+
+        if (!sc || sc.triggeredBarTime <= lastTriggeredBarTime) continue;
+        lastTriggeredBarTime = sc.triggeredBarTime;
+
+        const sim = simulateSetupForward({
+          candles,
+          signalIdx: i,
+          direction: sc.direction,
+          entryMin: sc.entryZone[0],
+          entryMax: sc.entryZone[1],
+          entryMid: sc.entryMid,
+          sl: sc.sl,
+          tp1: sc.tp1.price,
+          tp2: sc.tp2 ? sc.tp2.price : null,
+          tp3: null,
+          riskR: sc.riskR,
+          spread,
+          commission,
+          mode: "realistic"
+        });
+
+        const preAtr = Number.isFinite(atrSeries[i]) && atrSeries[i] > 0 ? atrSeries[i] : 1;
+        trades.push({
+          barIndex: i,
+          time: bar.time,
+          direction: sc.direction,
+          score: 0.65,
+          scoreNet: 0.45,
+          entryMid: sc.entryMid,
+          fillPrice: sim.fillPrice,
+          sl: sc.sl,
+          tp1: sc.tp1.price,
+          tp2: sc.tp2 ? sc.tp2.price : null,
+          tp3: null,
+          riskR: sc.riskR,
+          actualRiskR: sim.actualRiskR,
+          entryDistAtr: Math.abs(bar.close - sc.entryMid) / preAtr,
+          pastTp1AtCreation: sc.direction === "LONG" ? bar.close >= sc.tp1.price : bar.close <= sc.tp1.price,
+          outcome: sim.outcome,
+          hitTp1: sim.hitTp1,
+          hitTp2: sim.hitTp2,
+          hitTp3: sim.hitTp3,
+          pnlR: sim.pnlR,
+          barsHeld: sim.barsHeld
+        });
+      }
+
+      const scLabel =
+        slug === "sweep"
+          ? "Сценарий 1 (Sweep)"
+          : slug === "breakout"
+          ? "Сценарий 2 (Breakout)"
+          : "Сценарий 3 (POC/VA)";
+      const trainT = trades.filter((t) => t.barIndex < splitIdx);
+      const oosT = trades.filter((t) => t.barIndex >= splitIdx);
+      scenarioReports[slug] = {
+        key: slug,
+        label: scLabel,
+        full: summarizeBenchmarkTrades(slug, scLabel, trades, warmupBarsSlice, symbol, geometryChangesWhileAlive),
+        train: summarizeBenchmarkTrades(slug, `${scLabel} [Train]`, trainT, trainBarsSlice, symbol, geometryChangesWhileAlive),
+        oos: summarizeBenchmarkTrades(slug, `${scLabel} [OOS]`, oosT, oosBarsSlice, symbol, geometryChangesWhileAlive)
+      };
+    }
+  }
+
+  // Объединённое покрытие дней (все активные уровни/сценарии vs общий UFE)
+  const combinedActiveDays = new Set<string>(ufeTrades.map((t) => getTradingDayKey(t.time, symbol)));
+  const totalTradingDaysAll = new Set(warmupBarsSlice.map((b) => getTradingDayKey(b.time, symbol))).size;
+  const coverageSummary = {
+    totalTradingDays: totalTradingDaysAll,
+    baseUfeDaysWithSetup: combinedActiveDays.size,
+    baseUfeDaysPct: totalTradingDaysAll > 0 ? Number(((combinedActiveDays.size / totalTradingDaysAll) * 100).toFixed(1)) : 0,
+    tiersActive: Object.keys(tierReports),
+    scenariosActive: Object.keys(scenarioReports)
+  };
+
   const report = {
     generatedAt: new Date().toISOString(),
     symbol,
@@ -1091,7 +1498,9 @@ export function runOfflineBacktest(opts: RunBacktestOptions) {
       window,
       minAtr: minAtr ?? RISK_LIMITS.minAtr,
       thresholds: thresholds ?? CONFLUENCE_THRESHOLDS,
-      symGex
+      symGex,
+      tiers: tiers ?? null,
+      scenarios: scenarios ?? null
     },
     summary: fullSplit.summary,
     baselines: fullSplit.baselines,
@@ -1101,6 +1510,9 @@ export function runOfflineBacktest(opts: RunBacktestOptions) {
       train: trainSplit,
       oos: oosSplit
     },
+    ...(Object.keys(tierReports).length > 0 ? { tierReports } : {}),
+    ...(Object.keys(scenarioReports).length > 0 ? { scenarioReports } : {}),
+    coverageSummary,
     tradesCount: ufeTrades.length
   };
 
@@ -1225,6 +1637,22 @@ if (isCliEntry) {
       `   ${row.bucket.padEnd(9)} | ${String(row.observations).padStart(10)} | ${String(row.tp1Hits).padStart(13)} | ${freqStr}`
     );
   }
+  const printBenchRows = (title: string, rowsObj?: Record<string, TierOrScenarioSplitReport>) => {
+    if (!rowsObj || Object.keys(rowsObj).length === 0) return;
+    console.log(`───────────────────────────────────────────────────────────────────────────`);
+    console.log(`🎯 ${title}`);
+    for (const r of Object.values(rowsObj)) {
+      for (const part of [r.train, r.oos]) {
+        const w = `[${part.wilsonCi.lowerPct.toFixed(1)}–${part.wilsonCi.upperPct.toFixed(1)}%]`;
+        const ci = `[${part.ci95LowR.toFixed(3)}, ${part.ci95HighR.toFixed(3)}]`;
+        console.log(
+          `   ${part.label.padEnd(32)} | n=${String(part.executedTrades).padStart(4)} | WR=${part.winRatePct.toFixed(1)}% ${w} | E=${part.expectancyR.toFixed(3)}R ${ci} | Дней=${part.coverage.daysWithSetup}/${part.coverage.totalTradingDays} (${part.coverage.daysWithSetupPct.toFixed(1)}%) | Дрейф=${part.coverage.geometryChangesWhileAlive} | ${part.edgeNote}`
+        );
+      }
+    }
+  };
+  printBenchRows("УРОВНИ СИГНАЛОВ (--tiers A,B,CT)", report.tierReports);
+  printBenchRows("ВНУТРИДНЕВНЫЕ СЦЕНАРИИ (--scenarios sweep,breakout,poc)", report.scenarioReports);
   console.log(`───────────────────────────────────────────────────────────────────────────`);
   console.log(`💾 Отчёт сохранён: ${outPath}`);
   console.log(`═══════════════════════════════════════════════════════════════════════════\n`);
